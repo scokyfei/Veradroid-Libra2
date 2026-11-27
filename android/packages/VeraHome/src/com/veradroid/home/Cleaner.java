@@ -274,6 +274,20 @@ final class Cleaner {
         return 0;
     }
 
+    /** The app currently on top (under the panel), or null when VeraHome itself is on top so one-tap clean doesn't skip the last background app. */
+    @SuppressWarnings("deprecation")
+    static String foregroundApp(Context c) {
+        try {
+            ActivityManager am = (ActivityManager) c.getSystemService(Context.ACTIVITY_SERVICE);
+            List<ActivityManager.RunningTaskInfo> ts = am.getRunningTasks(1);
+            if (ts != null && !ts.isEmpty() && ts.get(0).topActivity != null) {
+                String pkg = ts.get(0).topActivity.getPackageName();
+                return pkg.equals(c.getPackageName()) ? null : pkg;
+            }
+        } catch (Throwable ignored) { }
+        return null;
+    }
+
     /** The app the user was in before opening the panel (the task under the panel). */
     @SuppressWarnings("deprecation")
     static String previousApp(Context c) {

@@ -86,6 +86,9 @@ static void on_sig(int s) { if (s == SIGUSR1) want_release = 1; else if (s == SI
 /* --conf FILE: BT_PT_MAP=volume|page|dpad|raw and BT_PT_SWAP=0|1 lines (VeraDroid settings.conf); re-read on SIGHUP */
 static void read_conf(void) {
     if (!conf) return;
+    /* Reset to defaults before parsing so removed/reset keys don't keep stale values after SIGHUP */
+    map = "volume";
+    swap_dir = 0;
     FILE *f = fopen(conf, "r"); if (!f) return;
     char l[256];
     while (fgets(l, sizeof l, f)) {
@@ -97,6 +100,23 @@ static void read_conf(void) {
     }
     fclose(f);
     lg("conf: map=%s swap=%d", map, swap_dir);
+}
+
+static void run_action(const char *a, const char *arg);
+
+static long long mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void poke_keepalive(void) {
+    static long long last_poke = 0;
+    long long now = mono_ms();
+    if (now - last_poke > 20000) {
+        last_poke = now;
+        run_action("poke", NULL);
+    }
 }
 
 static const int pt_keys[] = { KEY_VOLUMEUP, KEY_VOLUMEDOWN, KEY_PAGEUP, KEY_PAGEDOWN, KEY_UP, KEY_DOWN, KEY_LEFT,
@@ -359,9 +379,14 @@ static void handle(struct dev *dv) {
         if (released || dropping()) continue;     /* Kindle UI in front, or Android frozen: never queue */
         int n = r / sizeof e[0];
         for (int i = 0; i < n; i++) {
-            if (dv->kbd) { if (dv->ufd >= 0 && write(dv->ufd, &e[i], sizeof e[i]) < 0) lg("kbd write: %s", strerror(errno)); continue; }
+            if (dv->kbd) {
+                if (e[i].type == EV_KEY && e[i].value == 1) poke_keepalive();
+                if (dv->ufd >= 0 && write(dv->ufd, &e[i], sizeof e[i]) < 0) lg("kbd write: %s", strerror(errno));
+                continue;
+            }
             if (e[i].type != EV_KEY) continue;
             int c = e[i].code, v = e[i].value;
+            if (v == 1) poke_keepalive();
             if (c == KEY_BRIGHTNESSUP || c == KEY_BRIGHTNESSDOWN) { if (v) run_action("light", c == KEY_BRIGHTNESSUP ? "+" : "-"); continue; }
             if (c == KEY_POWER) continue;               /* Kindle Remote "sleep": Kindle's powerd owns sleep */
             int m = remap(c);

@@ -155,6 +155,7 @@ static const char *const EB_DEF[4] = { "appopt", "home", "back", "switch" };
 /* rotation (see the header): ROT_ON = --rotate was given at all; PW/PH = panel size in pixels; W/H become the logical size */
 static int ROT = 0, ROT_ON = 0, PW = 0, PH = 0, VW = 0;   /* FLAGF exists -> gestures are off (only bottom-edge back stays) */
 static int gconf_rot = -1;                                /* last ROTATE= seen in --gconf, so unrelated gconf reloads don't override gyro */
+static int rot_reset_due = 0;                             /* set on live ROTATE change in gconf_load; clears scroll/dz/slots */
 static int G_AUTO_ROTATE = 0;                             /* Kobo kx122 accelerometer auto-rotate (live 0<->180 or 90<->270) */
 static int gyro_want = -1;                                /* pending gyro target degrees, or -1 if none */
 static long long gyro_since = 0;                          /* monotonic ms when gyro_want was first seen */
@@ -281,6 +282,7 @@ static void gconf_load(void)
                         logf_("rotate %d -> %d", ROT, r);
                         ROT = r;
                         gyro_want = -1;
+                        rot_reset_due = 1;
                     }
                 }
             }
@@ -1270,14 +1272,21 @@ static void handle_frame(struct input_event *fr, int n)
         if (active >= 1) {
             int sx = sl[cur_slot].sx >= 0 ? sl[cur_slot].sx : sl[cur_slot].x, sy = sl[cur_slot].sy >= 0 ? sl[cur_slot].sy : sl[cur_slot].y;
             gconf_load();
+            if (rot_reset_due) {
+                rot_reset_due = 0;
+                if (scroll_sent) { epd_cmd("SCROLL 0\n"); scroll_sent = 0; }
+                dz_on = 0;
+                slots_reset();
+            }
+            t_down = now_ms();
+            /* Keep device from sleeping while screen is used — even when global gestures are off;
+               defer fork/exec until lift so touch-down has 0 delay */
+            { static long long last_poke = 0; if (t_down - last_poke > 20000) { last_poke = t_down; poke_due = 1; } }
             /* bottom-edge back: its own switch, and off while an excluded app (WeRead: swipe-up = toolbar) is in front */
             int eb = EDGE_BACK && G_EDGE_BACK && active == 1 && sy > H - EDGE && !back_excluded();
             /* gestures off: everything goes to Android except a swipe that starts in the bottom edge (back stays) */
             if (!gest && !eb) { for (int i = 0; i < n; i++) forward(&fr[i]); break; }
-            t_down = now_ms();
             for (int i = 0; i < n && nheld < MAXEV; i++) held[nheld++] = fr[i];
-            /* Keep device from sleeping while screen is used; defer fork/exec until lift so touch-down has 0 delay */
-            { static long long last_poke = 0; if (t_down - last_poke > 20000) { last_poke = t_down; poke_due = 1; } }
             corner_fired = 0;
             two_done = 0;
             eb_third = -1;
@@ -1820,6 +1829,7 @@ static void tap_read(void)
             if (paused || !G_TAP || (FLAGF && access(FLAGF, F_OK) == 0)) { logf_("tap key %d ignored", ev.code); continue; }
             logf_("bezel tap (key %d) -> key %d", ev.code, G_TAP_KEY);
             idle_thaw();
+            { static long long last_tap_poke = 0; long long nt = now_ms(); if (nt - last_tap_poke > 20000) { last_tap_poke = nt; action("poke", NULL); } }
             epd_cmd("TOUCH\n");
             key_tap(G_TAP_KEY);
             continue;

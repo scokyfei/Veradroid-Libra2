@@ -126,7 +126,7 @@ public class StoreActivity extends Activity {
         page.addView(actions);
         Blocks.restyle(this, page, title, actions, "Store / e-ink apps");
 
-        if (jobPkg.get() == null) jobMsg = null;
+        // 保留后台安装完成后的结果提示（仅在切换分类 / 重新点同步 / 开始新安装时覆盖），重开商店即可看到结果
         tabsRender();
         tagBarRender();
         load();

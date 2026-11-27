@@ -219,7 +219,7 @@ if [ -d "$SRC/fonts" ]; then
         [ -f "$VD/fonts/${ff##*/}" ] || cp "$ff" "$VD/fonts/" || true
     done
 fi
-for f in VERSION manifest.json install.sh; do
+for f in VERSION manifest.json install.sh LICENSE NOTICE THIRD_PARTY.md; do
     [ -f "$SRC/$f" ] && { cp -f "$SRC/$f" "$VD/$f" || rollback "复制 $f 失败"; }
 done
 # Stage rootfs.tar.gz if included in a full bundle (veradroid.sh will compare SHA-256 and upgrade only if changed)

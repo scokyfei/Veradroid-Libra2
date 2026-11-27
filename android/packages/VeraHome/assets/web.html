@@ -1083,12 +1083,14 @@ $('galList').onclick=function(e){if(e.target.closest('#wallClear')){confirmBox('
   ['download','下载原图',function(){location.href='/api/fs/get?'+q({root:'sdcard',path:'VeraDroid/wallpaper/'+n})}],'-',
   ['trash','从图库删除',function(){confirmBox('删除这张图？',esc(n),'删除',true).then(function(ok){if(ok)post('/api/theme/gallery/delete',{name:n}).then(function(j){toast(j.ok?'已删除':(j.msg||'失败'),j.ok?'ok':'err');loadTheme()})})},1]])};
 $('iconList').onclick=function(e){var c=e.target.closest('[data-p]');if(!c)return;var a=(THEME.apps||[]).filter(function(x){return x.pkg===c.getAttribute('data-p')})[0];iconDialog(a.pkg,a.label)};
-function iconDialog(pkg,label){var gal=(THEME&&THEME.gallery)||[];
+function iconDialog(pkg,label){
+ if(!THEME){api('/api/theme/list').then(function(j){THEME=j;iconDialog(pkg,label)}).catch(function(){THEME={gallery:[],apps:[]};iconDialog(pkg,label)});return}
+ var gal=(THEME&&THEME.gallery)||[];
  modal({title:'换图标：'+label,body:'<p class="sub" style="margin-top:0">从图库里选一张（会裁成正方形），或者上传一张方形 PNG。</p><div class="thumbs" style="grid-template-columns:repeat(auto-fill,minmax(90px,1fr))">'+gal.map(function(g){return'<div class="thumb" data-n="'+esc(g.name)+'" style="cursor:pointer"><img loading="lazy" alt="" src="/api/theme/thumb?'+esc(q({kind:'gallery',name:g.name,w:180}))+'" style="aspect-ratio:1"></div>'}).join('')+'</div>'+(gal.length?'':empty('image','图库是空的')),
   foot:'<button class="btn" id="icUp">'+svg('upload')+'上传 PNG</button><button class="btn dan" id="icReset">恢复默认</button>',ok:'关闭',cancel:false,
   init:function(bg){bg.querySelector('.thumbs').onclick=function(e){var t=e.target.closest('[data-n]');if(!t)return;post('/api/theme/icon/set',{pkg:pkg,name:t.getAttribute('data-n')}).then(function(j){toast(j.ok?'图标已替换':(j.msg||'失败'),j.ok?'ok':'err');bg.close(null);loadTheme();if(cur==='apps')loadApps()})};
    bg.querySelector('#icReset').onclick=function(){post('/api/theme/icon/clear',{pkg:pkg}).then(function(j){toast(j.ok?'已恢复默认图标':(j.msg||'失败'),j.ok?'ok':'err');bg.close(null);loadTheme();if(cur==='apps')loadApps()})};
-   bg.querySelector('#icUp').onclick=function(){var i=document.createElement('input');i.type='file';i.accept='image/png';i.onchange=function(){if(i.files[0])qAdd(new File([i.files[0]],'icon-'+pkg+'.png',{type:'image/png'}),'/api/upload?to=theme','图标：'+label,function(r){toast(r.state==='done'?'图标已替换':r.msg,r.state==='done'?'ok':'err');loadTheme()});bg.close(null)};i.click()}}})}
+   bg.querySelector('#icUp').onclick=function(){var i=document.createElement('input');i.type='file';i.accept='image/png';i.onchange=function(){if(i.files[0])qAdd(new File([i.files[0]],'icon-'+pkg+'.png',{type:'image/png'}),'/api/upload?to=theme','图标：'+label,function(r){toast(r.state==='done'?'图标已替换':r.msg,r.state==='done'?'ok':'err');loadTheme();if(cur==='apps')loadApps()});bg.close(null)};i.click()}}})}
 function pickApp(){var apps=(THEME&&THEME.apps)||[];return modal({title:'用作哪个应用的图标？',body:'<div class="icons">'+apps.map(function(a){return'<div class="icn" data-p="'+esc(a.pkg)+'"><img loading="lazy" alt="" src="/api/icon?pkg='+encodeURIComponent(a.pkg)+'"><div class="n ell">'+esc(a.label)+'</div></div>'}).join('')+'</div>',buttons:false,
  init:function(bg,done){bg.querySelector('.icons').onclick=function(e){var c=e.target.closest('[data-p]');if(c)done(c.getAttribute('data-p'))}}})}
 $('galPick').onclick=function(){$('galFile').click()};
@@ -1096,7 +1098,7 @@ $('galFile').onchange=function(){sendSimple(this.files,'/api/upload?to=gallery',
 bindDrop($('s-theme'),function(dt){var fs=Array.prototype.filter.call(dt.files,function(f){return /\.(jpe?g|png|webp)$/i.test(f.name)});if(!fs.length){toast('图库只收 jpg / png / webp','err');return}sendSimple(fs,'/api/upload?to=gallery',function(){loadTheme()})});
 $('zipPick').onclick=function(){$('zipFile').click()};
 $('zipFile').onchange=function(){if(this.files[0])qAdd(this.files[0],'/api/upload?to=theme','主题包',function(r){toast(r.msg||'完成',r.state==='done'?'ok':'err');loadTheme()});this.value=''};
-$('themeReset').onclick=function(){confirmBox('全部恢复默认？','壁纸、自定义图标和状态栏都恢复成默认（图库里的图不会删）。','恢复',true).then(function(ok){if(ok)post('/api/theme/reset').then(function(){toast('已恢复默认','ok');loadTheme()})})};
+$('themeReset').onclick=function(){confirmBox('全部恢复默认？','壁纸、自定义图标和状态栏都恢复成默认（图库里的图不会删）。','恢复',true).then(function(ok){if(ok)post('/api/theme/reset').then(function(j){if(j&&j.ok){toast('已恢复默认','ok');loadTheme();if(cur==='apps')loadApps()}else toast((j&&j.msg)||'恢复失败','err')})})};
 $('sbSave').onclick=function(){var o={clock:$('sb_clock').checked,battery:$('sb_battery').checked,clock_format:$('sb_fmt').value,text:$('sb_text').value};
  qAdd(new File([JSON.stringify(o)],'statusbar.json',{type:'application/json'}),'/api/upload?to=theme','状态栏设置',function(r){toast(r.state==='done'?'状态栏已保存':r.msg,r.state==='done'?'ok':'err')})};
 

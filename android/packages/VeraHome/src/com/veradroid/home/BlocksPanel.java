@@ -389,7 +389,7 @@ final class BlocksPanel {
         set(optLabel, "正在优化…");
         set(optHint, "清后台 → 提速 → 省电");
         final long t0 = System.currentTimeMillis();
-        Optimizer.run(ctx, Cleaner.previousApp(ctx), new Optimizer.Done() { @Override public void done(Optimizer.Result r) {
+        Optimizer.run(ctx, Cleaner.foregroundApp(ctx), new Optimizer.Done() { @Override public void done(Optimizer.Result r) {
             optRunning = false;
             set(optLabel, "优化机器状态");
             set(optHint, "用了 " + Math.max(1, (System.currentTimeMillis() - t0 + 500) / 1000) + " 秒");
@@ -538,7 +538,7 @@ final class BlocksPanel {
         else if ("switch".equals(id)) { start(new Intent(ctx, SwitcherActivity.class)); finish(); }
         else if ("restart".equals(id)) { HostLink.cmd("restart"); finish(); }
         else if ("stop".equals(id)) HostLink.cmd("stop");
-        else if ("clean".equals(id)) { String prev = Cleaner.previousApp(ctx); finish(); Panel.cleanNow(ctx, prev); }
+        else if ("clean".equals(id)) { String prev = Cleaner.foregroundApp(ctx); finish(); Panel.cleanNow(ctx, prev); }
     }
 
     /** 回到 VeraDroid 桌面（和经典面板的“桌面”一样）：先收起面板再开桌面。 */

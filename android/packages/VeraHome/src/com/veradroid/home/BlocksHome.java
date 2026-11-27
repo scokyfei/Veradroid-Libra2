@@ -424,10 +424,24 @@ final class BlocksHome {
         } };
         pager.setVisibility(View.GONE);
         sv.setOnPage(new Runnable() { @Override public void run() { label.run(); a.changed(); } });
-        // 每次排版完核对一次页数（翻页条出现 / 消失会再排一次版，在同一帧里完成）
-        sv.getViewTreeObserver().addOnGlobalLayoutListener(new android.view.ViewTreeObserver.OnGlobalLayoutListener() {
+        // 每次排版完核对一次页数（翻页条出现 / 消失会再排一次版，在同一帧里完成），并在脱离窗口时自动摘除避免 ViewTreeObserver 泄漏
+        final android.view.ViewTreeObserver.OnGlobalLayoutListener gll = new android.view.ViewTreeObserver.OnGlobalLayoutListener() {
             @Override public void onGlobalLayout() { if (sv.getHeight() > 0) label.run(); }
+        };
+        sv.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override public void onViewAttachedToWindow(View v) {
+                android.view.ViewTreeObserver vto = sv.getViewTreeObserver();
+                if (vto.isAlive()) { vto.removeOnGlobalLayoutListener(gll); vto.addOnGlobalLayoutListener(gll); }
+            }
+            @Override public void onViewDetachedFromWindow(View v) {
+                android.view.ViewTreeObserver vto = sv.getViewTreeObserver();
+                if (vto.isAlive()) vto.removeOnGlobalLayoutListener(gll);
+            }
         });
+        if (sv.isAttachedToWindow()) {
+            android.view.ViewTreeObserver vto = sv.getViewTreeObserver();
+            if (vto.isAlive()) vto.addOnGlobalLayoutListener(gll);
+        }
         return box;
     }
 

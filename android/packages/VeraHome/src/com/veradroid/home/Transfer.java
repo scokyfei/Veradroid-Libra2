@@ -99,7 +99,8 @@ final class Transfer {
 
     final Context ctx;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final ExecutorService pool = Executors.newCachedThreadPool();
+    private final ExecutorService pool = Executors.newFixedThreadPool(16);
+    private final java.util.concurrent.Semaphore connLimit = new java.util.concurrent.Semaphore(16);
     private final SecureRandom rnd = new SecureRandom();
     private ServerSocket server;
     private volatile boolean running;
@@ -112,6 +113,7 @@ final class Transfer {
     private long idleMs = 30 * 60 * 1000L;
     private long lastUse, lastPoke;
     private int failures;
+    private int totalFailures;
     private long lockedUntil;
     final List<Task> tasks = new ArrayList<Task>();
     private int taskSeq = 0;
@@ -194,7 +196,7 @@ final class Transfer {
         session = Long.toHexString(rnd.nextLong()) + Long.toHexString(rnd.nextLong());
         csrf = Long.toHexString(rnd.nextLong()) + Long.toHexString(rnd.nextLong());
         if (admin == null) admin = new WebAdmin(this, ctx);
-        failures = 0; lockedUntil = 0;
+        failures = 0; totalFailures = 0; lockedUntil = 0;
         // “自动关闭”的设置：以前只有从设置页打开时才读，从下拉面板 / 传书页打开一律 30 分钟
         try { setIdleMinutes(Store.prefs(ctx, "home").getInt("xfer_idle", 30)); } catch (Throwable ignored) { }
         running = true;
@@ -260,7 +262,13 @@ final class Transfer {
         while (running) {
             try {
                 final Socket s = server.accept();
-                pool.execute(new Runnable() { @Override public void run() { handle(s); } });
+                if (!connLimit.tryAcquire()) {
+                    try { s.close(); } catch (Exception ignored) { }
+                    continue;
+                }
+                pool.execute(new Runnable() { @Override public void run() {
+                    try { handle(s); } finally { connLimit.release(); }
+                } });
             } catch (Exception e) {
                 if (!running) break;
             }
@@ -392,6 +400,11 @@ final class Transfer {
         // 只认用 IP 地址（或 localhost / .local）打开的请求：挡住 DNS 重绑定——恶意网站把自己的域名解析到 Kobo 的 IP，
         // 浏览器就会让那个网站的脚本来访问这里（比如慢慢试 PIN）。Kobo 屏幕上给的地址本来就是 IP。
         if (!hostOk(r.h.get("host"))) { send(out, 403, "text/plain; charset=utf-8", "请用 Kobo 屏幕上显示的 IP 地址打开".getBytes("UTF-8"), null); return; }
+        if (LockScreen.showing()) {
+            if (r.path.startsWith("/api/") || r.path.equals("/login")) json(out, 423, obj("ok", false, "msg", "设备已锁屏，请先在 Kobo 上解锁"));
+            else send(out, 423, "text/plain; charset=utf-8", "设备已锁屏，请先在 Kobo 上解锁后再使用网页管理".getBytes("UTF-8"), null);
+            return;
+        }
         if (r.method.equals("GET") && (r.path.equals("/") || r.path.equals("/index.html"))) {
             send(out, 200, "text/html; charset=utf-8", page(), null);
             return;
@@ -400,7 +413,7 @@ final class Transfer {
             String given = new String(body(r, in, 256), "UTF-8").trim();
             if (given.startsWith("pin=")) given = given.substring(4);
             int verdict = checkPin(given);
-            if (verdict == 2) json(out, 429, obj("ok", false, "msg", "输错次数太多，请 1 分钟后再试"));
+            if (verdict == 2) json(out, 429, obj("ok", false, "msg", lockWaitMsg()));
             else if (verdict == 0) send(out, 200, "application/json", "{\"ok\":true}".getBytes("UTF-8"), "Set-Cookie: vdt=" + session + "; Path=/; HttpOnly; SameSite=Strict\r\n");
             else json(out, 401, obj("ok", false, "msg", "PIN 不对"));
             return;
@@ -499,17 +512,39 @@ final class Transfer {
     }
 
     /**
-     * 0 = PIN 对，1 = 不对，2 = 锁定中。检查锁定、计数、比对在同一把锁里：以前并发连接都能先通过锁定检查再各试一个 PIN，
-     * 4 位 PIN 几秒就能试完。登录和“加 SSH 公钥”前的再次确认共用这一个计数。
+     * 0 = PIN 对，1 = 不对，2 = 锁定中。每输错 5 次等待时间翻倍（1 分钟起，最长 6 小时），累计错 20 次自动更换 PIN 并令旧会话失效。
      */
     int checkPin(String given) {
         if (given == null) given = "";
         synchronized (loginLock) {
-            if (System.currentTimeMillis() < lockedUntil) return 2;
-            if (pin.length() == 4 && constEq(given, pin)) { failures = 0; return 0; }
-            if (++failures >= 5) { lockedUntil = System.currentTimeMillis() + 60000; failures = 0; }
+            long now = System.currentTimeMillis();
+            if (now < lockedUntil) return 2;
+            if (pin.length() == 4 && constEq(given, pin)) { failures = 0; totalFailures = 0; return 0; }
+            failures++;
+            totalFailures++;
+            if (totalFailures >= 20) {
+                pin = String.format(Locale.US, "%04d", rnd.nextInt(10000));
+                session = Long.toHexString(rnd.nextLong()) + Long.toHexString(rnd.nextLong());
+                csrf = Long.toHexString(rnd.nextLong()) + Long.toHexString(rnd.nextLong());
+                failures = 0;
+                totalFailures = 0;
+                lockedUntil = now + 15 * 60 * 1000L;
+                return 2;
+            }
+            if (failures >= 5) {
+                int step = Math.min(8, Math.max(0, (totalFailures / 5) - 1));
+                long wait = Math.min(6L * 3600L * 1000L, 60000L << step);
+                lockedUntil = now + wait;
+                failures = 0;
+            }
             return 1;
         }
+    }
+
+    String lockWaitMsg() {
+        long rem = Math.max(1000L, lockedUntil - System.currentTimeMillis());
+        long mins = (rem + 59999L) / 60000L;
+        return "输错次数太多，请 " + mins + " 分钟后再试（如持续错误将自动更换 PIN）";
     }
 
     // Kobo 的书库会把 documents 里的 .sh 当成“书”，点一下就以 root 运行（VeraDroid 自己的启动入口就是这样）。

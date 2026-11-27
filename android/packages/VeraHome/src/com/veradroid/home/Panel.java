@@ -100,10 +100,12 @@ final class Panel {
     private View lightRow, warmRow, sleepRow;
     private Check autoLight;
     private final LinearLayout[] pages = new LinearLayout[4];
+    private final android.widget.ScrollView[] pageScrollers = new android.widget.ScrollView[4];
     private static final int P_MAIN = 0, P_DISPLAY = 1, P_MORE = 2, P_NOTES = 3;
     private static final String[] PAGE_TITLE = { "", "显示", "更多", "通知" };
     private int current = P_MAIN;
     private final boolean[] built = new boolean[4];
+    private long modeGuardUntil, flashGuardUntil;
 
     // 第一屏的圆形开关（设置里可以自己挑 3 到 6 个、排顺序，键 quick）：id -> 开关
     private final java.util.Map<String, Round> quick = new java.util.LinkedHashMap<String, Round>();
@@ -184,8 +186,19 @@ final class Panel {
         for (int i = 0; i < pages.length; i++) {
             LinearLayout p = new LinearLayout(ctx);
             p.setOrientation(LinearLayout.VERTICAL);
-            p.setVisibility(i == 0 ? View.VISIBLE : View.GONE);
-            content.addView(p, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            if (i == P_NOTES) {
+                p.setVisibility(View.GONE);
+                content.addView(p, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            } else {
+                android.widget.ScrollView sv = new android.widget.ScrollView(ctx);
+                sv.setFillViewport(true);
+                sv.setVerticalScrollBarEnabled(false);
+                sv.setOverScrollMode(View.OVER_SCROLL_NEVER);
+                sv.addView(p, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                sv.setVisibility(i == 0 ? View.VISIBLE : View.GONE);
+                content.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                pageScrollers[i] = sv;
+            }
             pages[i] = p;
         }
         // 面板底边：一条粗黑线，和下面的应用明确分开
@@ -195,10 +208,13 @@ final class Panel {
         build(P_MAIN);
     }
 
-    /** 高度固定为半屏多一点：换到“显示”“更多”时面板不变大变小。 */
+    /** 高度：竖屏半屏多一点，横屏与矮屏放宽到 80%（各分页可纵向滚动）。 */
     private WindowManager.LayoutParams params() {
+        android.util.DisplayMetrics dm = ctx.getResources().getDisplayMetrics();
+        boolean compact = dm.widthPixels > dm.heightPixels || dm.heightPixels < dp(700);
+        int h = (int) (dm.heightPixels * (compact ? 0.80 : 0.52));
         WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, (int) (ctx.getResources().getDisplayMetrics().heightPixels * 0.52),
+            ViewGroup.LayoutParams.MATCH_PARENT, h,
             WindowManager.LayoutParams.TYPE_SYSTEM_ALERT,      // 比状态栏那条（TYPE_PHONE）高一层，盖在它上面，不用先把它撤掉
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.OPAQUE);
@@ -218,11 +234,13 @@ final class Panel {
         if (attached) Perf.measure(root, "panel (reused)");
         paintClock();
         readStatus();
+        if (pageScrollers[current] != null) pageScrollers[current].scrollTo(0, 0);
         if (!attached) {
             Perf.measure(root, "panel");
             try { wm.addView(frame, params()); attached = true; }
             catch (Throwable t) { android.util.Log.w("VeraHome", "panel: " + t); showing = false; return; }
         } else {
+            try { wm.updateViewLayout(frame, params()); } catch (Throwable ignored) { }
             frame.setVisibility(View.VISIBLE);
         }
         HostLink.cmd("status");   // 只是请宿主把状态文件写新（电量、亮度），不改任何设置
@@ -256,6 +274,7 @@ final class Panel {
         HostLink.epdHint(PANEL_HINT_MS, PANEL_HINT_PCT);
         frame.setVisibility(View.GONE);
         if (current != P_MAIN) show(P_MAIN);
+        if (pageScrollers[P_MAIN] != null) pageScrollers[P_MAIN].scrollTo(0, 0);
     }
 
     private void destroy() {
@@ -503,7 +522,11 @@ final class Panel {
         clock.setVisibility(main ? View.VISIBLE : View.GONE);
         info.setVisibility(main ? View.VISIBLE : View.INVISIBLE);
         bellBtn.setVisibility(idx == P_NOTES ? View.INVISIBLE : View.VISIBLE);
-        for (int i = 0; i < pages.length; i++) pages[i].setVisibility(i == idx ? View.VISIBLE : View.GONE);
+        for (int i = 0; i < pages.length; i++) {
+            View pv = pageScrollers[i] != null ? (View) pageScrollers[i] : pages[i];
+            pv.setVisibility(i == idx ? View.VISIBLE : View.GONE);
+        }
+        if (pageScrollers[idx] != null) pageScrollers[idx].scrollTo(0, 0);
         if (fresh) { seenStatus = null; readStatus(); }   // 新搭的控件按当前状态填一次
         if (idx == P_DISPLAY) readLocal();
         if (idx == P_NOTES) loadNotes();
@@ -618,7 +641,7 @@ final class Panel {
         else if ("switch".equals(id)) { startActivity(new Intent(ctx, SwitcherActivity.class)); finish(); }
         else if ("restart".equals(id)) { HostLink.cmd("restart"); finish(); }
         else if ("stop".equals(id)) HostLink.cmd("stop");
-        else if ("clean".equals(id)) { final String prev = Cleaner.previousApp(ctx); finish(); cleanNow(ctx, prev); }
+        else if ("clean".equals(id)) { final String prev = Cleaner.foregroundApp(ctx); finish(); cleanNow(ctx, prev); }
     }
 
     /** 面板的“清后台”：除了前台那个，后台的用户应用都停掉，在屏幕下方提示清了几个、多出多少内存。 */
@@ -667,11 +690,17 @@ final class Panel {
     /** “显示”：墨水屏相关的显示设置。全部即时生效。 */
     private void buildDisplay(LinearLayout p) {
         mode = new Seg(ctx, new String[] { "均衡", "灰度最准", "最快" }, 15, new Seg.Listener() {
-            @Override public void onPick(int i) { HostLink.settings("KFB_MODE=" + MODE_V[i] + "\n"); }
+            @Override public void onPick(int i) {
+                modeGuardUntil = android.os.SystemClock.uptimeMillis() + 2500L;
+                HostLink.settings("KFB_MODE=" + MODE_V[i] + "\n");
+            }
         });
         p.addView(labeled("刷新方式", mode, 76));
         flash = new Seg(ctx, new String[] { "不全刷", "每页", "3 页", "6 页", "8 页" }, 15, new Seg.Listener() {
-            @Override public void onPick(int i) { HostLink.settings("KFB_FLASH=" + FLASH_V[i] + "\n"); }
+            @Override public void onPick(int i) {
+                flashGuardUntil = android.os.SystemClock.uptimeMillis() + 2500L;
+                HostLink.settings("KFB_FLASH=" + FLASH_V[i] + "\n");
+            }
         });
         p.addView(labeled("整屏刷新", flash, 76));
         font = new Seg(ctx, new String[] { "小", "标准", "大", "特大" }, 15, new Seg.Listener() {
@@ -750,7 +779,7 @@ final class Panel {
         cleanLabel = (TextView) bigButton("清理后台", new View.OnClickListener() {
             @Override public void onClick(View v) {
                 cleanLabel.setText("清理中…");
-                String prev = Cleaner.previousApp(ctx);   // 打开面板前正在用的应用，清理时保留
+                String prev = Cleaner.foregroundApp(ctx);   // 在第三方应用里打开面板时保留前台应用；桌面触发时不跳过后台应用
                 Cleaner.run(ctx, prev, new Cleaner.Done() {
                     @Override public void done(int stopped, long freedMb) {
                         cleanLabel.setText(stopped == 0 ? "没有后台应用" : "已清理 " + stopped + " 个");
@@ -773,7 +802,7 @@ final class Panel {
         final TextView opt = (TextView) bigButton("优化机器状态（清后台 · 提速 · 省电）", null);
         opt.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) {
             opt.setText("正在优化…");
-            Optimizer.run(ctx, Cleaner.previousApp(ctx), new Optimizer.Done() { @Override public void done(Optimizer.Result r) {
+            Optimizer.run(ctx, Cleaner.foregroundApp(ctx), new Optimizer.Done() { @Override public void done(Optimizer.Result r) {
                 StringBuilder sb = new StringBuilder(r.summary());
                 for (Optimizer.Suggestion s : r.tips) sb.append("\n建议：").append(s.text);
                 opt.setText(sb.toString());
@@ -871,8 +900,8 @@ final class Panel {
         lightfOn = Math.max(0, Math.min(3, HostLink.num(cfg, "KFB_LIGHTF", 0)));
         if (lightfOn > 0) lightfLast = lightfOn;
         paintToggles();
-        if (mode != null) pick(mode, MODE_V, cfg.get("KFB_MODE"), 0);
-        if (flash != null) pick(flash, FLASH_V, cfg.get("KFB_FLASH"), 0);
+        if (mode != null && nowUptime >= modeGuardUntil) pick(mode, MODE_V, cfg.get("KFB_MODE"), 0);
+        if (flash != null && nowUptime >= flashGuardUntil) pick(flash, FLASH_V, cfg.get("KFB_FLASH"), 0);
         String c = cfg.get("KFB_CONTRAST");
         contrastIdx = nearest(CONTRAST, c, 1);
         set(contrastValue, CONTRAST[contrastIdx]);

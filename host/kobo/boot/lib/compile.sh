@@ -58,7 +58,7 @@ data_pkgs() {
     for d in $SYS/data/app/*-[0-9]*; do
         [ -d "$d" ] || continue
         p=${d##*/}; p=${p%-*}
-        case "$p" in *[!A-Za-z0-9._]*|'') continue ;; esac
+        case "$p" in *[!A-Za-z0-9._]*|''|com.veradroid.home|com.veradroid.ime) continue ;; esac
         echo "$p"
     done | sort -u
 }
@@ -99,6 +99,7 @@ compile_low_big() { [ "${COMPILE_BIG_LOW:-on}" != off ] && lowmem_ram && compile
 compile_pkg_mode() { if compile_low_big "$1"; then echo verify-at-runtime; else echo "$2"; fi; }   # pkg mode
 # 这个包要不要编（$2=force 时只要装着就编）
 compile_needed() { # pkg [force]
+    case "$1" in com.veradroid.home|com.veradroid.ime) [ "$2" = force ] || return 1 ;; esac
     app_dir "$1" >/dev/null || return 1
     [ "$2" = force ] && return 0
     compile_done_filter "$(odex_filter "$1")" && return 1
@@ -113,7 +114,8 @@ compile_needed() { # pkg [force]
 
 compile_status() { # KEY=value...
     [ -d $X/ctl ] || return 0
-    printf '%s\n' "$@" > $CST.tmp 2>/dev/null && chmod 644 $CST.tmp 2>/dev/null && mv -f $CST.tmp $CST
+    _cst_tmp="$CST.tmp.$$"
+    printf '%s\n' "$@" > "$_cst_tmp" 2>/dev/null && chmod 644 "$_cst_tmp" 2>/dev/null && mv -f "$_cst_tmp" "$CST" || rm -f "$_cst_tmp" 2>/dev/null
 }
 # 排队（去重）。$2=force：强制重编
 compile_enqueue() { # pkg [force]
@@ -396,10 +398,22 @@ compile_babysit_stop() { # 原因 包 日志
 # dex2oat 线程调成 nice 19 + IO 空闲（ionice -c3；没有 ionice 就只调 nice）。内存低到危险时直接杀掉 dex2oat：
 # 编译失败只是应用继续用解释执行，总比让 lowmemorykiller 杀前台应用或让机器换页卡死好。
 compile_babysit() { # cmd 的 pid [包]
-    killed=; cbs_miss=; t0=$(cut -d. -f1 /proc/uptime)
+    killed=; cbs_miss=; active_s=0; last_t=$(cut -d. -f1 /proc/uptime)
     # 没有能用代码的应用（compile_nocode，开始编之前判断：-f 一开始就把旧 odex 删了）：到了前台 / 起了进程也不停
     nocode=; [ -n "$2" ] && [ -f $W/compile.nocode_now ] && nocode=1
     while kill -0 "$1" 2>/dev/null; do
+        now_t=$(cut -d. -f1 /proc/uptime)
+        dt=$((now_t - last_t))
+        [ "$dt" -lt 0 ] && dt=0
+        last_t=$now_t
+        # 扣除容器冻结/息屏时长：冻结期间 dex2oat 被挂起，不应计入 540s 编译超时
+        if [ -f $W/frozen ] || [ -f $W/saver_frozen ]; then
+            sleep 4
+            continue
+        fi
+        # 单轮最多累计 10s，避免刚解冻瞬间把整段冻结间隔算进有效编译时间
+        [ "$dt" -gt 10 ] && dt=2
+        active_s=$((active_s + dt))
         # 已经决定停：cmd 还没返回时每一轮都再停一次这个包的 dex2oat / patchoat，不记日志
         [ -n "$2" ] && [ -n "$killed" ] && [ "$killed" != memory ] && compile_preempt_pkg "$2"
         # 正在编的应用被打开到了前台：停掉，等它离开前台再编（compile_one 重新排队）
@@ -410,19 +424,19 @@ compile_babysit() { # cmd 的 pid [包]
         if [ -n "$2" ] && [ -z "$killed" ] && [ -z "$nocode" ] && compile_app_running "$2"; then
             compile_babysit_stop running "$2" "compile: $2 started while it was being compiled, stopping its dexopt (will finish after it exits)"
         fi
-        # 用户在用、内存紧：停掉，等空闲再编
-        if [ -n "$2" ] && [ -z "$killed" ] && compile_user_active && [ "$(mem_avail_mb)" -lt "$(compile_active_abort_mb)" ]; then
+        # 用户在用、内存紧：停掉，等空闲再编（无可用 odex 的轻量恢复编译不被中途打断）
+        if [ -n "$2" ] && [ -z "$killed" ] && [ -z "$nocode" ] && compile_user_active && [ "$(mem_avail_mb)" -lt "$(compile_active_abort_mb)" ]; then
             compile_babysit_stop busy "$2" "compile: device in use and only $(mem_avail_mb) MB available, stopping dexopt of $2 (will retry when idle)"
         fi
-        # 自己的超时（默认 540 秒，小于 PackageManager 10 分钟看门狗）：超时后无论前面有没有停过都强杀
-        if [ $(( $(cut -d. -f1 /proc/uptime) - t0 )) -ge ${COMPILE_MAX_S:-540} ]; then
+        # 自己的超时（默认 540 秒有效编译时间，小于 PackageManager 10 分钟看门狗）：超时后无论前面有没有停过都强杀
+        if [ "$active_s" -ge "${COMPILE_MAX_S:-540}" ]; then
             cbs_k=
             for p in $(pgrep dex2oat 2>/dev/null) $(pgrep patchoat 2>/dev/null); do kill -9 "$p" 2>/dev/null && cbs_k=1; done
             if [ -z "$killed" ]; then
-                t "compile: still running after ${COMPILE_MAX_S:-540}s, aborting dex2oat"
+                t "compile: still running after ${active_s}s active (limit ${COMPILE_MAX_S:-540}s), aborting dex2oat"
                 killed=timeout; echo timeout > $W/compile.abort
             elif [ -n "$cbs_k" ] && [ "$cbs_miss" != timeout ]; then
-                cbs_miss=timeout; t "compile: dex2oat still running ${COMPILE_MAX_S:-540}s after start although stopped ($killed), killed again"
+                cbs_miss=timeout; t "compile: dex2oat still running ${active_s}s active although stopped ($killed), killed again"
             fi
         fi
         for p in $(pgrep dex2oat 2>/dev/null); do

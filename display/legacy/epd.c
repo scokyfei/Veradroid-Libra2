@@ -166,11 +166,14 @@ static int fb2_ok(void)
     fb2map = m;
     return 1;
 }
+static size_t fb_map_sz = 0;
 /* page 0 / 1 of the shared buffer (pages of pb bytes) or page 2 */
 static const uint8_t *page_at(const uint8_t *shm, int page, size_t pb)
 {
     if (page == 2 && fb2_ok()) return fb2map;
-    return shm + (size_t)(page & 1) * pb;
+    size_t off = (size_t)(page & 1) * pb;
+    if (fb_map_sz > 0 && off + pb > fb_map_sz) off = 0;
+    return shm + off;
 }
 static double g_gamma = 1.3;
 static int g_invert = 0;      /* 1: invert the picture (white on black) */
@@ -943,7 +946,7 @@ static void set_wfm(FBInkConfig *c, int mode, WFM_MODE_INDEX_T auto_wfm)
     case M_DU:    c->wfm_mode = WFM_DU; break;
     case M_GC16:  c->wfm_mode = WFM_GC16; break;
     case M_REAGL: c->wfm_mode = WFM_REAGL; break;
-    case M_CLEAN: c->wfm_mode = WFM_GL16; c->is_flashing = true; break;   /* FULL GL16: re-drives pixels DU left 1-bit without white->white flash */
+    case M_CLEAN: c->wfm_mode = WFM_GL16; c->is_flashing = (g_invert || g_dark_page) ? false : true; break;   /* GL16 cleanup: non-flashing in night/invert mode */
     case M_QPASS: c->wfm_mode = no_reagl ? WFM_GL16 : WFM_REAGL; c->is_flashing = true; break;   /* FULL: every pixel */
     default:      c->wfm_mode = auto_wfm; break;
     }
@@ -2133,7 +2136,16 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
     prev_y8 = malloc((size_t)W * H);
     if (!cur_y8 || !prev_y8) return 1;
     if (g_rot) memset(cur_y8, 0xff, (size_t)W * H);   /* rotated: columns >= VW are never written */
-    uint8_t *fbmem = mmap(NULL, (size_t)W * H * 4 * 2, PROT_READ, MAP_SHARED, sfd, 0);
+    struct stat fb_st;
+    size_t want_sz = (size_t)LW * LH * 4 * 2;
+    size_t panel_sz = (size_t)W * H * 4 * 2;
+    if (panel_sz > want_sz) want_sz = panel_sz;
+    fb_map_sz = (fstat(sfd, &fb_st) == 0 && fb_st.st_size > 0) ? (size_t)fb_st.st_size : want_sz;
+    if (fb_map_sz < (size_t)LW * LH * 4) {
+        fprintf(stderr, "epd: shm too small (%zu < %zu)\n", fb_map_sz, (size_t)LW * LH * 4);
+        return 1;
+    }
+    uint8_t *fbmem = mmap(NULL, fb_map_sz, PROT_READ, MAP_SHARED, sfd, 0);
     if (fbmem == MAP_FAILED) { perror("epd: mmap shm"); return 1; }
     mkfifo(fifo, 0666);
     chmod(fifo, 0666);
@@ -2301,7 +2313,8 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                 }
                 if (g_tlog) fprintf(stderr, "[%lld] epd: scroll cleanup %dx%d+%d+%d\n", nowt, x1 - x0, y1 - y0, x0, y0);
                 g_cleaning = 1;
-                if (big) push_region(0, 0, W, H, M_QPASS); else push_region(x0, y0, x1, y1, M_QPASS);
+                int sc_mode = (g_invert || g_dark_page) ? M_CLEAN : M_QPASS;
+                if (big) push_region(0, 0, W, H, sc_mode); else push_region(x0, y0, x1, y1, sc_mode);
                 g_cleaning = 0;
                 scroll_pwr(0);
                 if (qp_valid && (big || (qp_x0 >= x0 && qp_y0 >= y0 && qp_x1 <= x1 && qp_y1 <= y1))) { qp_valid = 0; qp_n = 0; qp_lowq = 0; qp_done = nowt; }

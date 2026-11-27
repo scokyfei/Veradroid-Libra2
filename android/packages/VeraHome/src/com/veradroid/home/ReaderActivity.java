@@ -1765,12 +1765,16 @@ public class ReaderActivity extends Activity {
     private Typeface cachedTypeface;
     private Typeface typeface() {
         if (fontPath != null && fontPath.length() > 0) {
-            if (fontPath.equals(cachedFontPath) && cachedTypeface != null) return cachedTypeface;
+            if (fontPath.equals(cachedFontPath)) return cachedTypeface != null ? cachedTypeface : Typeface.DEFAULT;
             try {
                 cachedTypeface = Typeface.createFromFile(fontPath);
                 cachedFontPath = fontPath;
                 return cachedTypeface;
-            } catch (Throwable ignored) { }
+            } catch (Throwable ignored) {
+                // 字体加载失败时同样缓存回退结果，避免每翻一页重复解析损坏字体
+                cachedFontPath = fontPath;
+                cachedTypeface = Typeface.DEFAULT;
+            }
         }
         return Typeface.DEFAULT;
     }
@@ -1791,10 +1795,19 @@ public class ReaderActivity extends Activity {
      */
     private int rebuildGen;
     private void rebuildKeepPosition() {
-        if (pages.isEmpty()) { applyStyle(); return; }
-        Page cur = pages.get(Math.max(0, Math.min(pages.size() - 1, page)));
-        final int chapter = cur.chapter, offset = cur.start;       // 按字符位置：换了字号 / 行距 / 边距还停在同一段文字
-        final List<Chapter> chs = new ArrayList<Chapter>(chapters);
+        final List<Chapter> srcChs = !chapters.isEmpty() ? chapters : preChapters;
+        if (pages.isEmpty() && (srcChs == null || srcChs.isEmpty() || provIndex < 0)) { applyStyle(); return; }
+        final int chapter, offset;
+        if (!pages.isEmpty()) {
+            Page cur = pages.get(Math.max(0, Math.min(pages.size() - 1, page)));
+            chapter = cur.chapter;
+            offset = cur.start;
+        } else {
+            // 正在后台分页期间连续调整字号 / 排版：基于当前临时页立即重排并启动新一轮后台分页，不丢弃调整
+            chapter = provIndex;
+            offset = provStart;
+        }
+        final List<Chapter> chs = new ArrayList<Chapter>(srcChs);
         final Geometry g = geometry();
         if (chapter < 0 || chapter >= chs.size()) { buildPages(); page = pageAt(chapter, offset); showText(); return; }
         Chapter c = chs.get(chapter);

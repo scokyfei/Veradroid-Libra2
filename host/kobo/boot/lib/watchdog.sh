@@ -304,10 +304,16 @@ watchdog() {
     last_st_ip=
     last_bg_fg=
     last_bg_t=0
+    last_cfg_sig=$(stat -c '%Y %s' "$SYS/settings.conf" 2>/dev/null || true)
     while :; do
         if [ -f $W/saver_frozen ] || [ -f $W/frozen ]; then sleep_for=60; else sleep_for=20; fi
         sleep $sleep_for
         kill -0 $P 2>/dev/null || { t "system exited"; log_release; sh $VD/boot/stop.sh >/dev/null 2>&1; break; }
+        cur_cfg_sig=$(stat -c '%Y %s' "$SYS/settings.conf" 2>/dev/null || true)
+        if [ "$cur_cfg_sig" != "$last_cfg_sig" ]; then
+            last_cfg_sig=$cur_cfg_sig
+            type settings_load >/dev/null 2>&1 && settings_load 2>/dev/null || true
+        fi
         lmk_kernel_tune 2>/dev/null || true
         host_oom_protect
         log_cap $W/epd.log 262144; log_cap $W/input.log 131072; log_cap $W/input.err 65536; log_cap $W/umtprd.log 131072; log_cap $W/bt.log 65536; log_cap $W/bt-audio.log 65536; log_cap $W/bluealsa.log 65536

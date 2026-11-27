@@ -81,6 +81,7 @@ class PageScrollView extends ScrollView {
      * 内容没有重新排版过（onLayout 没来过、垫的空白也没变）时，用上次算好的。
      */
     private int layoutGen, stopsGen = -1, stopsPad, stopsH;
+    private int lastSyncedPages = -1, lastSyncedPage = -1;
     private java.util.List<Integer> stopsCache;
     @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
         inLayout = true;
@@ -92,6 +93,24 @@ class PageScrollView extends ScrollView {
             int max = Math.max(0, getChildAt(0).getHeight() - getHeight());
             int y = Math.min(pageY, max);
             if (y != getScrollY()) super.scrollTo(0, y);
+        }
+        // 动态列表增删条目或容器尺寸变化时，同步通知页码条更新当前页 / 总页数
+        if (onPage != null && getHeight() > 0) {
+            int pCount = pages(), pCur = currentPage();
+            if (pCount != lastSyncedPages || pCur != lastSyncedPage) {
+                lastSyncedPages = pCount;
+                lastSyncedPage = pCur;
+                post(onPage);
+            }
+        }
+    }
+
+    @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        if (h != oldh || w != oldw) {
+            stopsCache = null;
+            lastSyncedPages = -1;
+            if (onPage != null && h > 0) post(onPage);
         }
     }
 

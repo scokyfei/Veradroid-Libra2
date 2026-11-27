@@ -193,8 +193,8 @@ cmd_listen() {
             apkg=${a%%|*}; aspec=${a#*|}
             rm -f "$SYS/settings.app"
             if [ "$apkg" != home ] && [ -n "$aspec" ] && [ "$aspec" != "$a" ]; then
-                printf '%s\n' "$aspec" | tr ';' '\n' | grep -E '^KFB_(CONTRAST|DITHER|FLASH|INVERT|LIGHTF|DARKEN|MODE|SETTLE|HOLD|SMOOTH|PACE|CLEAN|REAGL_MIN|SCROLLDU|IMG|SCROLLDELAY|SCROLLSTYLE|GCN|NEWWIN|MONO|MAXDEFER|FLIPINPUT|ECLIPSE|DARKCRUSH|HEAVY_FLASH|IMG_DITHER|ANIM_MODE|ANIM_DIR|ANIM_STEPS|ANIM_MIN)=[0-9.]{1,6}$' > "$SYS/settings.app.tmp"
-                [ -s "$SYS/settings.app.tmp" ] && mv -f "$SYS/settings.app.tmp" "$SYS/settings.app" || rm -f "$SYS/settings.app.tmp"
+                printf '%s\n' "$aspec" | tr ';' '\n' | grep -E '^(KFB_(CONTRAST|DITHER|FLASH|INVERT|LIGHTF|DARKEN|MODE|SETTLE|HOLD|SMOOTH|PACE|CLEAN|REAGL_MIN|SCROLLDU|IMG|SCROLLDELAY|SCROLLSTYLE|GCN|NEWWIN|MONO|MAXDEFER|FLIPINPUT|ECLIPSE|DARKCRUSH|HEAVY_FLASH|IMG_DITHER|ANIM_MODE|ANIM_DIR|ANIM_STEPS|ANIM_MIN)=[0-9.]{1,6}|KFB_SCROLLWFM=(a2|du))$' > "$SYS/settings.app.tmp.$$"
+                [ -s "$SYS/settings.app.tmp.$$" ] && mv -f "$SYS/settings.app.tmp.$$" "$SYS/settings.app" || rm -f "$SYS/settings.app.tmp.$$"
             fi
             settings_load 2>/dev/null || true
             settings_publish
@@ -206,29 +206,26 @@ cmd_listen() {
         apply)   settings_apply ;;
         rotate)
             case "$a" in 0|90|180|270)
-                touch "$SYS/settings.conf"
-                grep -v "^KFB_ROTATE=" "$SYS/settings.conf" > "$SYS/settings.conf.tmp" 2>/dev/null || true
-                echo "KFB_ROTATE=$a" >> "$SYS/settings.conf.tmp"; mv -f "$SYS/settings.conf.tmp" "$SYS/settings.conf"
+                settings_conf_set KFB_ROTATE "$a" || true
                 settings_load; settings_publish; rotate_apply ;;
             esac ;;
         autorot)
             case "$a" in 0|90|180|270)
-                touch "$SYS/settings.conf"
-                grep -v "^KFB_ROTATE=" "$SYS/settings.conf" > "$SYS/settings.conf.tmp" 2>/dev/null || true
-                echo "KFB_ROTATE=$a" >> "$SYS/settings.conf.tmp"; mv -f "$SYS/settings.conf.tmp" "$SYS/settings.conf"
+                settings_conf_set KFB_ROTATE "$a" || true
                 echo "$a" > "$W/rotate"
                 settings_load; settings_publish; gestures_write ;;
             esac ;;
         invert)
             cur=$(sed -n 's/^KFB_INVERT=//p' "$X/settings" 2>/dev/null); [ "$cur" = 1 ] && n=0 || n=1
-            echo "KFB_INVERT=$n" > "$X/ctl/settings.new"; settings_apply ;;
+            settings_conf_set KFB_INVERT "$n" || true
+            settings_load; settings_publish
+            epd_send SET "$KFB_CONTRAST" "$KFB_DITHER" "$KFB_FLASH" "$KFB_INVERT" "$KFB_MODE" "$KFB_SETTLE" "${KFB_LIGHTF:-0}" "${KFB_DARKEN:-0}"
+            status_write ;;
         light)   numeric "$a" && kobo_light_set "$a" && status_write ;;
         warmth)  numeric "$a" && kobo_warmth_set "$a" && status_write ;;
         sleeptime)
             if numeric "$a"; then
-                touch "$SYS/settings.conf"
-                grep -v "^SLEEP_TIMEOUT=" "$SYS/settings.conf" > "$SYS/settings.conf.tmp" 2>/dev/null || true
-                echo "SLEEP_TIMEOUT=$a" >> "$SYS/settings.conf.tmp"; mv -f "$SYS/settings.conf.tmp" "$SYS/settings.conf"
+                settings_conf_set SLEEP_TIMEOUT "$a" || true
                 SLEEP_TIMEOUT=$a; status_write
             fi ;;
         fwd)     numeric "$a" && fwd_on "$a" ;;
@@ -293,9 +290,7 @@ cmd_listen() {
         dns)
             case "$a" in
                 auto|aliyun|tencent|google)
-                    touch "$SYS/settings.conf"
-                    grep -v "^DNS_MODE=" "$SYS/settings.conf" > "$SYS/settings.conf.tmp" 2>/dev/null || true
-                    echo "DNS_MODE=$a" >> "$SYS/settings.conf.tmp"; mv -f "$SYS/settings.conf.tmp" "$SYS/settings.conf"
+                    settings_conf_set DNS_MODE "$a" || true
                     settings_load; settings_publish; dns_apply ;;
             esac ;;
         esac

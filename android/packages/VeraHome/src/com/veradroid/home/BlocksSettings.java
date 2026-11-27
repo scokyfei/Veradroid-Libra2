@@ -1134,7 +1134,7 @@ final class BlocksSettings {
     /** 快捷应用：点一下加入（按点的先后排），再点一下拿掉；最多 5 个。 */
     private void quickApps() {
         final List<ResolveInfo> apps = a.appList();
-        if (apps.isEmpty()) { VeraToast.show(a, "还没有安装应用"); return; }
+        if (apps == null || apps.isEmpty()) { VeraToast.show(a, "应用列表仍在加载，请稍候再试"); return; }
         final List<String> chosen = new ArrayList<String>();
         for (String s : prefs.getString("blk_quick", "").split(",")) if (s.length() > 0) chosen.add(s);
         final LinearLayout box = new LinearLayout(a);

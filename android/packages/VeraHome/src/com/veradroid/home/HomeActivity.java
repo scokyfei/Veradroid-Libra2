@@ -310,6 +310,7 @@ public class HomeActivity extends Activity {
         try { unregisterReceiver(pkgReceiver); } catch (Exception ignored) { }
         Lib.removeListener(libListener);
         stopUploadWatch();
+        dropWarm();
         super.onDestroy();
     }
 

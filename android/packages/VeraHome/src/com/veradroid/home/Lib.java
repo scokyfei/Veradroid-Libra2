@@ -137,9 +137,20 @@ final class Lib {
     }
 
     static void markDone(Context c, Book b, boolean done) {
-        Store.prefs(c, "reader").edit().putBoolean("d:" + b.path, done).apply();
+        SharedPreferences.Editor ed = Store.prefs(c, "reader").edit().putBoolean("d:" + b.path, done);
+        if (!done) {
+            // 读至末页（100%）后重新标为未读完时，同步重置已保存的页码与章节偏移，避免刷新进度后立刻变回 100%
+            ed.remove("p:" + b.path).remove("t:" + b.path).remove("c:" + b.path).remove("o:" + b.path).remove("r:" + b.path);
+        }
+        ed.apply();
         b.done = done;
-        if (done) b.percent = 100; else refreshProgress(c);
+        if (done) {
+            b.percent = 100;
+        } else {
+            b.percent = 0;
+            b.lastRead = 0;
+            refreshProgress(c);
+        }
         changed(false);
     }
 

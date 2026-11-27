@@ -41,7 +41,8 @@ final class LockScreen {
     static final int MIN = 4, MAX = 6;
     private static final int ITER = 20000;
     private static final int TRIES = 5;
-    private static final long WAIT_MS = 30000;
+    private static final long WAIT_MS = 30000L;
+    private static final long MAX_WAIT_MS = 3600000L;   // 指数退避上限：1 小时
 
     private static View view;
     private static final Handler H = new Handler(Looper.getMainLooper());
@@ -71,7 +72,7 @@ final class LockScreen {
 
     static boolean valid(String pin) { return pin != null && pin.length() >= MIN && pin.length() <= MAX && pin.matches("[0-9]+"); }
 
-    /** 对就把错误次数清零；错就记一次（满 5 次开始等 30 秒）。在等待中一律算错，不去比对。 */
+    /** 对就把错误次数清零；错就记一次（每满 5 次指数退避等待：30s -> 60s -> 120s ... 最长 1 小时，重启不清零）。 */
     static boolean check(Context c, String pin) {
         SharedPreferences p = prefs(c);
         if (waitMs(c) > 0) return false;
@@ -81,18 +82,22 @@ final class LockScreen {
         if (got != null && slowEquals(got, want)) { p.edit().putInt("fails", 0).putLong("until", 0).commit(); return true; }
         int f = p.getInt("fails", 0) + 1;
         SharedPreferences.Editor e = p.edit().putInt("fails", f);
-        if (f % TRIES == 0) e.putLong("until", System.currentTimeMillis() + WAIT_MS);
+        if (f % TRIES == 0) {
+            int step = Math.min(7, (f / TRIES) - 1);   // 30s * 2^step, capped at 1h
+            long wait = Math.min(MAX_WAIT_MS, WAIT_MS << step);
+            e.putLong("until", System.currentTimeMillis() + wait);
+        }
         e.commit();
         return false;
     }
 
     static int fails(Context c) { return prefs(c).getInt("fails", 0); }
 
-    /** 还要等多久（毫秒）。时钟被往回拨时最多也只等 30 秒。 */
+    /** 还要等多久（毫秒）。时钟被往回拨时最多也只等 1 小时。 */
     static long waitMs(Context c) {
         long until = prefs(c).getLong("until", 0), now = System.currentTimeMillis();
         if (until <= now) return 0;
-        return Math.min(until - now, WAIT_MS);
+        return Math.min(until - now, MAX_WAIT_MS);
     }
 
     static boolean showing() { return view != null; }

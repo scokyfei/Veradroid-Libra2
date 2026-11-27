@@ -54,7 +54,7 @@ final class JustifiedText extends TextView {
             float avail = l.getParagraphRight(line) - left;
             int base = l.getLineBaseline(line);
             if (paraEnd || ve <= s || !drawJustified(canvas, text, s, ve, left, avail, base, p)) {
-                canvas.drawText(text, s, ve, l.getLineLeft(line), base, p);
+                canvas.drawText(text, s, ve, Math.max(left, l.getLineLeft(line)), base, p);
             }
         }
         canvas.restore();

@@ -30,7 +30,12 @@ public class LockSettingsActivity extends Activity {
         page.setOrientation(LinearLayout.VERTICAL);
         page.setBackgroundColor(Color.WHITE);
         page.setPadding(dp(16), dp(8), dp(16), dp(8));
-        setContentView(page);
+        android.widget.ScrollView sv = new android.widget.ScrollView(this);
+        sv.setFillViewport(true);
+        sv.setVerticalScrollBarEnabled(false);
+        sv.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        sv.addView(page, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        setContentView(sv);
         render();
     }
 
@@ -100,18 +105,21 @@ public class LockSettingsActivity extends Activity {
         msg.setPadding(0, 0, 0, dp(10));
         page.addView(msg, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         int sh = getResources().getDisplayMetrics().heightPixels, sw = getResources().getDisplayMetrics().widthPixels;
-        int keyH = Math.max(dp(60), sh / 11), keyW = Math.min((sw - dp(32)) / 3 - dp(12), dp(200));
+        boolean land = sw > sh;
+        int keyH = land ? Math.max(dp(48), Math.min(dp(64), sh / 9)) : Math.max(dp(56), sh / 11);
+        int keyW = Math.min((sw - dp(32)) / 3 - dp(12), dp(land ? 180 : 200));
+        int gapM = dp(land ? 4 : 6);
         String[] keys = { "1", "2", "3", "4", "5", "6", "7", "8", "9", "删除", "0", "确定" };
         for (int r = 0; r < 4; r++) {
             LinearLayout row = new LinearLayout(this);
             row.setGravity(Gravity.CENTER);
             for (int k = 0; k < 3; k++) {
                 final String key = keys[r * 3 + k];
-                Button b = Ui.button(this, key, key.length() == 1 ? 30 : 20, key.equals("确定"), new View.OnClickListener() {
+                Button b = Ui.button(this, key, key.length() == 1 ? (land ? 24 : 30) : (land ? 17 : 20), key.equals("确定"), new View.OnClickListener() {
                     @Override public void onClick(View v) { press(key); }
                 });
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(keyW, keyH);
-                lp.setMargins(dp(6), dp(6), dp(6), dp(6));
+                lp.setMargins(gapM, gapM, gapM, gapM);
                 row.addView(b, lp);
             }
             page.addView(row);

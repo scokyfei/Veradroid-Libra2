@@ -123,7 +123,7 @@ final class WebAdmin {
         if (p.equals("/api/adb/start")) {
             // 开无线调试 = 让有公钥的电脑拿到 Android 的 shell（userdebug 镜像上 adb root 还能拿到 root）：和加公钥一样再输一次 PIN
             int v = t.checkPin(b.optString("pin"));
-            if (v != 0) { Transfer.json(out, 200, Transfer.obj("ok", false, "msg", v == 2 ? "输错次数太多，请 1 分钟后再试" : "PIN 不对")); return true; }
+            if (v != 0) { Transfer.json(out, 200, Transfer.obj("ok", false, "msg", v == 2 ? t.lockWaitMsg() : "PIN 不对")); return true; }
             toast("管理网页打开了无线调试（adb，端口 5555）");
             Transfer.json(out, 200, adb(HostReq.run(ctx, "adbstart", String.valueOf(AdbWifi.minutes(b.optInt("min", 30))), null, 30000)));
             return true;
@@ -946,7 +946,7 @@ final class WebAdmin {
     private JSONObject sshKey(String key, String pin) throws Exception {
         // 加公钥 = 让这把钥匙的主人以后能 root 登录 Kobo：再输一次 PIN（和登录共用错误计数 / 锁定）
         int v = t.checkPin(pin);
-        if (v == 2) return Transfer.obj("ok", false, "msg", "输错次数太多，请 1 分钟后再试");
+        if (v == 2) return Transfer.obj("ok", false, "msg", t.lockWaitMsg());
         if (v != 0) return Transfer.obj("ok", false, "msg", "PIN 不对");
         String[] why = new String[1];
         String line = checkPublicKey(key, why);
@@ -978,7 +978,7 @@ final class WebAdmin {
 
     private JSONObject adbKey(String key, String pin) throws Exception {
         int v = t.checkPin(pin);
-        if (v == 2) return Transfer.obj("ok", false, "msg", "输错次数太多，请 1 分钟后再试");
+        if (v == 2) return Transfer.obj("ok", false, "msg", t.lockWaitMsg());
         if (v != 0) return Transfer.obj("ok", false, "msg", "PIN 不对");
         String[] why = new String[1];
         String line = AdbWifi.checkKey(key, why);

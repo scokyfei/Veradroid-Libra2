@@ -101,16 +101,18 @@ st_info() {
 
 st_last() {
     mkdir -p "$VD/state" 2>/dev/null || true
-    { echo "time=$(date '+%F %T')"; echo "result=$1"; echo "op=$2"; echo "from=$3"; echo "to=$4"; echo "reason=$5"; } > "$ST_LAST.tmp" 2>/dev/null && mv -f "$ST_LAST.tmp" "$ST_LAST"
+    _sl_t="$ST_LAST.tmp.$$"
+    { echo "time=$(date '+%F %T')"; echo "result=$1"; echo "op=$2"; echo "from=$3"; echo "to=$4"; echo "reason=$5"; } > "$_sl_t" 2>/dev/null && mv -f "$_sl_t" "$ST_LAST" || rm -f "$_sl_t" 2>/dev/null
     st_log "result: $1 $2 $3 -> $4 $5"
 }
 
-st_notify() { mkdir -p "$VD/state" 2>/dev/null || true; echo "$*" > "$ST_NOTIFY.tmp" 2>/dev/null && mv -f "$ST_NOTIFY.tmp" "$ST_NOTIFY"; st_notify_flush; }
+st_notify() { mkdir -p "$VD/state" 2>/dev/null || true; _sn_t="$ST_NOTIFY.tmp.$$"; echo "$*" > "$_sn_t" 2>/dev/null && mv -f "$_sn_t" "$ST_NOTIFY" || rm -f "$_sn_t" 2>/dev/null; st_notify_flush; }
 st_notify_last() { st_notify "result $(sed -n 's/^result=//p' "$ST_LAST" | tr -cd 'a-z') $(sed -n 's/^op=//p' "$ST_LAST" | tr -cd 'a-z') $(sed -n 's/^from=//p' "$ST_LAST" | tr -cd '0-9') $(sed -n 's/^to=//p' "$ST_LAST" | tr -cd '0-9')"; }
 
 st_notify_flush() {
     [ -f "$ST_NOTIFY" ] && [ -d "$X/ctl" ] && [ -f "$W/booted" ] || return 0
-    cp "$ST_NOTIFY" "$X/ctl/storage.notice.tmp" 2>/dev/null && chmod 644 "$X/ctl/storage.notice.tmp" && mv -f "$X/ctl/storage.notice.tmp" "$X/ctl/storage.notice" && rm -f "$ST_NOTIFY"
+    _snf_t="$X/ctl/storage.notice.tmp.$$"
+    cp "$ST_NOTIFY" "$_snf_t" 2>/dev/null && chmod 644 "$_snf_t" && mv -f "$_snf_t" "$X/ctl/storage.notice" && rm -f "$ST_NOTIFY" || rm -f "$_snf_t" 2>/dev/null
 }
 
 st_check() {
@@ -128,9 +130,23 @@ st_check() {
 }
 
 st_extend() {
-    cur=$(st_img_mb); [ "$1" -gt "$cur" ] || return 0
-    dd if=/dev/zero of="$SYSTEM_IMG" bs=1M seek=$cur count=$(($1 - cur)) conv=notrunc 2>/dev/null
-    [ "$(st_img_mb)" = "$1" ]
+    cur=$(st_img_mb); tgt=$1
+    [ "$tgt" -gt "$cur" ] || return 0
+    need=$((tgt - cur))
+    # Verify host partition free space (keep at least 64 MB safety reserve) before writing
+    free_kb=$(df -Pk "${SYSTEM_IMG%/*}" 2>/dev/null | awk 'NR==2{print $4}')
+    case "$free_kb" in
+        ''|*[!0-9]*) ;;
+        *) [ $((free_kb / 1024)) -ge $((need + 64)) ] || { st_log "extend refused: only $((free_kb / 1024)) MB free, need $((need + 64)) MB"; return 1; } ;;
+    esac
+    # Extend in safe 16 MB chunks so FAT32 writes stay responsive and low-space errors fail early
+    while [ "$cur" -lt "$tgt" ]; do
+        step=$((tgt - cur))
+        [ "$step" -gt 16 ] && step=16
+        dd if=/dev/zero of="$SYSTEM_IMG" bs=1M seek=$cur count=$step conv=notrunc 2>/dev/null || return 1
+        cur=$((cur + step))
+    done
+    [ "$(st_img_mb)" = "$tgt" ]
 }
 
 st_cut() {

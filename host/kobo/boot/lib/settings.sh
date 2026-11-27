@@ -102,21 +102,83 @@ smooth_apply() {
     esac
 }
 
+settings_conf_lock() {
+    _scl_dir=$W/settings.conf.lock
+    _scl_i=0
+    while ! mkdir "$_scl_dir" 2>/dev/null; do
+        _scl_op=$(cat "$_scl_dir/pid" 2>/dev/null || true)
+        if [ -n "$_scl_op" ] && ! kill -0 "$_scl_op" 2>/dev/null; then
+            rm -rf "$_scl_dir" 2>/dev/null || true
+            continue
+        fi
+        _scl_i=$((_scl_i + 1))
+        [ $_scl_i -ge 50 ] && { rm -rf "$_scl_dir" 2>/dev/null || true; mkdir "$_scl_dir" 2>/dev/null || return 1; break; }
+        usleep 100000 2>/dev/null || sleep 1
+    done
+    _scl_me=
+    [ -r /proc/self/stat ] && read -r _scl_me _ < /proc/self/stat 2>/dev/null || true
+    echo "${_scl_me:-$$}" > "$_scl_dir/pid" 2>/dev/null || true
+    return 0
+}
+
+settings_conf_unlock() {
+    rm -rf "$W/settings.conf.lock" 2>/dev/null || true
+}
+
+settings_conf_set() {
+    _scs_k=$1; _scs_v=$2
+    settings_conf_lock || return 1
+    touch "$SYS/settings.conf" 2>/dev/null || { settings_conf_unlock; return 1; }
+    _scs_tmp="$SYS/settings.conf.tmp.$$.$(cut -d' ' -f1 /proc/uptime 2>/dev/null | tr -d '.')"
+    _scs_ok=1
+    if [ -s "$SYS/settings.conf" ]; then
+        grep -v "^${_scs_k}=" "$SYS/settings.conf" > "$_scs_tmp" 2>/dev/null
+        _g=$?
+        [ "$_g" -le 1 ] && [ -f "$_scs_tmp" ] || _scs_ok=0
+    else
+        : > "$_scs_tmp" 2>/dev/null || _scs_ok=0
+    fi
+    if [ "$_scs_ok" = 1 ] && [ "$_scs_v" != default ] && [ -n "$_scs_v" ]; then
+        if [ "$_scs_k" = SYSTEM_FONT ]; then
+            printf "SYSTEM_FONT='%s'\n" "$_scs_v" >> "$_scs_tmp" 2>/dev/null || _scs_ok=0
+        else
+            printf '%s=%s\n' "$_scs_k" "$_scs_v" >> "$_scs_tmp" 2>/dev/null || _scs_ok=0
+        fi
+    fi
+    if [ "$_scs_ok" = 1 ] && [ -f "$_scs_tmp" ]; then
+        mv -f "$_scs_tmp" "$SYS/settings.conf" 2>/dev/null || { rm -f "$_scs_tmp" 2>/dev/null; _scs_ok=0; }
+    else
+        rm -f "$_scs_tmp" 2>/dev/null || true
+    fi
+    settings_conf_unlock
+    [ "$_scs_ok" = 1 ]
+}
+
 settings_load() {
     settings_defaults
     MODEL_SUB=libra2
     [ -f "$VD/models/libra2.conf" ] && . "$VD/models/libra2.conf"
     [ -f "$SYS/settings.conf" ] && . "$SYS/settings.conf"
     [ -f "$VD/settings.test" ] && . "$VD/settings.test"
-    for k in KFB_CONTRAST KFB_DITHER KFB_FLASH KFB_INVERT KFB_LIGHTF KFB_DARKEN KFB_MODE KFB_SETTLE KFB_HOLD KFB_SMOOTH KFB_PACE KFB_CLEAN KFB_REAGL_MIN KFB_SCROLLDU KFB_IMG KFB_ANIM_MODE KFB_ANIM_DIR KFB_ANIM_STEPS KFB_ANIM_MIN KFB_GCN KFB_NEWWIN KFB_ECLIPSE KFB_DARKCRUSH KFB_HEAVY_FLASH KFB_IMG_DITHER; do
+    for k in KFB_CONTRAST KFB_DITHER KFB_FLASH KFB_INVERT KFB_LIGHTF KFB_DARKEN KFB_MODE KFB_SETTLE KFB_HOLD KFB_SMOOTH KFB_PACE KFB_CLEAN KFB_REAGL_MIN KFB_SCROLLDU KFB_IMG KFB_ANIM_MODE KFB_ANIM_DIR KFB_ANIM_STEPS KFB_ANIM_MIN KFB_GCN KFB_NEWWIN KFB_ECLIPSE KFB_DARKCRUSH KFB_HEAVY_FLASH KFB_IMG_DITHER KFB_SCROLLWFM; do
         eval "GLOB_$k=\$$k"
+    done
+    # Save pre-smooth values so per-app overrides of KFB_MODE/KFB_SMOOTH never inherit unrelated global smooth parameters
+    for k in KFB_PACE KFB_CLEAN KFB_REAGL_MIN KFB_HOLD KFB_MODE KFB_SETTLE; do
+        eval "_PRE_$k=\$$k"
     done
     smooth_apply
     if [ -f "$SYS/settings.app" ]; then
-        _glob_sm=$KFB_SMOOTH
+        _app_has_sm=0; _app_has_mode=0
+        grep -q '^KFB_SMOOTH=' "$SYS/settings.app" 2>/dev/null && _app_has_sm=1
+        grep -q '^KFB_MODE=' "$SYS/settings.app" 2>/dev/null && _app_has_mode=1
+        if [ "$_app_has_sm" = 1 ] || [ "$_app_has_mode" = 1 ]; then
+            for k in KFB_PACE KFB_CLEAN KFB_REAGL_MIN KFB_HOLD KFB_MODE KFB_SETTLE; do
+                eval "$k=\$_PRE_$k"
+            done
+        fi
         . "$SYS/settings.app"
-        # Only re-apply smooth preset if the per-app profile explicitly overrode KFB_SMOOTH
-        if grep -q '^KFB_SMOOTH=' "$SYS/settings.app" 2>/dev/null && [ "$KFB_SMOOTH" != "$_glob_sm" ]; then
+        if [ "$_app_has_sm" = 1 ]; then
             smooth_apply
             . "$SYS/settings.app"
         fi
@@ -124,31 +186,34 @@ settings_load() {
 }
 
 settings_publish() {
+    _sptmp="$X/settings.tmp.$$"
     { for k in KFB_CONTRAST KFB_DITHER KFB_FLASH KFB_INVERT KFB_LIGHTF KFB_DARKEN KFB_MODE KFB_SETTLE KFB_HOLD KFB_ANIM_MODE KFB_ANIM_DIR KFB_ANIM_STEPS KFB_ANIM_MIN KFB_IMG KFB_SMOOTH KFB_REAGL_MIN KFB_SCROLLDU KFB_GCN KFB_NEWWIN KFB_ECLIPSE KFB_DARKCRUSH KFB_HEAVY_FLASH KFB_IMG_DITHER KFB_SKIA_OPT KFB_FONT_GAMMA IDLE_CAP_MS IDLE_CAP_KHZ FL_TIMEOUT KFB_GESTURES KFB_ROTATE KFB_AUTO_ROTATE PAGE_KEYS_MAP PAGE_KEYS_SWAP KEY_NEXT_LONG KEY_PREV_LONG KEY_LONG_MS DNS_MODE G_TL G_TR G_BL G_BR G_EDGE_BACK G_EDGE_PANEL G_EDGE_LIGHT G_EDGE_LIGHT_SWAP G_EDGE_THIRDS G_EB_L G_EB_M G_EB_R G_EB_HOLD G_EB_HOLD_MS G_TWO_TAP G_TWO_LONG G_TWO_BACK G_TWO_SLIDE G_EDGE_SENS G_BACK_EXCLUDE G_TWO_TAP_ACT G_TWO_LONG_ACT STORAGE_AUTO USB_MTP WIFI_PS APP_COMPILE TIME_12_24 GESTURE_HINT BOOST_MS BOOST_KHZ KFB_SCROLLDELAY KFB_SCROLLSTYLE KFB_SCROLLWFM FAST_DRAG; do
           eval "echo $k=\${GLOB_$k:-\$$k}"
-      done; } > "$X/settings.tmp" \
-        && printf 'SYSTEM_FONT=%s\nSYSTEM_FONT_LIVE=%s\n' "$SYSTEM_FONT" "$(cat "$W/sysfont/android" 2>/dev/null)" >> "$X/settings.tmp" \
-        && mv -f "$X/settings.tmp" "$X/settings"
+      done; } > "$_sptmp" \
+        && printf 'SYSTEM_FONT=%s\nSYSTEM_FONT_LIVE=%s\n' "$SYSTEM_FONT" "$(cat "$W/sysfont/android" 2>/dev/null)" >> "$_sptmp" \
+        && mv -f "$_sptmp" "$X/settings" \
+        || rm -f "$_sptmp" 2>/dev/null
     return 0
 }
 
 settings_apply() {
     sfile=$W/settings.apply.$$.$(cut -d' ' -f1 /proc/uptime | tr -d .)
     mv -f "$X/ctl/settings.new" "$sfile" 2>/dev/null || return 0
-    touch "$SYS/settings.conf"
     dns_changed=0
     tf_changed=0
     mtp_changed=0
+    mode_changed=0
+    smooth_in_batch=0
     while IFS='=' read -r k v; do
         case "$k" in
             KFB_CONTRAST|KFB_DITHER|KFB_FLASH|KFB_INVERT|KFB_LIGHTF|KFB_DARKEN|KFB_MODE|KFB_SETTLE|KFB_HOLD|KFB_ANIM_MODE|KFB_ANIM_DIR|KFB_ANIM_STEPS|KFB_ANIM_MIN|KFB_IMG|KFB_SMOOTH|KFB_REAGL_MIN|KFB_SCROLLDU|KFB_GCN|KFB_NEWWIN|KFB_ECLIPSE|KFB_DARKCRUSH|KFB_HEAVY_FLASH|KFB_IMG_DITHER|KFB_SKIA_OPT|KFB_FONT_GAMMA|IDLE_CAP_MS|IDLE_CAP_KHZ|FL_TIMEOUT|KFB_GESTURES|KFB_ROTATE|KFB_AUTO_ROTATE|PAGE_KEYS_MAP|PAGE_KEYS_SWAP|KEY_NEXT_LONG|KEY_PREV_LONG|KEY_LONG_MS|DNS_MODE|G_TL|G_TR|G_BL|G_BR|G_EDGE_BACK|G_EDGE_PANEL|G_EDGE_LIGHT|G_EDGE_LIGHT_SWAP|G_EDGE_THIRDS|G_EB_L|G_EB_M|G_EB_R|G_EB_HOLD|G_EB_HOLD_MS|G_TWO_TAP|G_TWO_LONG|G_TWO_BACK|G_TWO_SLIDE|G_EDGE_SENS|G_BACK_EXCLUDE|G_TWO_TAP_ACT|G_TWO_LONG_ACT|STORAGE_AUTO|USB_MTP|WIFI_PS|APP_COMPILE|TIME_12_24|GESTURE_HINT|BOOST_MS|BOOST_KHZ|KFB_SCROLLDELAY|KFB_SCROLLSTYLE|KFB_SCROLLWFM|FAST_DRAG|SLEEP_TIMEOUT)
                 case "$v" in ''|*[!0-9A-Za-z._,+-]*) continue ;; esac
-                grep -v "^$k=" "$SYS/settings.conf" > "$sfile.conf" 2>/dev/null || true
-                [ "$v" = default ] || echo "$k=$v" >> "$sfile.conf"
-                mv -f "$sfile.conf" "$SYS/settings.conf"
+                settings_conf_set "$k" "$v" || t "settings: failed writing $k (disk full?)"
                 [ "$k" = DNS_MODE ] && dns_changed=1
                 [ "$k" = TIME_12_24 ] && tf_changed=1
-                [ "$k" = USB_MTP ] && mtp_changed=1 ;;
+                [ "$k" = USB_MTP ] && mtp_changed=1
+                [ "$k" = KFB_MODE ] && mode_changed=1
+                [ "$k" = KFB_SMOOTH ] && smooth_in_batch=1 ;;
             SYSTEM_FONT)
                 case "$v" in
                     ''|default|none) v= ;;
@@ -156,13 +221,15 @@ settings_apply() {
                     *) sysfont_host "$v" >/dev/null 2>&1 || v=bad ;;
                 esac
                 if [ "$v" != bad ]; then
-                    grep -v '^SYSTEM_FONT=' "$SYS/settings.conf" > "$sfile.conf" 2>/dev/null || true
-                    [ -n "$v" ] && printf "SYSTEM_FONT='%s'\n" "$v" >> "$sfile.conf"
-                    mv -f "$sfile.conf" "$SYS/settings.conf"
+                    settings_conf_set SYSTEM_FONT "$v" || t "settings: failed writing SYSTEM_FONT (disk full?)"
                 fi ;;
         esac
     done < "$sfile"
-    rm -f "$sfile" "$sfile.conf"
+    # Switching KFB_MODE manually exits KFB_SMOOTH preset so preset parameters never linger
+    if [ "$mode_changed" = 1 ] && [ "$smooth_in_batch" = 0 ]; then
+        settings_conf_set KFB_SMOOTH 0 || true
+    fi
+    rm -f "$sfile"
     settings_load
     settings_publish
     epd_send ANIM "$KFB_ANIM_MODE" "$KFB_ANIM_DIR" "$KFB_ANIM_STEPS" "$KFB_ANIM_MIN"

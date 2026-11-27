@@ -107,9 +107,12 @@ stage_common() {
              "$vd/apps" "$vd/screensaver" "$vd/update" \
              "$root/.adds/nm" "$root/.adds/koreader/plugins"
 
-    # Host scripts & configs
+    # Host scripts & configs + open-source compliance notices
     cp "$TOP/host/kobo/VERSION" "$vd/VERSION"
     cp "$TOP/host/kobo/install.sh" "$vd/install.sh"
+    for lf in LICENSE NOTICE THIRD_PARTY.md; do
+        [ -f "$TOP/$lf" ] && cp "$TOP/$lf" "$vd/$lf"
+    done
     cp -a "$TOP/host/kobo/boot/." "$vd/boot/"
     cp "$TOP/tools/kobo/weread-speed-profile.sh" "$vd/boot/weread-speed-profile.sh"
     cp "$TOP/tools/kobo/compile-boot-nodebug.sh" "$vd/boot/compile-boot-nodebug.sh"

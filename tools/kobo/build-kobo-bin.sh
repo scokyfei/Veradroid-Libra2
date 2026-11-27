@@ -32,8 +32,9 @@ $CC -pthread \
     "$FBINK_DIR/i2c-tools/lib/smbus.c" \
     -lm -o "$OUT/veradroid-epd"
 
-echo "[2/5] veradroid-input"
+echo "[2/5] veradroid-input & vdbtkeys"
 $CC "$TOP/input/legacy/vinput.c" -lm -o "$OUT/veradroid-input"
+$CC "$TOP/bluetooth/vdbtkeys.c" -o "$OUT/vdbtkeys"
 
 echo "[3/5] pivot_init, vdlmk, vdloopdio, vdmkswap, vdsqueeze, vdnocap"
 for p in pivot_init vdlmk vdloopdio vdmkswap vdsqueeze; do
