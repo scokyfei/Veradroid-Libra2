@@ -43,8 +43,9 @@ service mediaextractor /system/bin/mediaextractor
     group drmrpc mediadrm
     disabled
 
-service healthd /sbin/healthd
-    class core
+service gatekeeperd /system/bin/gatekeeperd /data/misc/gatekeeper
+    class late_start
+    user system
     disabled
 
 service bootanim /system/bin/true
@@ -61,6 +62,41 @@ service debuggerd /system/bin/debuggerd
     class main
     disabled
 RC_DBG
+    fi
+}
+
+# Patch /init.rc and /init.kindle.rc entries that cannot be overridden by duplicate service blocks alone:
+#   1. /init.rc explicitly runs `start debuggerd` / `start debuggerd64` (bypassing `disabled` in init.kindle.rc).
+#   2. init.kindle.rc's vd_setup spawns 9 `settings put` JVMs on every boot even though those SQLite settings are
+#      persistent (handled once in afterboot.sh AB_ONCE + live-guarded by HostService.keepAnimationsOff).
+slim_initrc_patch() {
+    _si_mode=$1   # on | off
+    if [ -w "$R/init.rc" ]; then
+        if [ "$_si_mode" = on ] && [ ! -f "$VD/debugboot" ]; then
+            if grep -q '^[ 	]*start debuggerd' "$R/init.rc" 2>/dev/null; then
+                sed -i -e 's|^[ 	]*start debuggerd$|# disabled by vd-slim: &|' \
+                       -e 's|^[ 	]*start debuggerd64$|# disabled by vd-slim: &|' "$R/init.rc" \
+                    && t "slim: disabled explicit start debuggerd in init.rc"
+            fi
+        else
+            if grep -q '^# disabled by vd-slim: ' "$R/init.rc" 2>/dev/null; then
+                sed -i 's|^# disabled by vd-slim: ||' "$R/init.rc" \
+                    && t "slim: restored start debuggerd in init.rc"
+            fi
+        fi
+    fi
+    if [ -w "$R/init.kindle.rc" ]; then
+        if [ "$_si_mode" = on ]; then
+            if grep -q '^service vd_setup /system/bin/sh -c "chmod 0777 /data/media /data/media/0; settings put' "$R/init.kindle.rc" 2>/dev/null; then
+                sed -i 's|^service vd_setup /system/bin/sh -c ".*"|service vd_setup /system/bin/sh -c "chmod 0777 /data/media /data/media/0; input keyevent KEYCODE_WAKEUP"|' "$R/init.kindle.rc" \
+                    && t "slim: trimmed vd_setup (persistent settings moved to AB_ONCE)"
+            fi
+        else
+            if grep -q '^service vd_setup /system/bin/sh -c "chmod 0777 /data/media /data/media/0; input keyevent KEYCODE_WAKEUP"$' "$R/init.kindle.rc" 2>/dev/null; then
+                sed -i 's|^service vd_setup /system/bin/sh -c "chmod 0777 /data/media /data/media/0; input keyevent KEYCODE_WAKEUP"$|service vd_setup /system/bin/sh -c "chmod 0777 /data/media /data/media/0; settings put system screen_off_timeout 2147483647; settings put system sound_effects_enabled 0; settings put global stay_on_while_plugged_in 0; settings put global window_animation_scale 0; settings put global transition_animation_scale 0; settings put global animator_duration_scale 0; settings put global captive_portal_server connect.rom.miui.com; settings put global captive_portal_use_https 0; settings put secure enabled_notification_listeners com.veradroid.home/com.veradroid.home.NotifService; input keyevent KEYCODE_WAKEUP"|' "$R/init.kindle.rc" \
+                    && t "slim: restored full vd_setup in init.kindle.rc"
+            fi
+        fi
     fi
 }
 
@@ -128,13 +164,15 @@ slim_apply() {
         if grep -q '^ro.vd.slim=1' "$R/system/build.prop"; then
             : | slim_block_set "$R/init.kindle.rc"; : | slim_block_set "$R/system/build.prop"
         else
-            slim_rc_block | slim_block_set "$R/init.kindle.rc" && t "slim: init.kindle.rc updated (media helpers + bootanim off)"
+            slim_rc_block | slim_block_set "$R/init.kindle.rc" && t "slim: init.kindle.rc updated (media helpers + gatekeeperd + bootanim off)"
             slim_prop_block | slim_block_set "$R/system/build.prop" && t "slim: build.prop updated ($(slim_prop_block | wc -l | tr -d ' ') props)"
         fi
+        slim_initrc_patch on
         slim_prune
     else
         : | slim_block_set "$R/init.kindle.rc" && t "slim: off, init.kindle.rc restored"
         : | slim_block_set "$R/system/build.prop" && t "slim: off, build.prop restored"
+        slim_initrc_patch off
         slim_unprune
     fi
     return 0
@@ -143,13 +181,15 @@ slim_apply() {
 # 开机后只做一次的部分（写进 PackageManager 的状态，之后一直有效）；afterboot.sh 的 AB_ONCE 段里调。
 #   MediaScannerReceiver：每次开机和每次“存储已挂载”都把整个 /sdcard（含绑进来的 Kobo 书库）扫进媒体库，开机后白烧 CPU。
 #       关的是这个广播接收器，MediaScannerConnection（应用主动请求扫描某个文件）走服务，不受影响。
+#   DownloadIdleService：空闲下载清理任务，会反复拉起 10–18 MB 的 android.process.media 常驻进程。
+#   bmgr：无 Google 云端备份传输层，关闭可避免 KeyValueBackupJob 周期调度。
 slim_after_boot() {
     if [ "${SLIM:-1}" = 1 ]; then
-        adb_sh 'pm disable com.android.providers.media/com.android.providers.media.MediaScannerReceiver' >/dev/null 2>&1
+        adb_sh 'pm disable com.android.providers.media/com.android.providers.media.MediaScannerReceiver; pm disable com.android.providers.downloads/com.android.providers.downloads.DownloadIdleService; bmgr enable false; settings put secure backup_enabled 0' >/dev/null 2>&1
         mp=$(pidof android.process.media 2>/dev/null)
         [ -n "$mp" ] && kill $mp 2>/dev/null || true
-        t "slim: boot media scan disabled"
+        t "slim: boot media scan, DownloadIdleService, and cloud backup disabled"
     else
-        adb_sh 'pm enable com.android.providers.media/com.android.providers.media.MediaScannerReceiver' >/dev/null 2>&1
+        adb_sh 'pm enable com.android.providers.media/com.android.providers.media.MediaScannerReceiver; pm enable com.android.providers.downloads/com.android.providers.downloads.DownloadIdleService' >/dev/null 2>&1
     fi
 }

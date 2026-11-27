@@ -31,9 +31,6 @@ ns_pids() {
         [ "$(readlink $d/ns/pid 2>/dev/null)" = "$ns" ] && echo ${d#/proc/}
     done
 }
-# slirp4netns（namespace 模式才有；chroot 模式走宿主网络）在 Android 冻结期间也停下：容器里开着的 TCP 连接让它每 0.5 秒醒一次。
-net_pause()  { sp=$(cat $W/slirp.pid 2>/dev/null); [ -n "$sp" ] && kill -STOP "$sp" 2>/dev/null; return 0; }
-net_resume() { sp=$(cat $W/slirp.pid 2>/dev/null); [ -n "$sp" ] && kill -CONT "$sp" 2>/dev/null; return 0; }
 # 触摸前端（veradroid-input）：Android 里所有按下的触点都抬起。冻结前 / 解冻前各发一次：冻结期间或之前
 # 被手势吞掉的触摸不会在解冻后变成永远按着的触点。写 inject FIFO 用 1<>：没人读也不会阻塞；veradroid-input 没在跑就不写。
 vinput_reset() {
@@ -45,13 +42,12 @@ vinput_reset() {
 android_freeze() {
     freezer_setup || return 1
     vinput_reset freeze
-    # sync 不再挡在冻结前面：真机上它要等镜像文件的脏页全部写完（几十秒），屏保 / 返回 Kindle 都被它拖住。
+    # sync 不再挡在冻结前面：真机上它要等镜像文件的脏页全部写完（几十秒），屏保 / 返回 Kobo 都被它拖住。
     # 进程停住以后不会再有新的脏页，放到后台写，结果一样。
-    ( sync ) </dev/null >/dev/null 2>&1 &
+    ( ( sync ) </dev/null >/dev/null 2>&1 & )
     if fz_signal; then
         kill -STOP $(ns_pids) 2>/dev/null
         echo FROZEN > $FZ/state
-        net_pause
         cpu_gov_set powersave 2>/dev/null || true
         return 0
     fi
@@ -59,13 +55,11 @@ android_freeze() {
     echo FROZEN > $FZ/freezer.state
     cpu_gov_set powersave 2>/dev/null || true
     i=0; while [ "$(freezer_state)" != FROZEN ] && [ $i -lt 50 ]; do usleep 100000; i=$((i + 1)); done
-    [ "$(freezer_state)" = FROZEN ] && net_pause
     [ "$(freezer_state)" = FROZEN ]
 }
 android_thaw() {
     vinput_reset thaw
     cpu_gov_restore 2>/dev/null || true
-    net_resume
     freezer_setup || return 1
     if fz_signal; then
         kill -CONT $(ns_pids) 2>/dev/null

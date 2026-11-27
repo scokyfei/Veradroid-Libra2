@@ -428,7 +428,6 @@ io.write(m)
             t "container: SQLite WAL $(basename "$wr_db") -> ${wr_res:-failed}"
         done
     fi
-    docs_snapshot
     if [ -f "$SYS/data/system/uiderrors.txt" ]; then
         wc -l < "$SYS/data/system/uiderrors.txt" 2>/dev/null | tr -d ' ' > "$W/uiderr.lines"
     else

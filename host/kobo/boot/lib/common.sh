@@ -96,6 +96,7 @@ sys_holders_kill() {
     for sk_d in /proc/[0-9]*; do
         sk_p=${sk_d#/proc/}
         case "$sk_anc" in *" $sk_p "*) continue ;; esac
+        [ -r "$sk_d/cmdline" ] || continue
         sk_c=$(tr '\000' ' ' < $sk_d/cmdline 2>/dev/null) || continue
         case "$sk_c" in *"$VD/boot/"*|sleep\ *|usleep\ *|/bin/sleep\ *) ;; *) continue ;; esac
         ls -l $sk_d/cwd $sk_d/root $sk_d/fd 2>/dev/null | grep -q -- "-> $SYS\(/\|\$\)" || continue

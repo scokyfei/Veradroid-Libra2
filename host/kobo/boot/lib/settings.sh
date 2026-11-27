@@ -240,8 +240,8 @@ settings_apply() {
     if [ "$KFB_GESTURES" = 0 ]; then touch "$W/nogestures"; else rm -f "$W/nogestures"; fi
     skia_opt_sync
     gestures_write
-    [ "$dns_changed" = 1 ] && ( dns_apply ) </dev/null >>"$LOG" 2>&1 &
-    [ "$tf_changed" = 1 ] && type time_format_apply >/dev/null 2>&1 && ( time_format_apply ) </dev/null >>"$LOG" 2>&1 &
+    [ "$dns_changed" = 1 ] && ( ( dns_apply ) </dev/null >>"$LOG" 2>&1 & )
+    [ "$tf_changed" = 1 ] && type time_format_apply >/dev/null 2>&1 && ( ( time_format_apply ) </dev/null >>"$LOG" 2>&1 & )
     if [ "$mtp_changed" = 1 ]; then
         if [ "${USB_MTP:-1}" = 0 ]; then
             type usb_mtp_stop >/dev/null 2>&1 && usb_mtp_stop

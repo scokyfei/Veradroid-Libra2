@@ -17,6 +17,7 @@ kobo_find_ui_pids() {
     kpids=
     for d in /proc/[0-9]*; do
         p=${d#/proc/}
+        [ -r "$d/cmdline" ] || continue
         cmd=$(tr '\000' ' ' < "$d/cmdline" 2>/dev/null) || continue
         case "$cmd" in
             *luajit*reader.lua*|*/koreader/luajit*) kpids="$kpids $p" ;;
@@ -72,6 +73,35 @@ fb_geom() {
     [ -n "$FB_STRIDE" ] || FB_STRIDE=1280
     [ -n "$FB_PANY" ] || FB_PANY=0
     [ -n "$FB_ROWS" ] || FB_ROWS=1680
+}
+
+# Pause Nickel-only host daemons (dhcpcd-dbus, dbus-daemon --session) while VeraDroid runs
+# to eliminate idle CPU churn (~1%/min CPU from dhcpcd-dbus) and free active RAM; never touches
+# dbus-daemon --system which BlueZ bluetoothd requires.
+kobo_aux_pause() {
+    _apids=
+    for p in $(pidof dhcpcd-dbus 2>/dev/null); do
+        _apids="$_apids $p"
+    done
+    for p in $(pidof dbus-daemon 2>/dev/null); do
+        cmd=$(tr '\000' ' ' < "/proc/$p/cmdline" 2>/dev/null || true)
+        case "$cmd" in *--session*) _apids="$_apids $p" ;; esac
+    done
+    if [ -n "$_apids" ]; then
+        for p in $_apids; do kill -STOP "$p" 2>/dev/null || true; done
+        echo "$_apids" > "$FWD/aux.pids"
+        t "fw: paused Nickel-only daemons (dhcpcd-dbus/dbus-session:$_apids)"
+    fi
+}
+
+kobo_aux_resume() {
+    [ -f "$FWD/aux.pids" ] || return 0
+    _apids=$(cat "$FWD/aux.pids" 2>/dev/null || true)
+    if [ -n "$_apids" ]; then
+        for p in $_apids; do kill -CONT "$p" 2>/dev/null || true; done
+        t "fw: resumed Nickel-only daemons ($_apids)"
+    fi
+    rm -f "$FWD/aux.pids"
 }
 
 framework_stop() {
@@ -140,6 +170,7 @@ framework_stop() {
         cat /proc/sys/kernel/core_pattern > "$FWD/core_pattern" 2>/dev/null || true
         echo "|/bin/true" > /proc/sys/kernel/core_pattern 2>/dev/null || true
     fi
+    kobo_aux_pause
     touch "$FWD/paused"
 
     [ -n "${FRAMEWORK_AFTER_SAVE:-}" ] && $FRAMEWORK_AFTER_SAVE
@@ -152,6 +183,7 @@ framework_start() {
     pids=$(cat "$FWD/pids" 2>/dev/null)
 
     [ -f "$FWD/core_pattern" ] && [ -w /proc/sys/kernel/core_pattern ] && cat "$FWD/core_pattern" > /proc/sys/kernel/core_pattern 2>/dev/null || true
+    kobo_aux_resume
 
     if [ "$ui" = koreader ]; then
         set -- $(cat "$FWD/geom" 2>/dev/null)

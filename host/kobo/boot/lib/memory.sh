@@ -32,6 +32,13 @@ heap_fix() {
     _prop dalvik.vm.heapminfree "${HEAP_MINFREE:-2m}"
     _prop dalvik.vm.heapmaxfree "${HEAP_MAXFREE:-8m}"
     _prop dalvik.vm.heaptargetutilization "${HEAP_TARGET_UTIL:-0.75}"
+    _prop dalvik.vm.dex2oat-Xms "${DEX2OAT_XMS:-32m}"
+    _prop dalvik.vm.dex2oat-Xmx "${DEX2OAT_XMX:-224m}"
+    _prop dalvik.vm.image-dex2oat-Xms 32m
+    _prop dalvik.vm.image-dex2oat-Xmx 64m
+    _prop dalvik.vm.dex2oat-threads "${DEX2OAT_THREADS:-1}"
+    _prop dalvik.vm.image-dex2oat-threads "${DEX2OAT_THREADS:-1}"
+    _prop ro.logd.size "${LOGD_SIZE:-64K}"
     if [ -n "${DALVIK_GCTYPE:-}" ]; then
         _prop dalvik.vm.gctype "$DALVIK_GCTYPE"
     else
@@ -43,7 +50,7 @@ heap_fix() {
     _prop persist.sys.strictmode.disable true
     _prop ro.product.model "VeraDroid on Kobo Libra 2"
     _prop ro.product.board "libra2"
-    t "memory: heap ${HEAP_START:-8m}/$hg/$hs (${HEAP_MINFREE:-2m}-${HEAP_MAXFREE:-8m}) + ro.config.low_ram=true"
+    t "memory: heap ${HEAP_START:-8m}/$hg/$hs, dex2oat ${DEX2OAT_XMS:-32m}/${DEX2OAT_XMX:-224m} (${DEX2OAT_THREADS:-1}T), logd ${LOGD_SIZE:-64K}"
 }
 
 zram_on() {
@@ -147,7 +154,6 @@ tune_apply() {
         f=/proc/sys/vm/$k
         case "$v" in ''|*[!0-9]*) continue ;; esac
         [ -w "$f" ] || continue
-        [ "$k" = min_free_kbytes ] && [ "$(cat "$f")" -ge "$v" ] 2>/dev/null && [ ! -f "$W/vm.$k.state" ] && continue
         [ -f "$W/vm.$k.state" ] || cat "$f" > "$W/vm.$k.state"
         echo "$v" > "$f" 2>/dev/null && t "vm: $k=$v (was $(cat "$W/vm.$k.state"))"
     done
@@ -215,19 +221,20 @@ proc_limit_apply() {
     t "am: background process limit $PROC_LIMIT (${r:-no reply})"
 }
 
-# Drop duplicate vfat backing page cache for veradroid-sys.img on 4.1 kernel
+# Drop duplicate vfat backing page cache for veradroid-sys.img on 4.1 kernel.
+# Runs inline inside watchdog() every CACHE_DEDUP_S (default 30s) instead of a dedicated resident shell.
+dedup_tick() {
+    [ "${CACHE_DEDUP:-1}" = 1 ] && [ -x "$VD/bin/vdloopdio" ] && [ -f "$SYSTEM_IMG" ] || return 0
+    _dt_now=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
+    [ $((_dt_now - ${DEDUP_LAST_T:-0})) -ge "${CACHE_DEDUP_S:-30}" ] || return 0
+    DEDUP_LAST_T=$_dt_now
+    "$VD/bin/vdloopdio" --drop "$SYSTEM_IMG" 2>/dev/null || true
+}
+
 dedup_start() {
     [ "${CACHE_DEDUP:-1}" = 1 ] && [ -x "$VD/bin/vdloopdio" ] && [ -f "$SYSTEM_IMG" ] || return 0
-    alive "$W/dedup.pid" && return 0
-    (
-        while [ -f "$W/pid" ]; do
-            if [ -f "$W/frozen" ] || [ -f "$W/saver_frozen" ]; then sleep 30; continue; fi
-            "$VD/bin/vdloopdio" --drop "$SYSTEM_IMG" 2>/dev/null || true
-            sleep "${CACHE_DEDUP_S:-3}"
-        done
-    ) </dev/null >/dev/null 2>&1 &
-    echo $! > "$W/dedup.pid"
-    t "cache dedup: dropping duplicate pages of $SYSTEM_IMG every ${CACHE_DEDUP_S:-3}s"
+    "$VD/bin/vdloopdio" --drop "$SYSTEM_IMG" 2>/dev/null || true
+    t "cache dedup: active inside watchdog (interval ${CACHE_DEDUP_S:-30}s)"
 }
 
 dedup_stop() {

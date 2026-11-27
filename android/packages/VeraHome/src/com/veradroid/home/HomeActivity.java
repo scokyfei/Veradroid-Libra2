@@ -207,7 +207,7 @@ public class HomeActivity extends Activity {
         final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
         Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
             @Override public void uncaughtException(Thread th, Throwable e) {
-                DiagConsent.onCrash(getApplicationContext());   // 先问再传（DiagConsent）：没选过就只记下，下次起来时问
+                if (!HostLink.isKobo()) DiagConsent.onCrash(getApplicationContext());   // 先问再传（DiagConsent）：仅 Kindle 上游使用
                 if (prev != null) prev.uncaughtException(th, e);
             }
         });
@@ -246,7 +246,7 @@ public class HomeActivity extends Activity {
         themeVer = Theme.version();
         // 开机这一刻不压住第一帧：开机画面盖着屏幕，而 WindowManager 要等主页画出来才算开机完成（压住会拖慢开机）
         if (standalone || getIntent().getBooleanExtra("settings", false)) openSettingsEntry(); else showHome();
-        if (!standalone) handler.postDelayed(new Runnable() { @Override public void run() { if (!isFinishing()) DiagConsent.askIfPending(HomeActivity.this); } }, 3000);
+        if (!standalone && !HostLink.isKobo()) handler.postDelayed(new Runnable() { @Override public void run() { if (!isFinishing()) DiagConsent.askIfPending(HomeActivity.this); } }, 3000);
     }
 
     /**

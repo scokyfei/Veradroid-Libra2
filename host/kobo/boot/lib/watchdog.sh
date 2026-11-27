@@ -255,23 +255,6 @@ helpers_supervise() {
     fi
 }
 
-# Watchdog self-guard: restarts watchdog up to 5 times if killed/crashed while Android is awake.
-wd_guard() {
-    wg_n=0
-    while :; do
-        sleep ${WD_GUARD_S:-30}
-        kill -0 "$P" 2>/dev/null || break
-        [ -f $W/frozen ] || [ -f $W/restarting ] && break
-        wg_s=$(cat /tmp/veradroid-stop.pid 2>/dev/null); [ -n "$wg_s" ] && kill -0 "$wg_s" 2>/dev/null && break
-        alive $W/watchdog.pid && continue
-        [ $wg_n -ge 5 ] && { t "guard: watchdog gone again after $wg_n restarts, giving up"; break; }
-        wg_n=$((wg_n + 1))
-        t "guard: watchdog (pid $(cat $W/watchdog.pid 2>/dev/null)) is gone, restarting it ($wg_n/5)"
-        watchdog &
-        echo $! > $W/watchdog.pid
-    done
-}
-
 # Battery uevent poke: after vdnocap strips CAP_WAKE_ALARM from healthd, healthd stops arming
 # 10-min CLOCK_BOOTTIME_ALARM wakeups and relies solely on uevents. Poke change every 60s while
 # awake (and right after thaw) so Android's BatteryService stays fresh without wakeup alarms.
@@ -288,7 +271,7 @@ bat_poke_tick() {
 # Protect tiny host daemon processes from being picked by OOM/LMK alongside Android foreground apps.
 host_oom_protect() {
     [ -n "${HOST_OOM_ADJ--800}" ] || return 0
-    for ho_n in cmd watchdog guard sleep input epd umtprd bt bluealsa; do
+    for ho_n in cmd watchdog sleep input epd umtprd bt bluealsa; do
         ho_p=$(cat $W/$ho_n.pid 2>/dev/null)
         case "$ho_p" in ''|*[!0-9]*) continue ;; esac
         [ "$(cat /proc/$ho_p/oom_score_adj 2>/dev/null)" = "${HOST_OOM_ADJ--800}" ] || echo "${HOST_OOM_ADJ--800}" > /proc/$ho_p/oom_score_adj 2>/dev/null
@@ -298,7 +281,7 @@ host_oom_protect() {
 
 watchdog() {
     # PERF: poll every 60s while frozen to cut host wakeups. FIFO cmd.sh still handles UI.
-    # MEM: re-apply kernel LMK each tick (lab126 can reset minfree).
+    # Mutual supervision: sleep_watch restarts watchdog if it dies, eliminating a separate wd_guard shell.
     last_st_bat=
     last_st_chg=
     last_st_ip=
@@ -314,28 +297,27 @@ watchdog() {
             last_cfg_sig=$cur_cfg_sig
             type settings_load >/dev/null 2>&1 && settings_load 2>/dev/null || true
         fi
-        lmk_kernel_tune 2>/dev/null || true
         host_oom_protect
         log_cap $W/epd.log 262144; log_cap $W/input.log 131072; log_cap $W/input.err 65536; log_cap $W/umtprd.log 131072; log_cap $W/bt.log 65536; log_cap $W/bt-audio.log 65536; log_cap $W/bluealsa.log 65536
         if [ ! -f $W/saver_frozen ] && [ ! -f $W/frozen ]; then
-            # 命令监听没了（FIFO 建不起来、被杀）：桌面的“返回 Kindle”、设置、手势全都没反应，只能重启 Kindle。重新起一个。
+            # 命令监听没了（FIFO 建不起来、被杀）：桌面的“返回 Kobo”、设置、手势全都没反应。重新起一个。
             alive $W/cmd.pid || { t "cmd listener gone, restarting it"; cmd_listen & echo $! > $W/cmd.pid; }
             alive $W/sleep.pid || { t "sleep_watch gone, restarting it"; sleep_watch & echo $! > $W/sleep.pid; }
-            # 显示桥 / 触摸前端没了（崩溃、被 OOM 杀掉）：以前没人管，屏幕永远停在最后一帧，或者 Android 再也收不到触摸，
-            # 只能重启 Kindle。重新起一个（每次开机各最多 3 次，再多就是程序本身起不来，留给诊断）。
+            # 显示桥 / 触摸前端没了（崩溃、被 OOM 杀掉）：自动重启（每次开机各最多 3 次）。
             helpers_supervise
             # system_server 重启（Watchdog 杀掉后软重启）以后 ActivityManager 会把 lmkd 的门槛写回原厂的大屏手机档，
-            # 512 MB 机型上前台的微信读书又会被反复杀掉（用户诊断）。pid 变了就重新设一次。
+            # 512 MB 机型上前台的微信读书又会被反复杀掉。pid 变了就重新设一次。
             ss=$(pidof system_server 2>/dev/null | cut -d' ' -f1)
             if [ -n "$ss" ] && [ "$ss" != "$(cat $W/ss.pid 2>/dev/null)" ]; then
-                [ -f $W/ss.pid ] && [ -f $W/booted ] && { t "system_server restarted ($(cat $W/ss.pid) -> $ss): re-tuning lmkd"; ( sleep 20; lmk_tune; i=0; while [ $i -lt 30 ] && [ "$(adb_sh 'getprop sys.boot_completed' 2>/dev/null | tr -d '\r\n')" != 1 ]; do sleep 5; i=$((i+1)); done; trust_unlock ) & }
+                [ -f $W/ss.pid ] && [ -f $W/booted ] && { t "system_server restarted ($(cat $W/ss.pid) -> $ss): re-tuning lmkd"; ( ( sleep 20; lmk_tune; i=0; while [ $i -lt 30 ] && [ "$(adb_sh 'getprop sys.boot_completed' 2>/dev/null | tr -d '\r\n')" != 1 ]; do sleep 5; i=$((i+1)); done; trust_unlock ) </dev/null >>"$LOG" 2>&1 & ); }
                 echo "$ss" > $W/ss.pid
             fi
         fi
         [ -f $W/saver_frozen ] || [ -f $W/frozen ] || { [ -f $X/ctl/settings.new ] && settings_apply; }
-        # Wi-Fi 省电（network.sh）、新装 / 更新的应用排队预编译（compile.sh）、电量记录（energy.sh）
+        # Wi-Fi 省电（network.sh）、缓存去重（memory.sh）、新装 / 更新的应用排队预编译（compile.sh）、电量记录（energy.sh）
         if [ ! -f $W/saver_frozen ] && [ ! -f $W/frozen ]; then
             type wifi_ps_tick >/dev/null 2>&1 && wifi_ps_tick
+            type dedup_tick >/dev/null 2>&1 && dedup_tick
             if [ -f $W/booted ] && type bgnice_tick >/dev/null 2>&1; then
                 cur_bg_fg=$(cat "$X/fg" 2>/dev/null || true)
                 cur_bg_t=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
@@ -363,7 +345,7 @@ watchdog() {
         if [ -f $W/saver_frozen ] || [ -f $W/frozen ]; then BAT_POKE_T=0; else bat_poke_tick; fi
         # 系统盘快满了就自动扩（storage.sh）。冻结时不做。
         [ -f $W/saver_frozen ] || [ -f $W/frozen ] || { type st_auto_tick >/dev/null 2>&1 && st_auto_tick; }
-        if [ -f $X/ctl/diag ]; then rm -f $X/ctl/diag; ( diag_save; touch $X/ctl/diag.done ) & fi
+        if [ -f $X/ctl/diag ]; then rm -f $X/ctl/diag; ( ( diag_save; touch $X/ctl/diag.done ) </dev/null >>"$LOG" 2>&1 & ); fi
         [ -f $X/ctl/stop ] && { rm -f $X/ctl/stop; do_stop; }
         [ -f $X/ctl/restart ] && { rm -f $X/ctl/restart; do_restart; }
         [ -f $X/ctl/exit ] && { rm -f $X/ctl/exit; do_exit; }

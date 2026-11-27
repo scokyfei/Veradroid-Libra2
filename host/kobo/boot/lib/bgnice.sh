@@ -42,22 +42,35 @@ bgnice_tick() {
         { read -r bs < "$d/stat"; } 2>/dev/null || continue
         bpp=${bs##*) }; bpp=${bpp#* }; bpp=${bpp%% *}     # 第 4 个字段 ppid（命令名里可能有空格，从 ") " 后面数）
         case " $zy " in *" $bpp "*) ;; *) continue ;; esac
-        # Reclaim idle IME caches & cached helper processes while reading in WeRead (zygote children only, zero kernel-thread forks)
-        if [ "$fg_now" = "com.tencent.weread.eink" ] && [ -r "$d/cmdline" ]; then
+        # Reclaim idle cached helper processes (zygote children only, zero kernel-thread forks).
+        # android.process.media sits at adj>=800 (cch-empty) holding 10-18 MB PSS when idle; active
+        # downloads stay at adj<=500 so they are never touched.
+        if [ -r "$d/cmdline" ]; then
             cm=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null)
             cm=${cm%% *}
             case "$cm" in
+                android.process.media)
+                    madj=$(cat "$d/oom_score_adj" 2>/dev/null || echo 0)
+                    mrss=$(awk '/^VmRSS:/{print $2}' "$d/status" 2>/dev/null || echo 0)
+                    if [ "${madj:-0}" -ge 800 ] 2>/dev/null && [ "${mrss:-0}" -gt 12288 ] 2>/dev/null; then
+                        kill "$bp" 2>/dev/null || true
+                        continue
+                    fi ;;
                 com.veradroid.ime)
-                    iadj=$(cat "$d/oom_score_adj" 2>/dev/null || echo 0)
-                    irss=$(awk '/^VmRSS:/{print $2}' "$d/status" 2>/dev/null || echo 0)
-                    if [ "${iadj:-0}" -ge 200 ] 2>/dev/null && [ "${irss:-0}" -gt 8192 ] 2>/dev/null \
-                        && [ "$(cat "$W/ime.trimmed" 2>/dev/null)" != "$bp" ]; then
-                        echo "$bp" > "$W/ime.trimmed"
-                        ( adb_sh "am send-trim-memory com.veradroid.ime COMPLETE" >/dev/null 2>&1 || true ) &
+                    if [ "$fg_now" = "com.tencent.weread.eink" ]; then
+                        iadj=$(cat "$d/oom_score_adj" 2>/dev/null || echo 0)
+                        irss=$(awk '/^VmRSS:/{print $2}' "$d/status" 2>/dev/null || echo 0)
+                        if [ "${iadj:-0}" -ge 200 ] 2>/dev/null && [ "${irss:-0}" -gt 8192 ] 2>/dev/null \
+                            && [ "$(cat "$W/ime.trimmed" 2>/dev/null)" != "$bp" ]; then
+                            echo "$bp" > "$W/ime.trimmed"
+                            ( ( adb_sh "am send-trim-memory com.veradroid.ime COMPLETE" >/dev/null 2>&1 || true ) </dev/null >/dev/null 2>&1 & )
+                        fi
                     fi ;;
                 com.android.defcontainer|com.android.statementservice|com.android.externalstorage)
-                    hadj=$(cat "$d/oom_score_adj" 2>/dev/null || echo 0)
-                    [ "${hadj:-0}" -ge 700 ] 2>/dev/null && { kill "$bp" 2>/dev/null || true; continue; } ;;
+                    if [ "$fg_now" = "com.tencent.weread.eink" ]; then
+                        hadj=$(cat "$d/oom_score_adj" 2>/dev/null || echo 0)
+                        [ "${hadj:-0}" -ge 700 ] 2>/dev/null && { kill "$bp" 2>/dev/null || true; continue; }
+                    fi ;;
             esac
         fi
         [ -f $W/bgnice/$bp ] && continue

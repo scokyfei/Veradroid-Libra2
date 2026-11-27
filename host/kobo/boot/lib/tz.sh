@@ -132,6 +132,12 @@ tz_kindle_name() {
     [ -n "$n" ] && tz_known "$n" && echo "$n"
 }
 tz_android_name() {
+    # Prefer Kobo's direct /etc/localtime -> /etc/zoneinfo/<Area/City> IANA symlink first so
+    # tz_sync_live never overwrites an exact Kobo timezone with a coarse Etc/GMT offset.
+    if type kobo_tz >/dev/null 2>&1; then
+        z=$(kobo_tz)
+        [ -n "$z" ] && tz_known "$z" && { echo "$z"; return 0; }
+    fi
     z=$(tz_kindle_name) && [ -n "$z" ] && { echo "$z"; return 0; }
     rule=$(tz_kindle_rule)
     if [ -n "$rule" ]; then

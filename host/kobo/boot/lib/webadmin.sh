@@ -26,7 +26,7 @@ wa_request() {
     [ "$verb" = "$l1" ] || arg=${l1#* }
     mkdir -p "$WA_OUT" && chown 0:0 "$WA_OUT" && chmod 711 "$WA_OUT" || return 1
     ls -t "$WA_OUT" 2>/dev/null | tail -n +13 | while read -r o; do case "$o" in *[!0-9a-f.outmp]*) ;; *) rm -f "$WA_OUT/$o" ;; esac; done
-    ( exec 3>&- 3<&- 2>&1; wa_do "$n" "$u" "$verb" "$arg" "$l2" ) </dev/null &
+    ( ( exec 3>&- 3<&- 2>&1; wa_do "$n" "$u" "$verb" "$arg" "$l2" ) </dev/null & )
 }
 
 wa_put() {
@@ -94,7 +94,7 @@ wa_sysinfo() {
         /^Name:/ { out(); n = $2; st = "?"; r = 0; p = "" }
         /^State:/ { st = $2 } /^Pid:/ { p = $2 } /^VmRSS:/ { r = $2 }
         END { out() }'
-    for k in cmd watchdog sleep dedup; do
+    for k in cmd watchdog sleep; do
         p=$(cat "$W/$k.pid" 2>/dev/null)
         [ -n "$p" ] && [ -r "/proc/$p/status" ] || continue
         s=$(sed -n 's/^State:[[:space:]]*\([A-Z]\).*/\1/p' "/proc/$p/status" 2>/dev/null)

@@ -55,10 +55,9 @@ open_app() { echo "$APP" > "$X/ctl/app.tmp" && mv -f "$X/ctl/app.tmp" "$X/ctl/ap
 
 start_helpers() {
     kill "$(cat "$W/cmd.pid" 2>/dev/null)" "$(cat "$W/guard.pid" 2>/dev/null)" 2>/dev/null || true
+    rm -f "$W/guard.pid"
     watchdog &
     echo $! > "$W/watchdog.pid"
-    wd_guard &
-    echo $! > "$W/guard.pid"
     sleep_watch &
     echo $! > "$W/sleep.pid"
     cmd_listen &

@@ -135,10 +135,10 @@ cmd_listen() {
         restart) do_restart ;;
         reboot)  do_reboot ;;
         poweroff) do_poweroff ;;
-        sleep)   [ -p "$W/power.fifo" ] && ( echo sleep > "$W/power.fifo" ) & ;;
-        diag)    ( diag_save; touch "$X/ctl/diag.done"; chmod 644 "$X/ctl/diag.done" 2>/dev/null ) & ;;
-        diagexport) ( diag_export ) </dev/null >>"$LOG" 2>&1 & ;;
-        cfgbackup)  ( cfg_backup_cmd "$a" ) </dev/null >>"$LOG" 2>&1 & ;;
+        sleep)   [ -p "$W/power.fifo" ] && ( ( echo sleep > "$W/power.fifo" ) </dev/null >/dev/null 2>&1 & ) ;;
+        diag)    ( ( diag_save; touch "$X/ctl/diag.done"; chmod 644 "$X/ctl/diag.done" 2>/dev/null ) </dev/null >>"$LOG" 2>&1 & ) ;;
+        diagexport) ( ( diag_export ) </dev/null >>"$LOG" 2>&1 & ) ;;
+        cfgbackup)  ( ( cfg_backup_cmd "$a" ) </dev/null >>"$LOG" 2>&1 & ) ;;
         offlineupd)
             case "$a" in
                 check|'') status_write ;;
@@ -186,7 +186,7 @@ cmd_listen() {
             sf="$SYS/data/media/0/Screenshots/screen-$(date +%Y%m%d-%H%M%S).png"
             epd_send SHOT "$sf" && t "screenshot saved: $sf" ;;
         fg)      type appprof_fg >/dev/null 2>&1 && appprof_fg "$a"
-                 type bgnice_tick >/dev/null 2>&1 && ( sleep 2; bgnice_tick ) </dev/null >>"$LOG" 2>&1 & ;;
+                 type bgnice_tick >/dev/null 2>&1 && ( ( sleep 2; bgnice_tick ) </dev/null >>"$LOG" 2>&1 & ) ;;
         appset)  type appprof_set >/dev/null 2>&1 && appprof_set "$a" ;;
         appdisp)
             if [ "$a" = home ] && type appprof_fg >/dev/null 2>&1; then appprof_fg home; continue; fi
@@ -238,11 +238,11 @@ cmd_listen() {
         uninstallapp)
             case "$a" in ''|*[!A-Za-z0-9._]*) ;; *)
                 rm -f "$X/ctl/uninst.$a" "$X/ctl/uninst.$a.tmp" 2>/dev/null || true
-                ( type compile_hold >/dev/null 2>&1 && compile_hold
-                  r=$(adb_sh "cmd package uninstall --user 0 $a" 2>&1 | tr '\n' ' ')
-                  type compile_release >/dev/null 2>&1 && compile_release
-                  printf '%s\n' "$r" > "$X/ctl/uninst.$a.tmp" && chmod 644 "$X/ctl/uninst.$a.tmp" 2>/dev/null
-                  mv -f "$X/ctl/uninst.$a.tmp" "$X/ctl/uninst.$a" ) & ;;
+                ( ( type compile_hold >/dev/null 2>&1 && compile_hold
+                    r=$(adb_sh "cmd package uninstall --user 0 $a" 2>&1 | tr '\n' ' ')
+                    type compile_release >/dev/null 2>&1 && compile_release
+                    printf '%s\n' "$r" > "$X/ctl/uninst.$a.tmp" && chmod 644 "$X/ctl/uninst.$a.tmp" 2>/dev/null
+                    mv -f "$X/ctl/uninst.$a.tmp" "$X/ctl/uninst.$a" ) </dev/null >>"$LOG" 2>&1 & ) ;;
             esac ;;
         install)
             case "$a" in
@@ -254,38 +254,38 @@ cmd_listen() {
             if [ -n "$ipath" ]; then
                 iname=${ipath##*/}
                 rm -f "$X/ctl/inst.$iname" "$X/ctl/inst.$iname.tmp" 2>/dev/null || true
-                ( upload_dir_fix 2>/dev/null; chmod 777 "$SYS/data/local/tmp" 2>/dev/null
-                  type compile_hold >/dev/null 2>&1 && compile_hold
-                  sz=$(stat -c%s "$SYS$ipath" 2>/dev/null)
-                  read -r ipid _ < /proc/self/stat; alive "$W/installing" || echo "$ipid" > "$W/installing"
-                  r=$(adb_sh "cmd package install -r -d -g -S $sz < $ipath" 2>&1 | tr '\n' ' ')
-                  [ "$(cat "$W/installing" 2>/dev/null)" = "$ipid" ] && rm -f "$W/installing"
-                  adb_sh 'cmd package set-home-activity com.veradroid.home/.HomeActivity' >/dev/null 2>&1 || true
-                  printf '%s\n' "$r" > "$X/ctl/inst.$iname.tmp" && chmod 644 "$X/ctl/inst.$iname.tmp" 2>/dev/null
-                  mv -f "$X/ctl/inst.$iname.tmp" "$X/ctl/inst.$iname"
-                  type compile_release >/dev/null 2>&1 && compile_release
-                  case "$r" in *Success*) type compile_watch >/dev/null 2>&1 && compile_watch ;; esac ) &
+                ( ( upload_dir_fix 2>/dev/null; chmod 777 "$SYS/data/local/tmp" 2>/dev/null
+                    type compile_hold >/dev/null 2>&1 && compile_hold
+                    sz=$(stat -c%s "$SYS$ipath" 2>/dev/null)
+                    read -r ipid _ < /proc/self/stat; alive "$W/installing" || echo "$ipid" > "$W/installing"
+                    r=$(adb_sh "cmd package install -r -d -g -S $sz < $ipath" 2>&1 | tr '\n' ' ')
+                    [ "$(cat "$W/installing" 2>/dev/null)" = "$ipid" ] && rm -f "$W/installing"
+                    adb_sh 'cmd package set-home-activity com.veradroid.home/.HomeActivity' >/dev/null 2>&1 || true
+                    printf '%s\n' "$r" > "$X/ctl/inst.$iname.tmp" && chmod 644 "$X/ctl/inst.$iname.tmp" 2>/dev/null
+                    mv -f "$X/ctl/inst.$iname.tmp" "$X/ctl/inst.$iname"
+                    type compile_release >/dev/null 2>&1 && compile_release
+                    case "$r" in *Success*) type compile_watch >/dev/null 2>&1 && compile_watch ;; esac ) </dev/null >>"$LOG" 2>&1 & )
             fi ;;
         saver)   type saver_cmd >/dev/null 2>&1 && saver_cmd "$a" ;;
         storage)
             type st_cmd >/dev/null 2>&1 && case "$a" in
-                info) ( st_cmd info ) & ;;
-                "resize "*) sa=${a#resize }; st_num "$sa" && ( st_cmd resize "$sa" ) & ;;
+                info) ( ( st_cmd info ) </dev/null >>"$LOG" 2>&1 & ) ;;
+                "resize "*) sa=${a#resize }; st_num "$sa" && ( ( st_cmd resize "$sa" ) </dev/null >>"$LOG" 2>&1 & ) ;;
                 "auto on"|"auto off") st_cmd auto "${a#auto }" ;;
             esac ;;
         wa)      type wa_request >/dev/null 2>&1 && wa_request "$a" ;;
         compile) type compile_cmd >/dev/null 2>&1 && compile_cmd "$a" ;;
-        wrmaint) ( wrmaint_cmd "$a" ) </dev/null >>"$LOG" 2>&1 & ;;
-        optimize) ( opt_run ) & ;;
+        wrmaint) ( ( wrmaint_cmd "$a" ) </dev/null >>"$LOG" 2>&1 & ) ;;
+        optimize) ( ( opt_run ) </dev/null >>"$LOG" 2>&1 & ) ;;
         poke)    touch "$W/lastinput" "$X/lasttouch" 2>/dev/null || true; chmod 644 "$X/lasttouch" 2>/dev/null || true ;;
         wifi)
             case "$a" in
-                0|1) ( kobo_wifi_set "$a"; [ "$a" = 1 ] && { hostnet_write 2>/dev/null || true; dns_apply 2>/dev/null || true; }; status_write ) </dev/null >>"$LOG" 2>&1 & ;;
+                0|1) ( ( kobo_wifi_set "$a"; [ "$a" = 1 ] && { hostnet_write 2>/dev/null || true; dns_apply 2>/dev/null || true; }; status_write ) </dev/null >>"$LOG" 2>&1 & ) ;;
                 *)   status_write ;;
             esac ;;
-        wifilist) ( wifi_list ) & ;;
-        wifiscan) ( wifi_scan ) & ;;
-        wificonnect) ( wifi_connect "$a" ) & ;;
+        wifilist) ( ( wifi_list ) </dev/null >>"$LOG" 2>&1 & ) ;;
+        wifiscan) ( ( wifi_scan ) </dev/null >>"$LOG" 2>&1 & ) ;;
+        wificonnect) ( ( wifi_connect "$a" ) </dev/null >>"$LOG" 2>&1 & ) ;;
         bt)      type bt_cmd >/dev/null 2>&1 && bt_cmd "$a" ;;
         dns)
             case "$a" in

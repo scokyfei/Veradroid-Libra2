@@ -136,17 +136,8 @@ notice() {
     printf '%s\n%s\n' "$1" "$2" > $X/ctl/notice.$n.tmp && chmod 666 $X/ctl/notice.$n.tmp && mv -f $X/ctl/notice.$n.tmp $X/ctl/notice.$n
 }
 
-# 开机完成后的数据自检（2026-11-13 事故后加）：
-#  1. Kindle 书库：开机前的清单（container_start 的 docs_snapshot）和安装器留下的安装前清单（veradroid/state/docs-manifest）里的文件
-#     必须都还在；少了就大声记下来（veradroid.log、内核日志、veradroid/DOCUMENTS-LOSS.log）并从安装前备份补回。
-#  2. PackageManager 删过用户 0 的数据（uiderrors.txt 里新出现 "Destroying user"）：同样大声记下来。
+# 开机完成后的数据自检：检查 PackageManager 是否在本次开机误删了用户 0 的数据（uiderrors.txt 里新出现 "Destroying user"）。
 boot_data_check() {
-    docs_verify $W/docs.before "after boot, list taken before the container started"
-    bm=$VD/state/docs-manifest
-    if [ -f $bm ]; then
-        docs_verify $bm "after the first boot of a new install, list taken by the installer" && t "documents: all $(wc -l < $bm | tr -d ' ') files of the pre-install list are present"
-        mv -f $bm $bm.checked 2>/dev/null
-    fi
     ue=$SYS/data/system/uiderrors.txt; n0=$(cat $W/uiderr.lines 2>/dev/null); n0=${n0:-0}
     if [ -f $ue ] && tail -n +$((n0 + 1)) $ue 2>/dev/null | grep -q 'Destroying user'; then
         m="!!! ANDROID USER DATA DESTROYED by PackageManager during this boot: $(tail -n +$((n0 + 1)) $ue | grep 'Destroying user' | head -n 1 | cut -c1-200)"
@@ -172,9 +163,8 @@ after_boot() {
         [ -z "$P0" ] || [ "$P" = "$P0" ] || return 0
         # Do not run settings before boot_completed: every adb_sh is an nsenter+Android shell.
         [ "$(adb_sh 'getprop sys.boot_completed' 2>/dev/null | tr -d '\r\n')" = 1 ] && break
-        # 内核没有 seccomp（3.0 / 4.1 的 Kindle 都没开）：mediacodec / mediaextractor 一进 minijail 就 abort，init 每几秒重启一次。
-        # 开机期间就要停：Oasis 3 模拟器上这两个循环吃满两个核，system_server 15 分钟都没开完机。它们在这些机器上本来就用不了。
-        if [ -z "$MEDIA_STOPPED" ] && ! grep -q '^Seccomp:' /proc/self/status 2>/dev/null &&
+        # SLIM=1 已在 init.kindle.rc 中禁用 mediacodec/mediaextractor；仅 SLIM=0 时才需检查无 seccomp 下的崩溃循环。
+        if [ "${SLIM:-1}" = 0 ] && [ -z "$MEDIA_STOPPED" ] && ! grep -q '^Seccomp:' /proc/self/status 2>/dev/null &&
            [ -n "$(adb_sh 'getprop init.svc.mediacodec' 2>/dev/null | tr -d '\r\n')" ]; then
             adb_sh 'setprop ctl.stop mediacodec; setprop ctl.stop mediaextractor' >/dev/null 2>&1 && { MEDIA_STOPPED=1; t "no seccomp: stopped mediacodec / mediaextractor"; }
         fi
@@ -197,27 +187,25 @@ after_boot() {
     sleep 1
     # 下面这些都是写进 Android 数据库后就一直有效的设置（settings / pm disable）。
     # 每个版本只做一次；恢复出厂会清掉 data，标记跟着没了，自然重做。
-    ABV="$(cat $SYS/version 2>/dev/null)-kobo2"; ABM=$SYS/data/.vd-afterboot
+    ABV="$(cat $SYS/version 2>/dev/null)-kobo4"; ABM=$SYS/data/.vd-afterboot
     AB_ONCE=
     [ -n "$ABV" ] && [ "$(cat $ABM 2>/dev/null)" = "$ABV" ] || AB_ONCE=1
     if [ -n "$AB_ONCE" ]; then
-        # AOSP crash dialogs (e.g. a transient media provider restart) cover the e-ink UI.
-        adb_sh 'settings put global hide_error_dialogs 1; settings put global show_first_crash_dialog 0; settings put global show_restart_in_crash_dialog 0' >/dev/null 2>&1
-        # 系统里没有开机向导（Provision）：不标记“已完成设置”时 HOME 键被忽略（user setup is in progress）、快捷设置受限
-        adb_sh 'settings put global device_provisioned 1; settings put secure user_setup_complete 1' >/dev/null 2>&1
+        # Persistent e-ink settings (previously re-run on every boot by init.kindle.rc vd_setup)
+        # + AOSP crash dialog suppression + Provision flags so HOME key works without SetupWizard.
+        adb_sh 'settings put system screen_off_timeout 2147483647; settings put system sound_effects_enabled 0; settings put global stay_on_while_plugged_in 0; settings put global window_animation_scale 0; settings put global transition_animation_scale 0; settings put global animator_duration_scale 0; settings put global captive_portal_server connect.rom.miui.com; settings put global captive_portal_use_https 0; settings put global hide_error_dialogs 1; settings put global show_first_crash_dialog 0; settings put global show_restart_in_crash_dialog 0; settings put global device_provisioned 1; settings put global wifi_scan_always_enabled 0; settings put secure user_setup_complete 1; settings put secure enabled_notification_listeners com.veradroid.home/com.veradroid.home.NotifService' >/dev/null 2>&1
         # 用不到的后台服务：通知排序助手常驻约 9–37 MB
         adb_sh 'pm disable-user --user 0 android.ext.services' >/dev/null 2>&1
         ep=$(pidof android.ext.services 2>/dev/null)
         [ -n "$ep" ] && kill $ep 2>/dev/null || true
         slim_after_boot
         if lowmem; then
-            set -- $(heap_values); hg=$1; hs=$2   # 和 heap_fix 一致（memory.sh）
             extra_dis=
             for p in com.android.printspooler com.android.managedprovisioning com.android.companiondevicesupport com.android.bookmarkprovider com.android.providers.calendar com.android.calendar com.android.sharedstoragebackup com.android.camera2 com.android.gallery3d; do
                 pkg_installed "$p" && extra_dis="$extra_dis $p"
             done
-            adb_sh 'for p in'"$extra_dis"'; do pm disable-user --user 0 $p >/dev/null 2>&1; done; settings put global window_animation_scale 0; settings put global transition_animation_scale 0; settings put global animator_duration_scale 0; settings put global wifi_scan_always_enabled 0; setprop dalvik.vm.heapgrowthlimit '"$hg"'; setprop dalvik.vm.heapsize '"$hs" >/dev/null 2>&1 || true
-            t "low-ram: disabled extra pkgs + zero anim"
+            [ -n "$extra_dis" ] && adb_sh 'for p in'"$extra_dis"'; do pm disable-user --user 0 $p >/dev/null 2>&1; done' >/dev/null 2>&1 || true
+            t "low-ram: persistent settings applied + extra pkgs disabled"
         fi
     fi
     lmk_tune          # 运行时参数，不持久：每次开机都要做
@@ -234,10 +222,12 @@ after_boot() {
     # 离线更新文件夹（lib/localupdate.sh）：装好就有这个文件夹和一份说明，用户才知道离线包往哪里放
     if [ ! -f $VD/update/README.txt ]; then
         mkdir -p $VD/update 2>/dev/null && cat > $VD/update/README.txt 2>/dev/null <<'RDME'
-VeraDroid for Kobo Libra 2
+VeraDroid for Kobo Libra 2 离线升级目录
 
-可将需要自动安装的 Android 安装包（.apk）放入上级目录的 apps/ 文件夹，
-启动 VeraDroid 后将自动安装并删除原安装包。
+1. 离线系统升级：将 Veradroid-Libra2-x.y.z-upgrade.zip（或完整安装包 zip）放入本目录，
+   下次启动 VeraDroid 时会自动校验并增量更新，也可在“系统与维护 -> 离线系统升级”中立即应用。
+2. 自动安装应用：可将 Android 安装包（.apk）放入上级目录的 apps/ 文件夹，
+   启动后会自动安装并删除原安装包。
 RDME
     fi
     upload_dir_fix || t "after_boot: upload staging dir $SYS/data/media/0/.upload is not usable ($(ls -ldn $SYS/data/media/0/.upload 2>&1))"
@@ -362,7 +352,9 @@ RDME
     fi
     [ -n "$AB_ONCE" ] && [ -n "$ABV" ] && echo "$ABV" > $ABM
     ( sleep 90; home_aot ) </dev/null >>$LOG 2>&1 &
+    echo $! > $W/homeaot.pid
     ( sleep 5; weread_boot_prefetch ) </dev/null >>$LOG 2>&1 &
+    echo $! > $W/prefetch.pid
     # 可选 DNS：settings.conf 里的 DNS_MODE 在开机后重新应用到 netd（DHCP 会把它改回自动）
     dns_apply
     # 12 / 24 小时制跟 Kindle（tz.sh；值没变就不写）
@@ -411,7 +403,6 @@ weread_boot_prefetch() {
 lmk_tune() {
     mt=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)
     [ -n "$mt" ] && [ "$mt" -lt 700000 ] || return 0
-    lmk_kernel_tune 2>/dev/null || true
     [ -x "$VD/bin/vdlmk" ] || { t "lmk: vdlmk missing"; return 0; }
     s=/proc/$P/root/dev/socket/lmkd
     i=0; while [ ! -S "$s" ] && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done

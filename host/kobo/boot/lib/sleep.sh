@@ -315,28 +315,28 @@ kobo_exit_sleep() {
     type status_write >/dev/null 2>&1 && status_write 2>/dev/null || true
     if [ -f "$W/sleep.wifi" ]; then
         rm -f "$W/sleep.wifi"
-        (
+        ( (
             kobo_wifi_set 1
             type hostnet_write >/dev/null 2>&1 && hostnet_write
             type wifi_ps_set >/dev/null 2>&1 && wifi_ps_set on
             type status_write >/dev/null 2>&1 && status_write 2>/dev/null || true
             t "sleep: wifi restored after wakeup"
-        ) </dev/null >>"$LOG" 2>&1 &
+        ) </dev/null >>"$LOG" 2>&1 & )
     fi
     if [ -f "$W/sleep.mtp" ]; then
         rm -f "$W/sleep.mtp"
-        ( type usb_mtp_start >/dev/null 2>&1 && usb_mtp_start ) </dev/null >>"$LOG" 2>&1 &
+        ( ( type usb_mtp_start >/dev/null 2>&1 && usb_mtp_start ) </dev/null >>"$LOG" 2>&1 & )
     fi
     if [ -f "$W/sleep.bt" ]; then
         rm -f "$W/sleep.bt"
-        (
+        ( (
             if type bt_radio_on >/dev/null 2>&1 && bt_radio_on; then
                 type bt_bridge_start >/dev/null 2>&1 && bt_bridge_start
                 type bt_audio_sync >/dev/null 2>&1 && bt_audio_sync
                 type status_write >/dev/null 2>&1 && status_write 2>/dev/null || true
                 t "sleep: bluetooth restored after wakeup"
             fi
-        ) </dev/null >>"$LOG" 2>&1 &
+        ) </dev/null >>"$LOG" 2>&1 & )
     fi
     t "sleep: woke up and redrew screen"
 }
@@ -351,6 +351,8 @@ sleep_watch() {
     SLEEP_FIFO_READY=1
     MEM_WAKE_TS=0
     SUSPEND_BACKOFF_UNTIL=0
+    WD_CHK_TICK=0
+    WD_RESTARTS=0
     while :; do
         # Non-blocking check with 15s timeout (FIFO events still wake immediately with 0ms latency)
         if read -t 15 -r ev <&4 2>/dev/null; then
@@ -372,6 +374,20 @@ sleep_watch() {
                 wake)  SUSPEND_BACKOFF_UNTIL=0; kobo_exit_sleep ;;
             esac
             continue
+        fi
+        # Mutual supervision: check watchdog every ~30s while awake (replaces separate wd_guard shell).
+        WD_CHK_TICK=$((WD_CHK_TICK + 1))
+        if [ $((WD_CHK_TICK % 2)) -eq 0 ] && [ ! -f "$W/frozen" ] && [ ! -f "$W/saver_frozen" ] && [ ! -f "$W/restarting" ]; then
+            _sw_stop=$(cat /tmp/veradroid-stop.pid 2>/dev/null)
+            if { [ -z "$_sw_stop" ] || ! kill -0 "$_sw_stop" 2>/dev/null; } && kill -0 "$P" 2>/dev/null && ! alive "$W/watchdog.pid"; then
+                if [ "$WD_RESTARTS" -lt 5 ]; then
+                    WD_RESTARTS=$((WD_RESTARTS + 1))
+                    t "sleep: watchdog (pid $(cat "$W/watchdog.pid" 2>/dev/null)) is gone, restarting it ($WD_RESTARTS/5)"
+                    watchdog &
+                    echo $! > "$W/watchdog.pid"
+                    type host_oom_protect >/dev/null 2>&1 && host_oom_protect
+                fi
+            fi
         fi
         # While sleeping in screensaver fallback (e.g. unplugged after charging sleep or transient suspend failure),
         # automatically upgrade to true mem deep suspend once not charging.
