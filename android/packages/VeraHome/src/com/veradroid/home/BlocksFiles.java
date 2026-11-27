@@ -163,6 +163,10 @@ final class BlocksFiles {
 
     private int rowH() { return dp(58); }
 
+    boolean turnPage(int dir) {
+        return !loading() && pager != null && pager.turnPage(dir);
+    }
+
     private void turn(int dir) {
         int before = page;
         if (page + dir >= 0) Blocks.swipe(a, dir > 0 ? Blocks.DIR_UP : Blocks.DIR_DOWN, Blocks.KIND_LIST);

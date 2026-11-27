@@ -34,6 +34,45 @@ final class HostLink {
             @Override public Thread newThread(Runnable r) { Thread t = new Thread(r, "hostlink-epd"); t.setDaemon(true); return t; }
         });
 
+    private static final LevelCommand LIGHT = new LevelCommand("light");
+    private static final LevelCommand WARMTH = new LevelCommand("warmth");
+
+    static void setLight(int value) { LIGHT.set(value); }
+    static void setWarmth(int value) { WARMTH.set(value); }
+
+    private static final class LevelCommand implements Runnable {
+        private final String command;
+        private int value;
+        private boolean scheduled, pending;
+
+        LevelCommand(String command) { this.command = command; }
+
+        synchronized void set(int latest) {
+            value = latest;
+            pending = true;
+            if (!scheduled) {
+                scheduled = true;
+                SENDER.execute(this);
+            }
+        }
+
+        @Override public void run() {
+            int latest;
+            synchronized (this) {
+                latest = value;
+                pending = false;
+            }
+            try {
+                writeCmd(command + " " + latest);
+            } finally {
+                synchronized (this) {
+                    if (pending) SENDER.execute(this);
+                    else scheduled = false;
+                }
+            }
+        }
+    }
+
     static void cmd(final String line) {
         SENDER.execute(new Runnable() {
             @Override public void run() {

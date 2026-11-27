@@ -149,6 +149,7 @@ static int prev_valid = 0, last_page = 0;
 static uint32_t last_fmt = VD_Y8_FMT_RGBX, last_seen_seq, last_submitted_seq;
 static struct vd_y8_hdr *y8_hdr;
 static int y8_fd = -1;
+static int pend_y0 = -1, pend_y1 = 0;  /* panel rows of a deferred frame, still to be compared */
 static int need_full = 1;                /* a frame was dropped, LUT changed, or we just started: re-convert every row */
 static int LW = 1272, LH = 1696; /* logical (Android) size: W x H, or H x VW for 90 / 270 */
 /* page 2 = <dir of shm>/fb2, a third picture that only hwcomposer.kindle writes (frames with a dim layer: SurfaceFlinger
@@ -676,62 +677,13 @@ static int maybe_animate(FBInkConfig *c, int w, int h, int flash)
    Reveals the new page across N 16px-aligned disjoint strips (~180 ms total) while untouched
    strips keep the old page visible on the e-ink glass. dir: 2=left (R->L), 3=right (L->R),
    1=up (B->T), 0=down (T->B). Falls back to single-shot refresh on error. */
-static int kobo_wipe_y8(const uint8_t *buf, int x, int y, int w, int h, int dir, int steps, FBInkConfig c)
-{
-    if (steps < 4) steps = 4;
-    if (steps > 16) steps = 16;
-    c.dithering_mode = HWD_PASSTHROUGH;
-    c.is_flashing = false;
-    c.is_animated = false;
-    c.halign = NONE;
-    c.valign = NONE;
-    long step_ms = 180L / (steps - 1);
-    if (step_ms < 14) step_ms = 14;
-    if (step_ms > 30) step_ms = 30;
-    struct timespec pause = { 0, step_ms * 1000000L };
+static struct {
+    int active, x, y, w, h, dir, steps, next, step_ms;
+    long long start, deadline;
+    FBInkConfig config;
+    uint8_t *target, *picture, *scratch;
+} wipe;
 
-    if (dir == 2 || dir == 3) {
-        /* Vertical strips sweeping right->left (dir=2) or left->right (dir=3) */
-        int max_sw = (w / steps) + 32;
-        uint8_t *scratch = malloc((size_t)max_sw * (size_t)h);
-        if (!scratch) return -1;
-        int rc = 0;
-        for (int i = 0; i < steps; i++) {
-            int s = (dir == 2) ? (steps - 1 - i) : i;
-            int sx0 = (s == 0) ? 0 : ((w * s / steps) & ~15);
-            int sx1 = (s + 1 == steps) ? w : ((w * (s + 1) / steps) & ~15);
-            int sw = sx1 - sx0;
-            if (sw <= 0) continue;
-            if (sw > max_sw) {
-                uint8_t *ns = realloc(scratch, (size_t)sw * (size_t)h);
-                if (!ns) { rc = -1; break; }
-                scratch = ns; max_sw = sw;
-            }
-            for (int row = 0; row < h; row++)
-                memcpy(scratch + (size_t)row * (size_t)sw, buf + (size_t)row * (size_t)w + sx0, (size_t)sw);
-            if (fbink_print_raw_data(fbfd, scratch, sw, h, (size_t)sw * (size_t)h, (short)(x + sx0), (short)y, &c) < 0) {
-                rc = -1; break;
-            }
-            if (i + 1 < steps) nanosleep(&pause, NULL);
-        }
-        free(scratch);
-        return rc;
-    } else {
-        /* Horizontal strips sweeping bottom->top (dir=1) or top->bottom (dir=0): contiguous rows, zero copy */
-        for (int i = 0; i < steps; i++) {
-            int s = (dir == 1) ? (steps - 1 - i) : i;
-            int sy0 = (s == 0) ? 0 : ((h * s / steps) & ~15);
-            int sy1 = (s + 1 == steps) ? h : ((h * (s + 1) / steps) & ~15);
-            int sh = sy1 - sy0;
-            if (sh <= 0) continue;
-            if (fbink_print_raw_data(fbfd, (unsigned char *)(buf + (size_t)sy0 * (size_t)w), w, sh,
-                                     (size_t)w * (size_t)sh, (short)x, (short)(y + sy0), &c) < 0)
-                return -1;
-            if (i + 1 < steps) nanosleep(&pause, NULL);
-        }
-        return 0;
-    }
-}
 #endif
 
 static void on_sig(int s) { (void)s; quit = 1; }
@@ -840,20 +792,58 @@ static void y8_lut_row(const uint8_t *src, uint8_t *dst, int y)
     }
 }
 
+/* Transpose a panel rectangle in 8x8 tiles. dst starts at (x0, y0). */
+static void transpose_y8(const uint8_t *src, uint8_t *dst, int stride, int x0, int x1, int y0, int y1)
+{
+    int right = x1 < VW ? x1 : VW;
+    for (int y = y0; y < y1; y += 8) {
+        int ye = y + 8 < y1 ? y + 8 : y1;
+        for (int x = x0; x < right; x += 8) {
+            int xe = x + 8 < right ? x + 8 : right;
+            for (int px = x; px < xe; px++) {
+                const uint8_t *row = src + (size_t)(g_rot == 90 ? VW - 1 - px : px) * LW;
+                uint8_t *out = dst + (size_t)(y - y0) * stride + px - x0;
+                for (int py = y; py < ye; py++)
+                    out[(size_t)(py - y) * stride] = lut[row[g_rot == 90 ? py : H - 1 - py]];
+            }
+        }
+    }
+    if (right < x1) {
+        int pad = right > x0 ? right : x0;
+        for (int y = y0; y < y1; y++)
+            memset(dst + (size_t)(y - y0) * stride + pad - x0, 255, x1 - pad);
+    }
+}
+
+/* Convert only the affected output columns. Supply raw neighbors around each tile band
+   so filtering never reads previously filtered or dark-polished pixels. */
+static void conv_y8_columns(const uint8_t *src, uint8_t *dst, int x0, int x1)
+{
+    if (!lf_on || (x0 == 0 && x1 == W)) {
+        transpose_y8(src, dst + x0, W, x0, x1, 0, H);
+        if (lf_on) lightf_pass(dst, W, W, H, 0, H);
+        return;
+    }
+    int left = x0 > 0 ? x0 - 1 : x0;
+    int right = x1 < W ? x1 + 1 : x1;
+    int span = right - left;
+    uint8_t tile[10][span];
+    for (int y = 0; y < H; y += 8) {
+        int end = y + 8 < H ? y + 8 : H;
+        int top = y > 0 ? y - 1 : y;
+        int bottom = end < H ? end + 1 : end;
+        transpose_y8(src, &tile[0][0], span, left, right, top, bottom);
+        lightf_pass(&tile[0][0], span, span, bottom - top, y - top, end - top);
+        for (int py = y; py < end; py++)
+            memcpy(dst + (size_t)py * W + x0, tile[py - top] + x0 - left, x1 - x0);
+    }
+}
+
 static void conv_y8_rows_to(const uint8_t *src, uint8_t *dst, int fy0, int fy1)
 {
     if (fy1 <= fy0) return;
     if (g_rot == 90 || g_rot == 270) {
-        for (int ly0 = 0; ly0 < LH; ly0 += 16) {
-            int ly1 = ly0 + 16 < LH ? ly0 + 16 : LH;
-            for (int lx = 0; lx < LW; lx++) {
-                uint8_t *row = dst + (size_t)(g_rot == 90 ? lx : H - 1 - lx) * W;
-                for (int ly = ly0; ly < ly1; ly++)
-                    row[g_rot == 90 ? VW - 1 - ly : ly] = lut[src[(size_t)ly * LW + lx]];
-            }
-        }
-        for (int y = 0; y < H; y++) memset(dst + (size_t)y * W + VW, 255, W - VW);
-        lightf_pass(dst, W, W, H, 0, H);
+        conv_y8_columns(src, dst, 0, W);
     } else if (!g_rot && lut_is_id && !lf_on) {
         memcpy(dst + (size_t)fy0 * W, src + (size_t)fy0 * LW, (size_t)(fy1 - fy0) * W);
     } else if (!lf_on) {
@@ -1461,6 +1451,104 @@ static void qp_note(const uint8_t *buf, int x, int y, int w, int h, int full, in
 static int qp_due(void) { return qpass_ms > 0 && qp_valid && (qp_lowq || qp_n >= 2); }
 static long long qp_at(void) { long long d = qp_last + qpass_ms; return d > qp_done + QP_GAP_MS ? d : qp_done + QP_GAP_MS; }
 
+#ifdef FBINK_FOR_KOBO
+static void kobo_finish_wipe(void)
+{
+    free(wipe.target);
+    free(wipe.picture);
+    free(wipe.scratch);
+    wipe.target = wipe.picture = wipe.scratch = NULL;
+    wipe.active = 0;
+}
+
+static int kobo_cancel_wipe(void)
+{
+    if (!wipe.active) return 0;
+    kobo_finish_wipe();
+    need_full = 1;
+    return 1;
+}
+
+static int kobo_step_wipe(void)
+{
+    int vertical = wipe.dir >= 2;
+    int span = vertical ? wipe.w : wipe.h;
+    for (; wipe.next < wipe.steps;) {
+        int i = wipe.next++;
+        int strip = (wipe.dir == 1 || wipe.dir == 2) ? wipe.steps - 1 - i : i;
+        int lo = (span * strip / wipe.steps) & ~15;
+        int hi = strip + 1 == wipe.steps ? span : (span * (strip + 1) / wipe.steps) & ~15;
+        if (hi <= lo) continue;
+        int x = vertical ? lo : 0, y = vertical ? 0 : lo;
+        int w = vertical ? hi - lo : wipe.w, h = vertical ? wipe.h : hi - lo;
+        uint8_t *pixels = wipe.target + (size_t)y * wipe.w;
+        if (vertical) {
+            for (int row = 0; row < h; row++)
+                memcpy(wipe.scratch + (size_t)row * w, wipe.target + (size_t)row * wipe.w + x, w);
+            pixels = wipe.scratch;
+        }
+        long long now = now_ms();
+        if (fbink_print_raw_data(fbfd, pixels, w, h, (size_t)w * h,
+                                 (short)(wipe.x + x), (short)(wipe.y + y), &wipe.config) < 0) {
+            kobo_cancel_wipe();
+            return -1;
+        }
+        busy_add(wipe.x + x, wipe.y + y, w, h, now);
+        const uint8_t *picture = wipe.picture ? wipe.picture : wipe.target;
+        for (int row = y; row < y + h; row++)
+            memcpy(prev_y8 + (size_t)(wipe.y + row) * W + wipe.x + x,
+                   picture + (size_t)row * wipe.w + x, w);
+        prev_valid = 1;
+        bg_cover(wipe.x + x, wipe.y + y, wipe.x + x + w, wipe.y + y + h);
+        break;
+    }
+    if (wipe.next == wipe.steps) {
+        bg_cover(wipe.x, wipe.y, wipe.x + wipe.w, wipe.y + wipe.h);
+        kobo_finish_wipe();
+    } else wipe.deadline = wipe.start + (long long)wipe.next * wipe.step_ms;
+    return 0;
+}
+
+static int kobo_wipe_y8(const uint8_t *buf, const uint8_t *picture, int x, int y, int w, int h,
+                        int dir, int steps, FBInkConfig config)
+{
+    if (steps < 4) steps = 4;
+    if (steps > 16) steps = 16;
+    int step_ms = 180 / (steps - 1);
+    if (step_ms < 14) step_ms = 14;
+    if (step_ms > 30) step_ms = 30;
+    size_t bytes = (size_t)w * h;
+    wipe.target = malloc(bytes);
+    if (buf != picture) wipe.picture = malloc(bytes);
+    if (dir >= 2) wipe.scratch = malloc((size_t)(w / steps + 32) * h);
+    if (!wipe.target || (buf != picture && !wipe.picture) || (dir >= 2 && !wipe.scratch)) {
+        kobo_finish_wipe();
+        return -1;
+    }
+    memcpy(wipe.target, buf, bytes);
+    if (wipe.picture) memcpy(wipe.picture, picture, bytes);
+    config.dithering_mode = HWD_PASSTHROUGH;
+    config.is_flashing = false;
+    config.is_animated = false;
+    config.halign = NONE;
+    config.valign = NONE;
+    wipe.config = config;
+    wipe.x = x; wipe.y = y; wipe.w = w; wipe.h = h;
+    wipe.dir = dir; wipe.steps = steps; wipe.next = 0; wipe.step_ms = step_ms;
+    wipe.active = 1;
+    wipe.start = now_ms();
+    return kobo_step_wipe();
+}
+#endif
+
+static int interrupt_wipe(void)
+{
+#ifdef FBINK_FOR_KOBO
+    if (kobo_cancel_wipe()) { pend_y0 = -1; return 1; }
+#endif
+    return 0;
+}
+
 static int push_y8(const uint8_t *buf, int x, int y, int w, int h, int mode)
 {
     FBInkConfig c = cfg;
@@ -1511,9 +1599,11 @@ static int push_y8(const uint8_t *buf, int x, int y, int w, int h, int mode)
         smart_d = kobo_smart_img_dither(buf, x, y, w, h);
     }
     const uint8_t *send_buf = mono ? mono : (smart_d ? smart_d : buf);
-    int rc;
-    if (anim) {
-        rc = kobo_wipe_y8(send_buf, x, y, w, h, last_swipe_dir, swipe_steps, c);
+    int rc, wiped = 0;
+    int coll = !g_cleaning && qpass_ms > 0 && busy_overlap(x, y, x + w, y + h, t0) > 0;
+    if (anim && !c.no_refresh && !wipe.active) {
+        rc = kobo_wipe_y8(send_buf, buf, x, y, w, h, last_swipe_dir, swipe_steps, c);
+        wiped = rc >= 0;
         if (rc < 0) rc = fbink_print_raw_data(fbfd, (unsigned char *)send_buf, w, h, (size_t)w * h, (short)x, (short)y, &c);
     } else {
         rc = fbink_print_raw_data(fbfd, (unsigned char *)send_buf, w, h, (size_t)w * h, (short)x, (short)y, &c);
@@ -1532,8 +1622,12 @@ static int push_y8(const uint8_t *buf, int x, int y, int w, int h, int mode)
         n_sent++;
         /* sent while an earlier refresh of the same pixels is still running on the panel: the driver merges the two
            (collision) and the partial waveforms leave pixels between the two pictures */
+#ifdef FBINK_FOR_KOBO
+        if (!wiped) busy_add(x, y, w, h, t0);
+#else
         int coll = !g_cleaning && qpass_ms > 0 && busy_overlap(x, y, x + w, y + h, t0) > 0;
         busy_add(x, y, w, h, t0);
+#endif
         {   /* quality pass bookkeeping: REAGL (sent FULL) and the GC16/GCK16 FULL flash are full quality; GL16 FULL is full quality
                only where it stands in for REAGL (4-bit i.MX). 1-bit, swipes and collisions count as low quality. */
             int fullq = c.is_flashing && (c.wfm_mode == WFM_GC16 || c.wfm_mode == WFM_GCK16 || c.wfm_mode == WFM_REAGL ||
@@ -1620,6 +1714,9 @@ static int push_region_from(const uint8_t *picture, int x0, int y0, int x1, int 
         buf = reg_buf;
     }
     if (push_y8(buf, x0, y0, w, h, mode) < 0) return -1;
+#ifdef FBINK_FOR_KOBO
+    if (wipe.active) return 0;   /* The wipe records each submitted strip in prev_y8. */
+#endif
     if (picture != prev_y8)
         for (int j = 0; j < h; j++)
             memcpy(prev_y8 + (size_t)(y0 + j) * W + x0, buf + (size_t)j * w, (size_t)w);
@@ -1669,7 +1766,6 @@ static int row_sig(const uint8_t *a, const uint8_t *b, int x0, int x1, int phase
    apart (clock in the header + something at the bottom), not as one big one that would make the panel redraw the middle too */
 /* returns 0 = drawn (or nothing to draw), 1 = small change, hold it a moment, 2 = PACE: the panel is still busy there */
 static int req_y0 = -1, req_y1 = 0;      /* rows the sender says changed (P n y0 y1); -1 = unknown, look at everything */
-static int pend_y0 = -1, pend_y1 = 0;    /* panel rows converted for a frame that was kept back: still to be compared */
 static struct {
     long long at;
     uint32_t fmt, seq;
@@ -1768,6 +1864,7 @@ static int show_page_rows(struct shared_frame frame, int mode, int force_full, i
                           int flush, int *row0, int *row1)
 {
     int fy0 = *row0, fy1 = *row1;
+    int px0 = 0, px1 = W;
     long long tc0 = now_ms();
     int is_y8 = frame.fmt == VD_Y8_FMT_Y8;
     const uint8_t *src = frame.pixels;
@@ -1778,7 +1875,19 @@ static int show_page_rows(struct shared_frame frame, int mode, int force_full, i
         *row0 = fy0 = 0; *row1 = fy1 = H;
     }
     if (is_y8) {
-        if (g_rot == 90 || g_rot == 270) { *row0 = fy0 = 0; *row1 = fy1 = H; }
+        if (g_rot == 90 || g_rot == 270) {
+            *row0 = fy0 = 0; *row1 = fy1 = H;
+            if (prev_valid && !force_full && !need_full && pend_y0 < 0 && !bg_restore_pending &&
+                req_y0 >= 0 && req_y1 > req_y0 && req_y1 <= LH) {
+                int lo = req_y0, hi = req_y1;
+                if (g_lightf > 0) {
+                    if (lo > 0) lo--;
+                    if (hi < LH) hi++;
+                }
+                px0 = g_rot == 90 ? VW - hi : lo;
+                px1 = g_rot == 90 ? VW - lo : hi;
+            }
+        }
     } else if (g_rot == 180 && LH == H) {
         if (fy1 > fy0) {
             rgba_to_y8_rot(src, 0, H - fy1, VW, fy1 - fy0, cur_y8);
@@ -1813,6 +1922,7 @@ static int show_page_rows(struct shared_frame frame, int mode, int force_full, i
     if (g_dark_known && next_dark != g_dark_page) dark_trans = 1;
     g_dark_page = next_dark;
     g_dark_known = 1;
+    if (dark_trans) { px0 = 0; px1 = W; }
     if (dark_trans && (fy0 > 0 || fy1 < H)) {
         /* Light/dark changes rebuild every row before dark_lut is applied. */
         if (!is_y8) {
@@ -1823,11 +1933,16 @@ static int show_page_rows(struct shared_frame frame, int mode, int force_full, i
         *row0 = fy0 = 0; *row1 = fy1 = H;
     }
 #endif
-    if (is_y8) conv_y8_rows(src, fy0, fy1);
+    if (is_y8) {
+        if (px0 > 0 || px1 < W) conv_y8_columns(src, cur_y8, px0, px1);
+        else conv_y8_rows(src, fy0, fy1);
+    }
     unpin_frame(frame);   /* From here on, submissions and wipe steps use only cur_y8. */
 #ifdef FBINK_FOR_KOBO
-    if (g_dark_page && g_dark_crush > 0 && fy1 > fy0)
-        kobo_polish_dark_y8(cur_y8 + (size_t)fy0 * W, (size_t)(fy1 - fy0) * W);
+    if (g_dark_page && g_dark_crush > 0 && fy1 > fy0) {
+        if (px0 == 0 && px1 == W) kobo_polish_dark_y8(cur_y8 + (size_t)fy0 * W, (size_t)(fy1 - fy0) * W);
+        else for (int y = fy0; y < fy1; y++) kobo_polish_dark_y8(cur_y8 + (size_t)y * W + px0, px1 - px0);
+    }
     cur_has_heavy = g_dark_page ? (mid_pct >= 22) : (mid_pct >= 20 || dark_pct >= 28);
     if (dark_trans) {
         n_dark_trans++;
@@ -1857,16 +1972,16 @@ static int show_page_rows(struct shared_frame frame, int mode, int force_full, i
             for (int x = bg_px0; x < bg_px1; x++) badge_row[x] = (uint8_t)~a[x];
             b = badge_row;
         }
-        if (!memcmp(a, b, W)) continue;
-        int xa = 0, xb = W - 1;
-        while (xa + 4 <= W) {
+        if (!memcmp(a + px0, b + px0, px1 - px0)) continue;
+        int xa = px0, xb = px1 - 1;
+        while (xa + 4 <= px1) {
             uint32_t va, vb;
             memcpy(&va, a + xa, sizeof(va));
             memcpy(&vb, b + xa, sizeof(vb));
             if (va != vb) break;
             xa += 4;
         }
-        while (xa < W && a[xa] == b[xa]) xa++;
+        while (xa < px1 && a[xa] == b[xa]) xa++;
         while (xb >= xa + 4) {
             uint32_t va, vb;
             memcpy(&va, a + xb - 3, sizeof(va));
@@ -2590,6 +2705,14 @@ static int punch_rgbx(int sfd)
     return punched;
 }
 
+#ifdef FBINK_FOR_KOBO
+static void service_wipe(long long now)
+{
+    if (wipe.active && now >= wipe.deadline && kobo_step_wipe() < 0)
+        schedule_submit(last_fmt, last_page, last_seen_seq, M_REAGL, 1, 0);
+}
+#endif
+
 static int cmd_run(const char *shm, const char *fifo, const char *ctl)
 {
     int sfd = open(shm, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0660);
@@ -2663,6 +2786,10 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
     if (shared_format() == VD_Y8_FMT_Y8)
         schedule_submit(VD_Y8_FMT_Y8, last_page, 0, M_REAGL, 1, 0);
     while (!quit) {
+#ifdef FBINK_FOR_KOBO
+        if (wipe.active && access(sleepf, F_OK) == 0) interrupt_wipe();
+        if (!wipe.active)
+#endif
         bg_tick(sleepf);    /* gesture badge (BADGE) */
         long long nowt = now_ms();
         if (held_page >= 0 && held_why == 4 && (!launch_until || nowt >= launch_until)) {
@@ -2699,6 +2826,10 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
            A deadline only while a frame is held back or a clean-up is due. */
         long long deadline = -1;
         nowt = now_ms();
+#ifdef FBINK_FOR_KOBO
+        if (wipe.active) deadline = wipe.deadline;
+        else {
+#endif
         if (held_page >= 0) deadline = held_until;
         else if ((clean_ms > 0 || burst_dirty
 #ifdef FBINK_FOR_KOBO
@@ -2740,6 +2871,9 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
         if (punch_retry_at >= 0 && (deadline < 0 || punch_retry_at < deadline)) deadline = punch_retry_at;
         if (held_page < 0 && pending_submit.at && (deadline < 0 || pending_submit.at < deadline))
             deadline = pending_submit.at;
+#ifdef FBINK_FOR_KOBO
+        }
+#endif
 
         int sr;
         if (deadline >= 0) {
@@ -2758,11 +2892,17 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                 rgba_punched = punch_rgbx(sfd) == 1;
             }
             if (launch_until && nowt >= launch_until) launch_end("timeout");
-            if (access(sleepf, F_OK) == 0) { held_page = -1; pending_submit.at = 0; cl_valid = 0; burst_dirty = 0;
+            if (access(sleepf, F_OK) == 0) { interrupt_wipe(); held_page = -1; pending_submit.at = 0; cl_valid = 0; burst_dirty = 0;
 #ifdef FBINK_FOR_KOBO
                 coll_dirty = 0;
 #endif
                 need_full = 1; pend_y0 = -1; qp_valid = 0; scroll_dirty = 0; scroll_frames = 0; scroll_on = 0; scroll_raw_y8 = 0; continue; }
+#ifdef FBINK_FOR_KOBO
+            if (wipe.active) {
+                service_wipe(nowt);
+                continue;
+            }
+#endif
             if (held_page >= 0) {
                 int expired = nowt >= held_until;
                 if (held_why == 4) {   /* launch hold: the badge after 600 ms, then wait for content / the end of LAUNCH */
@@ -2893,6 +3033,7 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
         acc[alen] = 0;
 
         /* coalesce every complete line into one bounding box, strongest mode wins */
+        int wipe_interrupted = 0;
         int have = 0, bx0 = 0, by0 = 0, bx1 = 0, by1 = 0, mode = M_AUTO, redraw = 0, full = 0, page = -1;
         uint32_t fmt = VD_Y8_FMT_RGBX, seq = 0;
         int ry0 = H, ry1 = 0, rall = 0;      /* rows named by "P n y0 y1" lines in this batch; rall: a line without rows */
@@ -2905,12 +3046,13 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
             unsigned slot, yseq;
             char m = 'A';
             if (!strcmp(line, "QUIT")) {
+                wipe_interrupted |= interrupt_wipe();
 #ifndef FBINK_FOR_KOBO
                 quit = 1;
 #endif
             }
-            else if (!strcmp(line, "REDRAW")) redraw = 1;
-            else if (!strcmp(line, "FULL")) full = 1;
+            else if (!strcmp(line, "REDRAW")) { wipe_interrupted |= interrupt_wipe(); redraw = 1; }
+            else if (!strcmp(line, "FULL")) { wipe_interrupted |= interrupt_wipe(); full = 1; }
             else if (!strcmp(line, "VERIFY")) verify_page(fbmem);
 #ifdef FBINK_FOR_KOBO
             else if (!strncmp(line, "SHOT ", 5)) {
@@ -2937,8 +3079,9 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
             }
 #endif
             else if (!strncmp(line, "QPASS", 5)) { int v; if (sscanf(line + 5, "%d", &v) == 1 && v >= 0 && v <= 5000) { qpass_ms = v; if (!v) qp_valid = 0; } }
-            else if (!strncmp(line, "ROT ", 4)) {
-                int r = atoi(line + 4);
+            else if (!strncmp(line, "ROT ", 4) || !strncmp(line, "ROTATE ", 7)) {
+                wipe_interrupted |= interrupt_wipe();
+                int r = atoi(line + (line[3] == ' ' ? 4 : 7));
                 if ((r == 0 || r == 90 || r == 180 || r == 270) && r % 180 == g_rot % 180 && r != g_rot) {
                     fprintf(stderr, "epd: rotate %d -> %d\n", g_rot, r);
                     g_rot = r;
@@ -2948,6 +3091,7 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                 }
             }
             else if (!strncmp(line, "SET ", 4)) {
+                wipe_interrupted |= interrupt_wipe();
                 /* SET <gamma> <dither> <flash_every> <invert> [mode] [settle] [lightf] [darken]: display settings from the
                    desktop, applied at once. lightf / darken missing = off (host scripts from before the filter). */
                 double gm; int dt, fe, iv, um = 0, st = settle_ms, lf = 0, dk = 0;
@@ -3097,6 +3241,7 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
             }
             else if (sscanf(line, "Y %u %d %d %u", &slot, &x, &y, &yseq) == 4) {
                 if (y8_hdr && slot < 2 && yseq && x >= 0 && y >= x && y <= LH) {
+                    wipe_interrupted |= interrupt_wipe();
                     if (page >= 0 && fmt != VD_Y8_FMT_Y8) rall = 1;
                     fmt = VD_Y8_FMT_Y8;
                     page = (int)slot;
@@ -3109,6 +3254,7 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                 }
             }
             else if (sscanf(line, "P %d %c", &x, &m) >= 1) {
+                wipe_interrupted |= interrupt_wipe();
                 y8_streak = rgba_punched = 0;
                 punch_retry_at = -1;
                 if (fmt == VD_Y8_FMT_Y8 || last_fmt == VD_Y8_FMT_Y8) rall = 1;
@@ -3120,6 +3266,7 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                 if (mm == M_FULL || mode == M_AUTO) mode = mm;
             }
             else if (sscanf(line, "D %d %d %d %d %c", &x, &y, &w, &h, &m) >= 4) {
+                wipe_interrupted |= interrupt_wipe();
                 y8_streak = rgba_punched = 0;
                 punch_retry_at = -1;
                 if (!have) { bx0 = x; by0 = y; bx1 = x + w; by1 = y + h; have = 1; }
@@ -3138,7 +3285,7 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
         memmove(acc, line, alen);
         /* leading edge: after a quiet moment the first frame goes out at once (a tap or a button press must answer quickly);
            only frames that follow closely (scrolling, animations) are merged */
-        if (!(have || page >= 0) || settle_ms <= 0 || pace || redraw || full || quit || now_ms() - last_draw_ms > 350 ||
+        if (wipe_interrupted || !(have || page >= 0) || settle_ms <= 0 || pace || redraw || full || quit || now_ms() - last_draw_ms > 350 ||
             scroll_active(now_ms())) break;      /* touch scroll: no merging wait, the panel paces the frames */
         {
             long long nowt = now_ms();
@@ -3160,12 +3307,14 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
         }
         }
 
+        if (wipe_interrupted && page < 0 && !have && !full && !quit) redraw = 1;
         if (y8_streak >= 3 && !rgba_punched && shared_format() == VD_Y8_FMT_Y8) {
             int rc = punch_rgbx(sfd);
             rgba_punched = rc == 1;
             punch_retry_at = rc < 0 ? now_ms() + 30 : -1;
         }
         if (access(sleepf, F_OK) == 0) {   /* screensaver / boot splash: drop, but remember which page is the newest */
+            interrupt_wipe();
             if (page >= 0 && fmt == VD_Y8_FMT_RGBX && shared_format() == VD_Y8_FMT_RGBX) last_page = page;
             held_page = -1; pending_submit.at = 0; cl_valid = 0; burst_dirty = 0; need_full = 1; pend_y0 = -1; qp_valid = 0; scroll_dirty = 0; scroll_frames = 0; scroll_on = 0; scroll_raw_y8 = 0;
             continue;
@@ -3241,7 +3390,8 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
             else if (ry1 <= ry0) req_y0 = req_y1 = 0;
             else { req_y0 = ry0; req_y1 = ry1; }
             int r = show_page(fbmem, fmt, page, seq, mode, mode == M_FULL,
-                              !was_hold && !was_paced, !(was_paced && nowt2 >= held_until), 0);
+                              !wipe_interrupted && !was_hold && !was_paced,
+                              !wipe_interrupted && !(was_paced && nowt2 >= held_until), 0);
             if (r && !was_hold && !was_paced) held_t0 = nowt2;
             if (r == 1) { held_page = page; held_fmt = fmt; held_seq = seq; held_mode = mode; held_why = 1; held_until = nowt2 + hold_ms; }
             if (r == 3) {
@@ -3257,7 +3407,7 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
             if (n_sent != sent0) last_draw_ms = tframe;
         }
         else if (have) {
-            if (shared_format() == VD_Y8_FMT_Y8 || last_fmt == VD_Y8_FMT_Y8) {
+            if (wipe_interrupted || shared_format() == VD_Y8_FMT_Y8 || last_fmt == VD_Y8_FMT_Y8) {
                 req_y0 = -1;
                 show_page(fbmem, last_fmt, last_page, last_seen_seq, mode, mode == M_FULL, 0, 0, 1);
             } else if (lock_rgbx(F_RDLCK)) {
@@ -3265,7 +3415,11 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                 lock_rgbx(F_UNLCK);
             }
         }
+#ifdef FBINK_FOR_KOBO
+        if (!wipe_interrupted && page < 0 && !have && !redraw && !full) service_wipe(now_ms());
+#endif
     }
+    interrupt_wipe();
     if (y8_hdr) { munmap(y8_hdr, y8_bytes); close(y8_fd); }
     if (fb2_fd >= 0) close(fb2_fd);
     munmap(fbmem, fb_map_sz);

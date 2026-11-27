@@ -141,6 +141,7 @@ final class BlocksHome {
         cur = key;
         a.blocksWall(key);
         nav.setActive(key == S_LIBRARY ? HOME : key >= 10 ? ME : key);
+        paintHeaderClock();
         if (key == HOME) { tickClock(); BlocksCards.maybeFetchWeather(a, new BlocksCards.Changed() { @Override public void changed() { if (cur == HOME && a.viewWorkAllowed()) { dataChanged(); a.changed(); } } }); }
         if (key == ME) refreshMe();
         if (key == S_STORAGE && prevCur != S_STORAGE) HostLink.cmd("status");
@@ -232,7 +233,7 @@ final class BlocksHome {
         case HOME: {
             Calendar c = Calendar.getInstance();
             return caps + "|" + Lib.version() + "|" + prefs.getString(BlocksCards.KEY, BlocksCards.DEFAULT) + "|" + Stats.weekMs(a) / 60000 + "|" + Stats.bookmarkCount(a)
-                + "|" + prefs.getLong("la_time", 0) + "|" + prefs.getLong("wx_at", 0) + prefs.getString("wx_city", "") + "|" + c.get(Calendar.DAY_OF_YEAR)
+                + "|" + prefs.getLong("la_time", 0) + "|" + BlocksCards.thumbnailVersion() + "|" + prefs.getLong("wx_at", 0) + prefs.getString("wx_city", "") + "|" + c.get(Calendar.DAY_OF_YEAR)
                 + "|" + a.appsVersion() + "|" + prefs.getString("blk_quick", "") + "|" + a.libOn() + "|" + prefs.getInt(Blocks.WALLCARD_KEY, 0);
         }
         case FILES: return caps + "|" + files.sig();
@@ -273,6 +274,23 @@ final class BlocksHome {
         return true;
     }
 
+    private String statusClock = "", statusState = "";
+
+    private void paintHeaderClock() {
+        String text = cur == HOME && !clocks.isEmpty() ? statusState
+            : statusState.isEmpty() ? statusClock : statusClock + "    " + statusState;
+        if (!text.contentEquals(stRight.getText())) stRight.setText(text);
+    }
+
+    boolean turnPage(int dir) {
+        View visible = currentView();
+        if (visible == null || !visible.isShown()) return false;
+        if (cur == FILES) return files.turnPage(dir);
+        if (cur == APPS) return appPager != null && appPager.turnPage(dir);
+        if (cur == S_LIBRARY) return libPager != null && libPager.turnPage(dir);
+        return Blocks.turnVisibleScroll(visible, dir);
+    }
+
     void refreshStatus(String clock, String state, boolean wifiConnected, boolean btOn) {
         String name = prefs.getString("name", "VeraDroid");
         if (name.length() == 0) name = "VeraDroid";
@@ -281,8 +299,10 @@ final class BlocksHome {
         if (stBt.getVisibility() != bvis) stBt.setVisibility(bvis);
         int wvis = wifiConnected ? View.VISIBLE : View.GONE;
         if (stWifi.getVisibility() != wvis) stWifi.setVisibility(wvis);
-        String r = state.length() == 0 ? clock : clock + "    " + state;
-        if (!r.contentEquals(stRight.getText())) stRight.setText(r);
+        statusClock = clock;
+        statusState = state;
+        paintHeaderClock();
+        if (cur == HOME) tickClock();
         refreshMe();
     }
 
@@ -290,12 +310,13 @@ final class BlocksHome {
 
     private final List<TextView> clocks = new ArrayList<TextView>();
     private int tickDay = -1;
-    void tickClock() {
-        String t = Ui.clock(a);
-        for (TextView v : clocks) if (v.isAttachedToWindow() && !t.contentEquals(v.getText())) v.setText(t);
+    private void tickClock() {
+        String t = statusClock;
+        for (TextView v : clocks) if (!t.isEmpty() && v.isAttachedToWindow() && !t.contentEquals(v.getText())) v.setText(t);
         int day = Calendar.getInstance().get(Calendar.DAY_OF_YEAR);
-        if (tickDay >= 0 && day != tickDay && cur == HOME) dataChanged();   // 过了零点：日期、日历、诗词都换（一天一次）
+        boolean dateChanged = tickDay >= 0 && day != tickDay;
         tickDay = day;
+        if (dateChanged && cur == HOME) dataChanged();   // 过了零点：日期、日历、诗词都换（一天一次）
     }
 
     // ------------------------------------------------------------------ 首页
@@ -315,7 +336,7 @@ final class BlocksHome {
     /** 一张卡片用到的数据（和 sig(HOME) 里的各项对应：每一项都至少落在一张卡片上）。 */
     private String cardSig(String id) {
         int day = Calendar.getInstance().get(Calendar.DAY_OF_YEAR);
-        if ("continue".equals(id)) return Lib.version() + "|" + prefs.getString("la_pkg", "") + prefs.getLong("la_time", 0) + "|" + a.appsVersion();
+        if ("continue".equals(id)) return Lib.version() + "|" + prefs.getString("la_pkg", "") + prefs.getLong("la_time", 0) + "|" + BlocksCards.thumbnailVersion() + "|" + a.appsVersion();
         if ("stats".equals(id)) return Stats.weekMs(a) / 60000 + "|" + Stats.bookmarkCount(a);
         if ("recent".equals(id)) return String.valueOf(Lib.version());
         if ("weather".equals(id)) return prefs.getLong("wx_at", 0) + prefs.getString("wx_city", "") + "|" + day;
@@ -761,7 +782,7 @@ final class BlocksHome {
     private View clockCard() {
         LinearLayout card = Blocks.card(a);
         card.addView(Blocks.cap(a, "Clock"));
-        TextView t = Ui.text(a, Ui.clock(a), 52, true);
+        TextView t = Ui.text(a, statusClock.isEmpty() ? Ui.clock(a) : statusClock, 52, true);
         t.setGravity(Gravity.CENTER);
         clocks.add(t);
         card.addView(t, Blocks.match());

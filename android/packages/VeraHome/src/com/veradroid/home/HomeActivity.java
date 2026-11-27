@@ -128,7 +128,6 @@ public class HomeActivity extends Activity {
             if (!resumed) return;
             Stats.sampleBattery(HomeActivity.this);
             refreshStatus();
-            if (blocks != null && !inSettings) blocks.tickClock();
             handler.postDelayed(this, 60000 - System.currentTimeMillis() % 60000 + 200);
         }
     };
@@ -482,7 +481,7 @@ public class HomeActivity extends Activity {
 
     @Override protected void onDestroy() {
         handler.removeCallbacks(checkStoppedForeground);
-        if (leftForApp) BlocksCards.clearCaptureBaseline();
+        BlocksCards.cancelCapture(thumbnailGeneration);
         if (blocks != null) blocks.trimPages(false, true, true);
         try { unregisterReceiver(pkgReceiver); } catch (Exception ignored) { }
         Lib.removeListener(libListener);
@@ -511,11 +510,12 @@ public class HomeActivity extends Activity {
         boolean restoring = hiddenPurge != 0;
         hiddenPurge = 0;
         sameProcessHandoff = false;
+        final String previousApp = departedTo;
         departedTo = "";
         // 方块风格的“继续阅读”：刚离开的第三方应用最后的画面，趁主页还没画先从显示缓冲里取一张缩略图
         if (leftForApp) {
             leftForApp = false;
-            try { BlocksCards.captureLastApp(this); } catch (Throwable t) { android.util.Log.w("VeraHome", "lastapp: " + t); }
+            thumbnailGeneration = BlocksCards.captureLastApp(this, isExternal(previousApp) ? previousApp : "");
         }
         if (pendingHomeIntent != null) {
             handleHomeIntent(pendingHomeIntent);
@@ -557,8 +557,6 @@ public class HomeActivity extends Activity {
             refreshStatus();
             if (blocks != null && Blocks.on(this)) {
                 blocks.dataChanged(); blocksWall(blocks.current());
-                // 时钟卡片的签名只到“日期”（perf/home-1core 只重搭数据变了的卡片），离开期间过的分钟要在这里补上，不然要等下一次整分钟
-                if (!inSettings) blocks.tickClock();
             }
             // 自动更新选了“只提醒”而宿主发现了新版本：列出更新内容让用户选。上面刚让宿主重写状态（status），等它写完再看
             handler.removeCallbacks(updateNotice);
@@ -600,6 +598,12 @@ public class HomeActivity extends Activity {
 
     /** 这次离开主页是去开别的应用（不是自己的阅读器 / 设置页），回来时才取它的画面。 */
     private boolean leftForApp, sameProcessHandoff;
+    private int thumbnailGeneration = -1;
+
+    void lastAppThumbnailChanged() {
+        if (resumed && blocks != null && blocks.root().isShown()) blocks.dataChanged();
+    }
+
     private String launchingPackage = "", departedTo = "";
 
     /** 所有 startActivity 都走这里：记下打开的是不是 VeraHome 自己的页面（阅读器、统计、商店……）。 */
@@ -619,7 +623,11 @@ public class HomeActivity extends Activity {
         departedTo = launchingPackage;
         sameProcessHandoff = getPackageName().equals(departedTo);
         launchingPackage = "";
-        if (Blocks.on(this) && !sameProcessHandoff && !standalone) { leftForApp = true; BlocksCards.onLeaveHome(this); }
+        BlocksCards.cancelCapture(thumbnailGeneration);
+        if (Blocks.on(this) && !sameProcessHandoff && !standalone) {
+            leftForApp = true;
+            thumbnailGeneration = BlocksCards.onLeaveHome(this);
+        }
         handler.removeCallbacks(tick);
         if (statusWatch != null) { CtlWatch.remove(statusWatch); statusWatch = null; }
         if (timeReceiverOn) { try { unregisterReceiver(timeReceiver); } catch (Throwable ignored) { } timeReceiverOn = false; }
@@ -655,6 +663,50 @@ public class HomeActivity extends Activity {
     });
     boolean touching() { return touchGuard.active(); }
     void afterTouch(Runnable r) { if (!afterTouch.contains(r)) afterTouch.add(r); }
+    private final android.util.SparseArray<android.view.KeyEvent> pageKeys = new android.util.SparseArray<>();
+
+    @Override public boolean dispatchKeyEvent(android.view.KeyEvent event) {
+        int key = event.getKeyCode();
+        int dir;
+        switch (key) {
+        case android.view.KeyEvent.KEYCODE_VOLUME_DOWN:
+        case android.view.KeyEvent.KEYCODE_PAGE_DOWN:
+        case android.view.KeyEvent.KEYCODE_DPAD_RIGHT: dir = 1; break;
+        case android.view.KeyEvent.KEYCODE_VOLUME_UP:
+        case android.view.KeyEvent.KEYCODE_PAGE_UP:
+        case android.view.KeyEvent.KEYCODE_DPAD_LEFT: dir = -1; break;
+        default: return super.dispatchKeyEvent(event);
+        }
+        android.view.KeyEvent down = pageKeys.get(key);
+        if (down != null && down.getDownTime() == event.getDownTime() && down.getDeviceId() == event.getDeviceId()) {
+            if (event.getAction() == android.view.KeyEvent.ACTION_UP) pageKeys.remove(key);
+            return true;
+        }
+        if (event.getAction() == android.view.KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+            pageKeys.remove(key);
+            View focus = getCurrentFocus();
+            if (resumed && viewWorkAllowed() && (focus == null || (!(focus instanceof EditText) && !focus.onCheckIsTextEditor())) && turnVisiblePage(dir)) {
+                pageKeys.put(key, new android.view.KeyEvent(event));
+                return true;
+            }
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    private boolean turnVisiblePage(int dir) {
+        if (blocks != null && blocks.root().isShown()) return blocks.turnPage(dir);
+        if (libPage != null && libPage.root().isShown()) return libPage.turnPage(dir);
+        if (gridHolder != null && gridHolder.isShown()) {
+            int count = (apps.size() + 2 + perPage - 1) / perPage;
+            if (gridPage + dir < 0 || gridPage + dir >= count) return false;
+            gridPage += dir;
+            renderGrid();
+            changed();
+            return true;
+        }
+        return Blocks.turnVisibleScroll(page, dir);
+    }
+
     @Override public boolean dispatchTouchEvent(android.view.MotionEvent e) {
         Perf.touch(e);
         return touchGuard.dispatch(e, getWindow().getDecorView());
@@ -1627,7 +1679,8 @@ public class HomeActivity extends Activity {
     private void refreshStatus() {
         String name = prefs.getString("name", "VeraDroid");
         if (name.length() == 0) name = "VeraDroid";
-        String clock = name + "    " + Ui.clock(this);
+        String time = Ui.clock(this);
+        String clock = name + "    " + time;
         Map<String, String> st = HostLink.kv(HostLink.CTL + "status");
         int[] live = Ui.liveBattery(this);
         String batStr = live != null ? String.valueOf(live[0]) : Ui.clampBat(st.get("battery"));
@@ -1647,7 +1700,7 @@ public class HomeActivity extends Activity {
         }
         String batOnly = batSb.toString();
         String state = (btOn ? "蓝牙  " : "") + (!wifiConnected ? "Wi-Fi 关   " : "") + batOnly;
-        if (blocks != null) blocks.refreshStatus(Ui.clock(this), batOnly, wifiConnected, btOn);
+        if (blocks != null) blocks.refreshStatus(time, batOnly, wifiConnected, btOn);
         for (int i = 0; i < 2; i++) {
             if (clockViews[i] != null && !clock.equals(String.valueOf(clockViews[i].getText()))) clockViews[i].setText(clock);
             if (stateViews[i] != null && !state.equals(String.valueOf(stateViews[i].getText()))) stateViews[i].setText(state);

@@ -91,7 +91,16 @@ final class BlocksCards {
      * 主页恢复时（自己还没画）抽稀取一张小灰度图，和离开主页时取的那张比。
      * 只读像素、不碰别的应用的数据。
      */
+    private static final java.util.concurrent.ExecutorService THUMBNAILS =
+        java.util.concurrent.Executors.newSingleThreadExecutor(new java.util.concurrent.ThreadFactory() {
+            @Override public Thread newThread(Runnable task) { return new Thread(task, "lastapp-thumb"); }
+        });
+    private static volatile int captureGeneration;
+    private static Runnable pendingSample;
+    private static boolean sampleScheduled;
+    // Only the thumbnail worker reads or writes the baseline and framebuffer mapping.
     private static byte[][] homeSample;
+    private static int baselineGeneration;
     private static int sampleW, sampleH;
     private static java.nio.MappedByteBuffer fbMap;
     private static long fbMapLen;
@@ -122,46 +131,54 @@ final class BlocksCards {
         byte[] line = new byte[(sampleW - 1) * step + 1];
         byte[] out = new byte[sampleW * sampleH];
         long slotBytes = ((long) w * h + 4095) & ~4095L;
-        for (int attempt = 0; attempt < 2; attempt++) {
-            if (attempt != 0) readY8Header(fb, hdr);
-            int seq = hdr.getInt(32), slot = hdr.getInt(36);
-            if (!activeY8(hdr) || seq == 0 || slot < 0 || slot >= 2 || hdr.getInt(60) == slot ||
-                    hdr.getInt(12) != w || hdr.getInt(16) != h || hdr.getInt(20) != w ||
-                    hdr.getInt(24) != slotBytes || hdr.getInt(28) != 2 ||
-                    fb.length() < 4096 + 2 * slotBytes) continue;
-            long offset = 4096 + slot * slotBytes;
-            for (int y = 0; y < sampleH; y++) {
-                fb.seek(offset + (long) y * step * w);
-                fb.readFully(line);
-                for (int x = 0; x < sampleW; x++) out[y * sampleW + x] = line[x * step];
-            }
-            readY8Header(fb, after);
-            if (activeY8(after) && after.getInt(8) == hdr.getInt(8) && after.getInt(32) == seq &&
-                    after.getInt(36) == slot && after.getInt(60) != slot) return new byte[][] { out };
+        int seq = hdr.getInt(32), slot = hdr.getInt(36);
+        if (!activeY8(hdr) || seq == 0 || slot < 0 || slot >= 2 || hdr.getInt(60) == slot ||
+                hdr.getInt(12) != w || hdr.getInt(16) != h || hdr.getInt(20) != w ||
+                hdr.getInt(24) != slotBytes || hdr.getInt(28) != 2 ||
+                fb.length() < 4096 + 2 * slotBytes) return null;
+        long offset = 4096 + slot * slotBytes;
+        for (int y = 0; y < sampleH; y++) {
+            fb.seek(offset + (long) y * step * w);
+            fb.readFully(line);
+            for (int x = 0; x < sampleW; x++) out[y * sampleW + x] = line[x * step];
         }
-        return null;
+        readY8Header(fb, after);
+        return java.util.Arrays.equals(hdr.array(), after.array()) ? new byte[][] { out } : null;
     }
 
-    private static synchronized byte[][] sampleFb(Context c) {
+    private static byte[][] sampleFb(Context c) {
         try {
-            android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
-            ((android.view.WindowManager) c.getSystemService(Context.WINDOW_SERVICE)).getDefaultDisplay().getRealMetrics(dm);
-            int w = dm.widthPixels, h = dm.heightPixels, step = Math.max(2, w / 260);
-            sampleW = w / step; sampleH = h / step;
-            if (sampleW <= 0 || sampleH <= 0) return null;
             File y8 = new File(HostLink.KFB + "fb-y8");
-            if (!y8.exists()) return sampleRgbx(w, h, step);
+            if (!y8.exists()) return sampleRgbx(c);
             try (RandomAccessFile fb = new RandomAccessFile(y8, "r")) {
                 ByteBuffer hdr = ByteBuffer.allocate(64).order(ByteOrder.LITTLE_ENDIAN);
                 // Native HWC takes the exclusive byte-0 lock before switching from RGBX to Y8.
-                try (FileLock lock = fb.getChannel().lock(0, 1, true)) {
-                    if (fb.length() < 64) return sampleRgbx(w, h, step);
+                try (FileLock lock = fb.getChannel().tryLock(0, 1, true)) {
+                    if (lock == null || fb.length() < 64) return null;
                     readY8Header(fb, hdr);
-                    if (!activeY8(hdr)) return sampleRgbx(w, h, step);
+                    if (!activeY8(hdr)) return sampleRgbx(c);
+                    int w = hdr.getInt(12), h = hdr.getInt(16);
+                    if (w < 2 || h < 2 || w > 4096 || h > 4096) return null;
+                    int step = sampleStep(w, h);
+                    return sampleH > 0 ? sampleY8(fb, hdr, w, h, step) : null;
                 }
-                return sampleY8(fb, hdr, w, h, step);
             }
-        } catch (Throwable t) { return null; }
+        } catch (Exception e) { return null; }
+    }
+
+    private static int sampleStep(int w, int h) {
+        int step = Math.max(2, w / 260);
+        sampleW = w / step;
+        sampleH = h / step;
+        return step;
+    }
+
+    private static byte[][] sampleRgbx(Context c) throws java.io.IOException {
+        android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+        ((android.view.WindowManager) c.getSystemService(Context.WINDOW_SERVICE)).getDefaultDisplay().getRealMetrics(dm);
+        int step = sampleStep(dm.widthPixels, dm.heightPixels);
+        if (sampleW <= 0 || sampleH <= 0) return null;
+        return sampleRgbx(dm.widthPixels, dm.heightPixels, step);
     }
 
     private static byte[][] sampleRgbx(int w, int h, int step) throws java.io.IOException {
@@ -191,9 +208,36 @@ final class BlocksCards {
         return out;
     }
 
-    /** 离开主页去开应用时：记下主页自己的画面（两页），回来时用来认出哪一页是应用画的。 */
-    static void onLeaveHome(Context c) {
-        homeSample = wantsLastApp(c) ? sampleFb(c) : null;
+    private static synchronized void queueSample(Runnable sample) {
+        pendingSample = sample;
+        if (sampleScheduled) return;
+        sampleScheduled = true;
+        THUMBNAILS.execute(new Runnable() { @Override public void run() {
+            while (true) {
+                Runnable work;
+                synchronized (BlocksCards.class) {
+                    work = pendingSample;
+                    pendingSample = null;
+                    if (work == null) { sampleScheduled = false; return; }
+                }
+                try { work.run(); }
+                catch (Exception | OutOfMemoryError e) { android.util.Log.w("VeraHome", "lastapp", e); }
+            }
+        } });
+    }
+
+    /** 离开主页时后台记录画面，用来识别回来时哪一页是应用画的。 */
+    static int onLeaveHome(Context c) {
+        final int gen = ++captureGeneration;
+        if (wantsLastApp(c)) {
+            final Context app = c.getApplicationContext();
+            queueSample(new Runnable() { @Override public void run() {
+                if (gen != captureGeneration) return;
+                homeSample = sampleFb(app);
+                baselineGeneration = gen;
+            } });
+        }
+        return gen;
     }
 
     private static boolean wantsLastApp(Context c) { return Blocks.on(c) && order(c).contains("continue"); }
@@ -211,44 +255,75 @@ final class BlocksCards {
         return l;
     }
 
-    /** 首页上没有“继续阅读”卡片时连最近任务都不查（那是一次跨进程调用，单核机型上回到主页时要等它）。 */
-    static void captureLastApp(HomeActivity a) {
-        try {
-            if (wantsLastApp(a)) captureLastApp(a, lastForeground(a));
-        } finally { clearCaptureBaseline(); }
+    static void cancelCapture(int generation) {
+        if (generation == captureGeneration) captureGeneration++;
     }
 
-    static void clearCaptureBaseline() { homeSample = null; }
-
-    private static void captureLastApp(HomeActivity a, String pkg) {
-        if (pkg == null || !wantsLastApp(a) || a.findApp(pkg) == null || !readers(a).contains(pkg)) return;
-        byte[][] now = sampleFb(a);
-        if (now == null) return;
-        int pick = 0;
-        if (homeSample != null && homeSample[0].length == now[0].length) {
-            long largest = diff(now[0], homeSample[0]);
-            if (now.length > 1 && homeSample.length > 1) {
-                long d1 = diff(now[1], homeSample[1]);
-                if (d1 > largest) { pick = 1; largest = d1; }
+    static int captureLastApp(final HomeActivity a, final String departed) {
+        final int gen = ++captureGeneration;
+        if (!wantsLastApp(a)) return gen;
+        final Context app = a.getApplicationContext();
+        final android.content.SharedPreferences prefs = Store.prefs(app, "home");
+        final String cacheName = "thumb-a.png".equals(prefs.getString("la_thumb", "")) ? "thumb-b.png" : "thumb-a.png";
+        final java.util.concurrent.atomic.AtomicBoolean drawingHome = new java.util.concurrent.atomic.AtomicBoolean();
+        final View decor = a.getWindow().getDecorView();
+        decor.getViewTreeObserver().addOnDrawListener(new android.view.ViewTreeObserver.OnDrawListener() {
+            @Override public void onDraw() {
+                if (drawingHome.getAndSet(true)) return;
+                final android.view.ViewTreeObserver.OnDrawListener listener = this;
+                ui.post(new Runnable() { @Override public void run() {
+                    android.view.ViewTreeObserver observer = decor.getViewTreeObserver();
+                    if (observer.isAlive()) observer.removeOnDrawListener(listener);
+                } });
             }
-            if (largest == 0) return;
-        }
-        final int w = sampleW, h = sampleH;
-        short[] px565 = new short[w * h];
-        byte[] src = now[pick];
-        for (int i = 0; i < px565.length; i++) {
-            int v = src[i] & 255;
-            px565[i] = (short) (((v & 0xF8) << 8) | ((v & 0xFC) << 3) | ((v & 0xF8) >>> 3));
-        }
-        final Bitmap bm = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565);
-        bm.copyPixelsFromBuffer(java.nio.ShortBuffer.wrap(px565));
-        thumb = bm; thumbPkg = pkg;
-        Store.prefs(a, "home").edit().putString("la_pkg", pkg).putLong("la_time", System.currentTimeMillis()).apply();
-        final File out = new File(Store.cache("lastapp"), "thumb.png");
-        new Thread(new Runnable() { @Override public void run() {
-            Ui.lowPriority();
-            try { FileOutputStream o = new FileOutputStream(out); bm.compress(Bitmap.CompressFormat.PNG, 100, o); o.close(); } catch (Throwable ignored) { }
-        } }, "lastapp-thumb").start();
+        });
+        queueSample(new Runnable() { @Override public void run() {
+            if (gen != captureGeneration || drawingHome.get()) return;
+            byte[][] now = sampleFb(app);
+            byte[][] baseline = baselineGeneration == gen - 1 ? homeSample : null;
+            homeSample = null;
+            if (now == null || drawingHome.get() || gen != captureGeneration) return;
+            String foreground = lastForeground(app);
+            final String pkg = foreground == null ? departed : foreground;
+            if (pkg == null || !readers(app).contains(pkg)) return;
+            int pick = 0;
+            if (baseline != null && baseline[0].length == now[0].length) {
+                long largest = diff(now[0], baseline[0]);
+                if (now.length > 1 && baseline.length > 1) {
+                    long second = diff(now[1], baseline[1]);
+                    if (second > largest) { pick = 1; largest = second; }
+                }
+                if (largest == 0) return;
+            }
+            int w = sampleW, h = sampleH;
+            short[] pixels = new short[w * h];
+            for (int i = 0; i < pixels.length; i++) {
+                int v = now[pick][i] & 255;
+                pixels[i] = (short) (((v & 0xF8) << 8) | ((v & 0xFC) << 3) | ((v & 0xF8) >>> 3));
+            }
+            final Bitmap bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565);
+            bitmap.copyPixelsFromBuffer(java.nio.ShortBuffer.wrap(pixels));
+            boolean written = false;
+            if (gen == captureGeneration) {
+                File out = new File(Store.cache("lastapp"), cacheName);
+                try (FileOutputStream stream = new FileOutputStream(out)) {
+                    written = bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream);
+                } catch (java.io.IOException ignored) { written = false; }
+            }
+            if (!written) { bitmap.recycle(); return; }
+            ui.post(new Runnable() { @Override public void run() {
+                if (gen != captureGeneration || !a.viewWorkAllowed() || a.findApp(pkg) == null) {
+                    bitmap.recycle();
+                    return;
+                }
+                thumb = bitmap;
+                thumbPkg = pkg;
+                prefs.edit().putString("la_pkg", pkg).putString("la_thumb", cacheName)
+                    .putLong("la_time", System.currentTimeMillis()).apply();
+                a.lastAppThumbnailChanged();
+            } });
+        } });
+        return gen;
     }
 
     /**
@@ -275,16 +350,43 @@ final class BlocksCards {
 
     private static Bitmap thumb;
     private static String thumbPkg;
+    private static boolean loadingThumb;
+    private static int thumbnailVersion, cacheGeneration;
 
-    static void dropThumbnail() { thumb = null; thumbPkg = null; }
+    static int thumbnailVersion() { return thumbnailVersion; }
 
-    static Bitmap lastAppThumb(Context c, String pkg) {
-        if (thumb != null && pkg.equals(thumbPkg)) return thumb;
-        File f = new File(Store.cache("lastapp"), "thumb.png");
-        if (!f.isFile()) return null;
-        thumb = BitmapFactory.decodeFile(f.getAbsolutePath());
-        thumbPkg = pkg;
-        return thumb;
+    static void dropThumbnail() { thumb = null; thumbPkg = null; cacheGeneration++; }
+
+    static Bitmap lastAppThumb(final HomeActivity a, final String pkg) {
+        if (pkg.equals(thumbPkg)) return thumb;
+        if (!loadingThumb) {
+            loadingThumb = true;
+            final int gen = cacheGeneration;
+            final android.content.SharedPreferences prefs = Store.prefs(a, "home");
+            final String name = prefs.getString("la_thumb", "thumb.png");
+            THUMBNAILS.execute(new Runnable() { @Override public void run() {
+                File f = new File(Store.cache("lastapp"), name);
+                Bitmap decoded = null;
+                try { decoded = BitmapFactory.decodeFile(f.getAbsolutePath()); }
+                catch (RuntimeException | OutOfMemoryError e) { android.util.Log.w("VeraHome", "lastapp cache", e); }
+                final Bitmap bitmap = decoded;
+                ui.post(new Runnable() { @Override public void run() {
+                    loadingThumb = false;
+                    if (gen != cacheGeneration || !a.viewWorkAllowed() || !pkg.equals(prefs.getString("la_pkg", ""))
+                            || !name.equals(prefs.getString("la_thumb", "thumb.png"))) {
+                        if (bitmap != null) bitmap.recycle();
+                        return;
+                    }
+                    thumb = bitmap;
+                    thumbPkg = pkg;
+                    if (bitmap != null) {
+                        thumbnailVersion++;
+                        a.lastAppThumbnailChanged();
+                    }
+                } });
+            } });
+        }
+        return null;
     }
 
     // ------------------------------------------------------------------ 天气（open-meteo，无需密钥）

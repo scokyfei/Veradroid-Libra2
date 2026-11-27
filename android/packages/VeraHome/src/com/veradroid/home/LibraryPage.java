@@ -37,6 +37,7 @@ final class LibraryPage {
     private Icons.IconView viewIcon;
     private PagedBox content;
     private LinearLayout pager;
+    private int pageCount = 1;
     private int page, sort, filter, view;   // view: 0 = 封面，1 = 列表
     private int restorePage = -1;
     private boolean searching;
@@ -226,6 +227,12 @@ final class LibraryPage {
 
     private String sig() { return Lib.version() + "|" + sort + "|" + filter + "|" + view + "|" + query + "|" + searching + "|" + page + "|" + contentHeight(); }
 
+    boolean turnPage(int dir) {
+        if (!root.isShown() || page + dir < 0 || page + dir >= pageCount) return false;
+        turn(dir);
+        return true;
+    }
+
     private void turn(int dir) {
         Perf.measure(root, "library page");
         int before = page;
@@ -247,6 +254,7 @@ final class LibraryPage {
         int total = shown.size() + apps.size();
         int per = perPage(list);
         int pages = Math.max(1, (total + per - 1) / per);
+        pageCount = pages;
         if (page >= pages) page = pages - 1;
         if (page < 0) page = 0;
         renderedSig = sig();

@@ -484,6 +484,24 @@ final class Blocks {
      * 只能整页翻的内容区（PageScrollView）+ 下面的翻页条“‹ 1/3 ›”（只有一页时不占地方）。
      * 翻页停在条目的边上（见 PageScrollView.page），一次只换一次画面。
      */
+    static boolean turnVisibleScroll(View view, int dir) {
+        if (view == null || !view.isShown()) return false;
+        if (view instanceof PageScrollView && view.getHeight() > 0) {
+            PageScrollView scroll = (PageScrollView) view;
+            if (scroll.page(dir)) {
+                swipe(scroll.getContext(), dir > 0 ? DIR_UP : DIR_DOWN, KIND_LIST);
+                scroll.firePage();
+                return true;
+            }
+        } else if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                if (turnVisibleScroll(group.getChildAt(i), dir)) return true;
+            }
+        }
+        return false;
+    }
+
     static LinearLayout paged(Context c, View content) {
         LinearLayout box = new LinearLayout(c);
         box.setOrientation(LinearLayout.VERTICAL);
@@ -854,8 +872,12 @@ final class Blocks {
 
         void setListener(Listener l) { listener = l; setClickable(l != null); }
         /** 真实值的范围（亮度 0..100 / 色温 0..24）；格子数不变，按比例换算。 */
-        void setMax(int m) { max = Math.max(1, m); invalidate(); }
+        void setMax(int m) { m = Math.max(1, m); if (max != m) { max = m; invalidate(); } }
         void setValue(int v) { int nv = Math.max(0, Math.min(max, v)); if (nv != level || shown >= 0) { level = nv; shown = -1; invalidate(); } }
+        void setHostValue(int v) {
+            if (shown < 0) setValue(v);
+            else level = Math.max(0, Math.min(max, v));
+        }
         int value() { return level; }
         void noPercent() { showPct = false; }
 
@@ -995,9 +1017,12 @@ final class Blocks {
     static final class Pager extends LinearLayout {
         interface Listener { void onPage(int dir); }
         private final TextView cur, total;
+        private final Listener listener;
+        private int page = 1, pageCount = 1;
 
         Pager(Context c, final Listener l) {
             super(c);
+            listener = l;
             setOrientation(HORIZONTAL);
             setGravity(Gravity.CENTER_VERTICAL);
             setBackground(frame(c));
@@ -1031,7 +1056,15 @@ final class Blocks {
         /** 点中间的页码（目录：输入第几条）。 */
         void onMidTap(OnClickListener l) { View mid = getChildAt(2); mid.setClickable(true); mid.setOnClickListener(l); }
 
+        boolean turnPage(int dir) {
+            if (!isShown() || listener == null || page + dir < 1 || page + dir > pageCount) return false;
+            listener.onPage(dir);
+            return true;
+        }
+
         void set(int page1, int pages) {
+            page = page1;
+            pageCount = pages;
             String a = String.valueOf(page1), b = " / " + pages;
             if (!a.contentEquals(cur.getText())) cur.setText(a);
             if (!b.contentEquals(total.getText())) total.setText(b);

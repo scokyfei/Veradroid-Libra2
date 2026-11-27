@@ -64,7 +64,7 @@ final class BlocksPanel {
     private boolean attached, showing;
     private TextView clock, info;
     private Blocks.BlockBar light, warm;
-    private View lightBox, warmRow, autoRow;
+    private View lightBox, warmRow, presetRow, autoRow;
     private Blocks.Switch autoSwitch;
     private LinearLayout notesBox, notesList;
     private TextView notesHead;
@@ -202,6 +202,13 @@ final class BlocksPanel {
         g.addView(h1);
         g.addView(warmRow, Blocks.match());
         warmRow.setTag(h1);
+        LinearLayout presets = new LinearLayout(ctx);
+        presets.setPadding(dp(8), dp(5), dp(8), dp(5));
+        addLightPreset(presets, "关闭", 0f, -1);
+        addLightPreset(presets, "白天", 0.35f, 3);
+        addLightPreset(presets, "夜间", 0.18f, 18);
+        presetRow = presets;
+        g.addView(presets, Blocks.match());
         autoSwitch = new Blocks.Switch(ctx, false, new Icons.Toggle.Listener() { @Override public void onToggle(boolean on) { HostLink.cmd("lightauto " + (on ? 1 : 0)); } });
         autoRow = Blocks.row(ctx, "自动亮度", "Auto", autoSwitch);
         View h2 = Blocks.hair(ctx);
@@ -463,16 +470,40 @@ final class BlocksPanel {
         return f;
     }
 
+    private void addLightPreset(LinearLayout row, String name, final float brightness, final int warmth) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(34), 1);
+        if (row.getChildCount() > 0) lp.leftMargin = dp(6);
+        TextView button = Blocks.button(ctx, name, false, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (warmth >= 0) commitLevel("warmth", warmth);
+                commitLevel("light", brightness == 0f ? 0 : Math.max(1, Math.round(lightMax * brightness)));
+            }
+        });
+        button.setMinHeight(0);
+        button.setPadding(dp(6), 0, dp(6), 0);
+        row.addView(button, lp);
+    }
+
     private static final long LEVEL_GUARD_MS = 1500L;
     private long lightGuardUntil = 0L, warmGuardUntil = 0L;
 
+    private final Runnable reconcileLevels = new Runnable() { @Override public void run() {
+        if (showing) readStatus();
+    } };
+
     private void commitLevel(String cmd, int v) {
         long until = android.os.SystemClock.uptimeMillis() + LEVEL_GUARD_MS;
-        if ("warmth".equals(cmd)) warmGuardUntil = until;
-        else lightGuardUntil = until;
-        seen = null;
-        seenStamp = -1;
-        HostLink.cmd(cmd + " " + v);
+        if ("warmth".equals(cmd)) {
+            warmGuardUntil = until;
+            warm.setValue(v);
+            HostLink.setWarmth(v);
+        } else {
+            lightGuardUntil = until;
+            light.setValue(v);
+            HostLink.setLight(v);
+        }
+        handler.removeCallbacks(reconcileLevels);
+        handler.postDelayed(reconcileLevels, LEVEL_GUARD_MS);
     }
 
     private void step(Blocks.BlockBar bar, String cmd, int dir) {
@@ -480,7 +511,6 @@ final class BlocksPanel {
         int unit = max <= 24 ? 1 : Math.max(1, Math.round(max / 24f));
         int v = Math.max(0, Math.min(max, bar.value() + dir * unit));
         if (v == bar.value()) return;
-        bar.setValue(v);
         commitLevel(cmd, v);
     }
 
@@ -627,6 +657,12 @@ final class BlocksPanel {
     /** 只读状态 / 设置文件；两个文件都没改过就什么也不做。 */
     private void readStatus() {
         java.io.File f1 = new java.io.File(HostLink.CTL + "status"), f2 = new java.io.File(HostLink.KFB + "settings");
+        long nowUptime = android.os.SystemClock.uptimeMillis();
+        if ((lightGuardUntil != 0 && nowUptime >= lightGuardUntil) ||
+                (warmGuardUntil != 0 && nowUptime >= warmGuardUntil)) {
+            seen = null;
+            seenStamp = -1;
+        }
         long ino1 = HostLink.inode(HostLink.CTL + "status"), ino2 = HostLink.inode(HostLink.KFB + "settings");
         int[] live = Ui.liveBattery(ctx);
         long batStamp = live != null ? (live[0] * 13L + live[1] * 3L) : -1L;
@@ -655,11 +691,17 @@ final class BlocksPanel {
         boolean hasLight = HostLink.num(st, "haslight", 1) == 1, hasWarm = HostLink.num(st, "haswarmth", 0) == 1, hasAuto = HostLink.num(st, "haslightauto", 0) == 1;
         vis(lightBox, hasLight);
         vis(warmRow, hasWarm); vis((View) warmRow.getTag(), hasWarm);
+        vis(presetRow, hasWarm);
         vis(autoRow, hasAuto); vis((View) autoRow.getTag(), hasAuto);
         light.setMax(lightMax); warm.setMax(24);
-        long nowUptime = android.os.SystemClock.uptimeMillis();
-        if (nowUptime >= lightGuardUntil) light.setValue(HostLink.num(st, "light", 0));
-        if (nowUptime >= warmGuardUntil) warm.setValue(HostLink.num(st, "warmth", 0));
+        if (nowUptime >= lightGuardUntil) {
+            lightGuardUntil = 0;
+            light.setHostValue(HostLink.num(st, "light", 0));
+        }
+        if (nowUptime >= warmGuardUntil) {
+            warmGuardUntil = 0;
+            warm.setHostValue(HostLink.num(st, "warmth", 0));
+        }
         if (hasAuto && autoSwitch.isOn() != (HostLink.num(st, "lightauto", 0) == 1)) autoSwitch.set(HostLink.num(st, "lightauto", 0) == 1);
         wifiOn = HostLink.num(st, "wifi", 1);
         invertOn = HostLink.num(st, "invert", 0);

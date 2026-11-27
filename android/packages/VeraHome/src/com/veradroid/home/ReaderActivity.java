@@ -90,6 +90,9 @@ public class ReaderActivity extends Activity {
     private volatile int pdfGen;
     private volatile boolean gone;   // onDestroy 之后：排队的 PDF 活不再做
     private volatile boolean destroyed;
+    private final java.util.concurrent.ExecutorService paginationWorker = Ui.lowExecutor("reader-pagination");
+    private final java.util.concurrent.atomic.AtomicInteger pagGen = new java.util.concurrent.atomic.AtomicInteger();
+    private String truncationNote = "";
     private final java.util.concurrent.ExecutorService pdfWorker = java.util.concurrent.Executors.newSingleThreadExecutor();
     private final Handler ui = new Handler();
     private long readStarted;
@@ -237,7 +240,7 @@ public class ReaderActivity extends Activity {
                 android.util.Log.i("VeraHome", "reader: text area " + hh + " px, screen " + getResources().getDisplayMetrics().heightPixels);
                 availH = hh;
                 prefs().edit().putInt(availHKey(), hh).apply();
-                if (!pages.isEmpty()) v.post(new Runnable() { @Override public void run() { rebuildKeepPosition(); } });
+                if (!isPdfExt()) v.post(new Runnable() { @Override public void run() { rebuildKeepPosition(); } });
             }
         });
         if (blk) buildBlocksChrome(pageView, dot > 0 ? name.substring(0, dot) : name);
@@ -294,7 +297,27 @@ public class ReaderActivity extends Activity {
 
     /** 分页用的画笔、宽、高：主线程上取好，后台线程只读。 */
     private static final class Geometry {
-        android.text.TextPaint tp; int w, h; android.text.Layout.Alignment al; String sig; int indentPx, paraPx;
+        final android.text.TextPaint paint;
+        final int w, h, indentPx, paraPx;
+        final float textPx, lineSpacing, fontWidth;
+        final android.text.Layout.Alignment alignment;
+        final String sig;
+
+        Geometry(Typeface face, float textPx, float lineSpacing, float fontWidth, int w, int h,
+                 android.text.Layout.Alignment alignment, int indentPx, int paraPx, String sig) {
+            paint = new android.text.TextPaint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            paint.setTypeface(face);
+            paint.setTextSize(textPx);
+            this.textPx = textPx;
+            this.lineSpacing = lineSpacing;
+            this.fontWidth = fontWidth;
+            this.w = w;
+            this.h = h;
+            this.alignment = alignment;
+            this.indentPx = indentPx;
+            this.paraPx = paraPx;
+            this.sig = sig;
+        }
     }
 
     private String availHKey() {
@@ -303,21 +326,17 @@ public class ReaderActivity extends Activity {
     }
 
     private Geometry geometry() {
-        Geometry g = new Geometry();
         android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
-        g.tp = new android.text.TextPaint(android.graphics.Paint.ANTI_ALIAS_FLAG);
-        g.tp.setTypeface(typeface());
-        g.tp.setTextSize(textSize * dm.scaledDensity);
-        g.w = Math.max(200, dm.widthPixels - 2 * dp(marginDp));
-        // 正文区域高度：隐藏工具栏时正文占满整屏（上边距 dp(34) 给状态栏，下边距 dp(30) 给页脚）。
-        // 打开书时正文还没排版，先按屏幕高度算；排版后实际高度不一样才改（见 onCreate 里的监听），前后用的是同一个数。
+        float textPx = textSize * dm.scaledDensity;
+        int width = Math.max(200, dm.widthPixels - 2 * dp(marginDp));
+        // 正文区域扣掉状态栏和页脚。首次排版前先用屏幕高度。
         int viewH = availH > 0 ? availH : dm.heightPixels;
-        g.h = Math.max(240, viewH - dp(34) - dp(30));
-        g.al = align == 1 ? android.text.Layout.Alignment.ALIGN_CENTER : android.text.Layout.Alignment.ALIGN_NORMAL;
-        g.sig = textSize + "|" + lineSpacing + "|" + marginDp + "|" + align + "|" + fontPath + "|" + g.w + "x" + g.h + (indent > 0 || paraSpacing > 0 ? "|" + indent + "|" + paraSpacing : "");
-        g.indentPx = Math.round(indent * textSize * dm.scaledDensity);
-        g.paraPx = Math.round(paraSpacing * textSize * dm.scaledDensity);
-        return g;
+        int height = Math.max(240, viewH - dp(34) - dp(30));
+        String sig = textSize + "|" + lineSpacing + "|" + marginDp + "|" + align + "|" + fontPath
+            + "|" + width + "x" + height + (indent > 0 || paraSpacing > 0 ? "|" + indent + "|" + paraSpacing : "");
+        return new Geometry(typeface(), textPx, lineSpacing, fontWidth(), width, height,
+            align == 1 ? android.text.Layout.Alignment.ALIGN_CENTER : android.text.Layout.Alignment.ALIGN_NORMAL,
+            Math.round(indent * textPx), Math.round(paraSpacing * textPx), sig);
     }
 
     /**
@@ -336,7 +355,8 @@ public class ReaderActivity extends Activity {
         final boolean fresh = !p.contains("p:" + path);          // 没打开过：从头排第一页
         final String savedSig = p.getString("st:" + path, ""), savedLeft = p.getString("fl:" + path, "");
         final int savedPg = p.getInt("p:" + path, 0), savedTotal = p.getInt("t:" + path, 0);
-        new Thread(new Runnable() {
+        final int gen = pagGen.incrementAndGet();
+        paginationWorker.execute(new Runnable() {
             @Override public void run() {
                 try {
                     if (background != null) background.run();
@@ -361,6 +381,7 @@ public class ReaderActivity extends Activity {
                         ui.post(new Runnable() { @Override public void run() { showPdfFirst(first); } });
                         return;
                     }
+                    Epub.Book epub = null;
                     List<Chapter> all = null;
                     List<Epub.TocItem> bookToc = null;
                     Chapter first = null;
@@ -369,7 +390,12 @@ public class ReaderActivity extends Activity {
                         if (hasPos && entry0 != null) { first = Epub.loadChapter(f, entry0); firstIdx = c0; from = o0; }
                         else if (fresh) {
                             first = Epub.firstChapter(f);
-                            if (first == null) { Epub.Book b = loadBook(f); all = b.chapters; bookToc = b.toc; if (!all.isEmpty()) first = all.get(0); }
+                            if (first == null) {
+                                epub = loadBook(f);
+                                all = epub.chapters;
+                                bookToc = epub.toc;
+                                if (!all.isEmpty()) first = all.get(0);
+                            }
                         }
                         // 目录缓存：整本读完之前目录就能用
                         final Epub.Cached cached = Epub.readCache(tocCache(f));
@@ -394,37 +420,52 @@ public class ReaderActivity extends Activity {
                         // 排版条件和上次存进度时一样：页码、本章剩几页直接用存下的，分完页以后也是这几个数，页脚不会再变
                         final boolean same = g.sig.equals(savedSig) && start == o0 && fi == c0;
                         ui.post(new Runnable() { @Override public void run() {
-                            showFirst(fc, fi, start, end, same ? savedPg : -1, same ? savedTotal : 0, same ? savedLeft : "");
+                            if (destroyed) return;
+                            if (gen != pagGen.get()) {
+                                showFirst(fc, fi, start, pageEnd(fc.text, start, geometry()), -1, 0, "");
+                            } else {
+                                showFirst(fc, fi, start, end, same ? savedPg : -1, same ? savedTotal : 0, same ? savedLeft : "");
+                            }
                         } });
                     }
                     if (destroyed) return;
                     if (all == null) {
-                        Epub.Book b = loadBook(f); all = b.chapters; bookToc = b.toc;
-                        if (!b.chapters.isEmpty()) Epub.saveCache(b, tocCache(f));
+                        epub = loadBook(f);
+                        all = epub.chapters;
+                        bookToc = epub.toc;
+                    }
+                    if (epub != null && !epub.chapters.isEmpty()) {
+                        Epub.saveCache(epub, tocCache(f));
                     }
                     if (destroyed) return;
-                    if (all.isEmpty()) throw new Exception("EPUB 里没有可读的章节");
+                    final String note = truncationMessage(epub);
+                    if (all.isEmpty()) throw new Exception(note.isEmpty() ? "EPUB 里没有可读的章节" : note);
                     final List<Chapter> chs = all;
                     final List<Epub.TocItem> tc = bookToc;
                     // 分页前：目录换成整本读出来的那份，翻页 / 跳章先用读进来的章节（大书分页要几十秒）
                     ui.post(new Runnable() { @Override public void run() {
                         if (destroyed || isDestroyed()) return;
                         preChapters = chs;
-                        provBookReady();
+                        truncationNote = note;
+                        if (!note.isEmpty()) VeraToast.show(ReaderActivity.this, note);
                         if (tc != null) { toc.clear(); toc.addAll(tc); tocEntries = null; }
+                        provBookReady();
+                        paintTruncation(provIndex, chs);
+                        if (provIndex >= chs.size()) {
+                            showProv(chs.get(chs.size() - 1), chs.size() - 1, 0);
+                        }
+                        if (gen != pagGen.get() && provChapter != null) rebuildKeepPosition();
+                        else {
+                            int currentGen = pagGen.get();
+                            queuePagination(chs, currentGen == gen ? g : geometry(), currentGen);
+                        }
                     } });
-                    final List<Page> pg = new ArrayList<Page>();
-                    final List<Integer> starts = new ArrayList<Integer>();
-                    long tp0 = SystemClock.uptimeMillis();
-                    paginate(chs, g, pg, starts);
-                    if (destroyed) return;
-                    android.util.Log.i("VeraPerf", "reader whole book: " + pg.size() + " pages in " + (SystemClock.uptimeMillis() - tp0) + " ms (background)");
-                    ui.post(new Runnable() { @Override public void run() { if (destroyed || isDestroyed()) return; if (tc != null) { toc.clear(); toc.addAll(tc); } installPages(chs, pg, starts, g.sig); } });
                 } catch (Throwable t) {
                     if (destroyed) return;
                     final String msg = String.valueOf(t.getMessage());
                     ui.post(new Runnable() {
                         @Override public void run() {
+                            if (destroyed) return;
                             opened();
                             content.setJustify(false);
                             content.setText("打不开这本书：\n\n" + msg);
@@ -434,7 +475,7 @@ public class ReaderActivity extends Activity {
                     });
                 }
             }
-        }, "reader-load").start();
+        });
     }
 
     private boolean isPdfExt() { return "pdf".equals(ext); }
@@ -447,6 +488,18 @@ public class ReaderActivity extends Activity {
         android.util.Log.i("VeraPerf", "reader epub: " + b.chapters.size() + " files, toc " + b.toc.size() + " (" + b.tocSource + ")"
             + (b.truncated ? ", truncated" : "") + " in " + (SystemClock.uptimeMillis() - t0) + " ms");
         return b;
+    }
+
+    private static String truncationMessage(Epub.Book book) {
+        if (book == null || !book.truncated) return "";
+        String count = book.partialSpine ? String.valueOf(book.loadedChapters)
+            : book.loadedChapters + "/" + book.totalSpine;
+        return "本书较大，已载入 " + count + " 章" + (book.partialChapter ? "（末章不完整）" : "");
+    }
+
+    private void paintTruncation(int chapter, List<Chapter> loaded) {
+        if (!truncationNote.isEmpty() && loaded != null && chapter == loaded.size() - 1
+                && !truncationNote.contentEquals(footLeft.getText())) footLeft.setText(truncationNote);
     }
 
     /** 分页之前先显示的那一页。 */
@@ -517,6 +570,7 @@ public class ReaderActivity extends Activity {
             readPages++;
             setPageText(styled(c.text, provStart, provEnd), c.text, provStart, provEnd);
             footLeft.setText(""); pageOverlay.setText(""); pageInfo.setText("");
+            paintTruncation(provIndex, preChapters);
             return;
         }
         final Geometry g = geometry();
@@ -553,7 +607,7 @@ public class ReaderActivity extends Activity {
             else if (provIndex >= 0 && provIndex + 1 < preChapters.size()) {
                 provHist.add(new int[] { provIndex, provStart, provEnd });
                 showProv(preChapters.get(provIndex + 1), provIndex + 1, 0);
-            }
+            } else if (!truncationNote.isEmpty()) VeraToast.show(this, truncationNote);
         } else if (pages.isEmpty() && provChapter != null) {
             Geometry g = geometry();
             int start = skipBreaks(provChapter.text, provEnd);
@@ -562,7 +616,9 @@ public class ReaderActivity extends Activity {
             readPages++;
             setPageText(styled(provChapter.text, provStart, provEnd), provChapter.text, provStart, provEnd);
             footLeft.setText(""); pageOverlay.setText(""); pageInfo.setText("");
+            paintTruncation(provIndex, preChapters);
         } else if (page < pages.size() - 1) { page++; readPages++; showText(); }
+        else if (!truncationNote.isEmpty()) VeraToast.show(this, truncationNote);
     }
 
     /**
@@ -639,7 +695,7 @@ public class ReaderActivity extends Activity {
         int total = isPdf ? pdfPages : pages.size();
         if (total <= 0) return;
         int pct = Math.min(100, (page + 1) * 100 / total);
-        String right = (page + 1) + " / " + total + " · " + pct + "%";
+        String right = (page + 1) + " / " + total + " · " + (truncationNote.isEmpty() ? pct + "%" : "已载入");
         String left = "";
         leftBase = "";
         if (!isPdf && !pages.isEmpty() && (chapterStart.size() > 1 || tocAt.length > 1)) {
@@ -658,6 +714,9 @@ public class ReaderActivity extends Activity {
                 long mins = Math.round(remain * (spent / (double) readPages) / 60000.0);
                 if (mins >= 1 && mins < 600) left += "，约 " + mins + " 分钟";
             }
+        }
+        if (!truncationNote.isEmpty() && !pages.isEmpty() && pages.get(page).chapter == chapters.size() - 1) {
+            leftBase = left = truncationNote;
         }
         if (!left.equals(String.valueOf(footLeft.getText()))) footLeft.setText(left);
         if (!right.equals(String.valueOf(pageOverlay.getText()))) pageOverlay.setText(right);
@@ -1138,9 +1197,6 @@ public class ReaderActivity extends Activity {
     private void setTextSize(int v) {
         int n = Math.max(16, Math.min(34, v));
         if (n == textSize) return;
-        // PDF、打不开的书、还在加载的书都没有分页：只记下字号。以前这里会 chapterStart.get(-1)，
-        // 整个桌面进程（状态栏、导航栏、传书）跟着一起崩。
-        if (isPdf || pages.isEmpty() || chapterStart.isEmpty()) { textSize = n; saveStyle(); return; }
         textSize = n;
         saveStyle();
         rebuildKeepPosition();
@@ -1157,16 +1213,6 @@ public class ReaderActivity extends Activity {
         return Math.max(0, Math.min(pages.size() - 1, best));
     }
 
-    /** 在主线程上把整本重新分页（改了字号 / 行距 / 边距 / 字体时）。 */
-    private void buildPages() {
-        List<Page> pg = new ArrayList<Page>();
-        List<Integer> starts = new ArrayList<Integer>();
-        paginate(chapters, geometry(), pg, starts);
-        pages.clear(); pages.addAll(pg);
-        chapterStart.clear(); chapterStart.addAll(starts);
-        mapToc();
-    }
-
     /** 跳过页首的空行（每页都不以空行开头）。 */
     private static int skipBreaks(String s, int i) { return ReaderTurn.skipBreaks(s, i); }
 
@@ -1174,11 +1220,9 @@ public class ReaderActivity extends Activity {
      * 从 i 开始一页放得下的文字到哪里为止：用和正文 TextView 相同的画笔、宽度、行距排一遍，取放得下的整行。
      * 以前按“每页多少字”估算，不算换行：短段落 / 对话多的书每页末尾几行被裁掉。
      */
-    private int pageEnd(String s, int i, Geometry g) {
-        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
-        float px = textSize * dm.scaledDensity;
-        int perLine = Math.max(6, (int) (g.w / (px * fontWidth())));
-        int lines = Math.max(3, (int) (g.h / (px * lineSpacing)));
+    private static int pageEnd(String s, int i, Geometry g) {
+        int perLine = Math.max(6, (int) (g.w / (g.textPx * g.fontWidth)));
+        int lines = Math.max(3, (int) (g.h / (g.textPx * g.lineSpacing)));
         int cpp = Math.max(220, Math.min(1400, perLine * lines));      // 只用来决定每次取多长一段去排版
         int win = cpp * 2;
         int end;
@@ -1186,8 +1230,8 @@ public class ReaderActivity extends Activity {
             int stop = Math.min(s.length(), i + win);
             CharSequence src = s; int from = i, to = stop;
             if (g.indentPx > 0 || g.paraPx > 0) { src = spans(s, i, stop, g.indentPx, g.paraPx); from = 0; to = src.length(); }
-            android.text.StaticLayout sl = android.text.StaticLayout.Builder.obtain(src, from, to, g.tp, g.w)
-                .setAlignment(g.al).setLineSpacing(0f, lineSpacing).setIncludePad(true)
+            android.text.StaticLayout sl = android.text.StaticLayout.Builder.obtain(src, from, to, g.paint, g.w)
+                .setAlignment(g.alignment).setLineSpacing(0f, g.lineSpacing).setIncludePad(true)
                 .setBreakStrategy(android.text.Layout.BREAK_STRATEGY_SIMPLE)
                 .setHyphenationFrequency(android.text.Layout.HYPHENATION_FREQUENCY_NONE).build();
             int fit = 0;                                         // 完整放得下的行数
@@ -1205,14 +1249,14 @@ public class ReaderActivity extends Activity {
     }
 
     /** 整本分页（后台线程也能调：只读 chs 和 g）。 */
-    private void paginate(List<Chapter> chs, Geometry g, List<Page> out, List<Integer> starts) {
+    private boolean paginate(List<Chapter> chs, Geometry g, List<Page> out, List<Integer> starts, int gen) {
         for (int ci = 0; ci < chs.size(); ci++) {
-            if (destroyed) return;
+            if (pagGen.get() != gen) return false;
             String s = chs.get(ci).text;
             int i = 0;
             starts.add(out.size());
             while (i < s.length()) {
-                if (destroyed) return;
+                if (pagGen.get() != gen) return false;
                 i = skipBreaks(s, i);
                 if (i >= s.length()) break;
                 int end = pageEnd(s, i, g);
@@ -1226,6 +1270,7 @@ public class ReaderActivity extends Activity {
                 i = end;
             }
         }
+        return pagGen.get() == gen;
     }
 
     private static String trimEnd(String t) {
@@ -1323,6 +1368,7 @@ public class ReaderActivity extends Activity {
         content.setVisibility(View.VISIBLE);
         setPageText(styled(c.text, start, end), c.text, start, end);
         footLeft.setText(""); pageOverlay.setText(""); pageInfo.setText("");
+        paintTruncation(idx, preChapters);
         savePage();
     }
 
@@ -1606,6 +1652,8 @@ public class ReaderActivity extends Activity {
     @Override protected void onDestroy() {
         readers.remove(this);
         destroyed = true;
+        pagGen.incrementAndGet();
+        paginationWorker.shutdownNow();
         pdfGen++;
         gone = true;
         ui.removeCallbacksAndMessages(null);
@@ -1855,7 +1903,7 @@ public class ReaderActivity extends Activity {
         content.setTypeface(typeface());
         content.setTextSize(textSize);
         content.setLineSpacing(0, lineSpacing);
-        content.setBreakStrategy(android.text.Layout.BREAK_STRATEGY_SIMPLE);          // 和 buildPages 的排版保持一致
+        content.setBreakStrategy(android.text.Layout.BREAK_STRATEGY_SIMPLE);          // 和 pageEnd 的排版保持一致
         content.setHyphenationFrequency(android.text.Layout.HYPHENATION_FREQUENCY_NONE);
         content.setIncludeFontPadding(true);
         int m = dp(marginDp);
@@ -1890,53 +1938,56 @@ public class ReaderActivity extends Activity {
         return 0.96f;
     }
 
-    /**
-     * 改了字号 / 行距 / 边距 / 字体、正文区域高度变了：整本重新分页，停在同一段文字。
-     * 以前在主线程上整本重排（buildPages）：大 TXT 在 512 MB 的 PW5 上要十几秒，触摸 5 秒没回应就是 ANR
-     * （用户诊断：5 次“Input dispatching timed out”，主线程都在 rebuildKeepPosition → paginate → StaticLayout）。
-     * 现在和打开书时一样：先用新排版只排当前这一页马上显示（showFirst 的临时页，可以往后翻），整本在后台线程分完再换上
-     * 页表（installPages 按字符位置找回这一页；期间又改了排版，它发现 sig 不对会再来一次）。rebuildGen 丢掉过时的结果。
-     */
-    private int rebuildGen;
+    /** 先重排当前页，后台用同一份排版参数重排全书。 */
     private void rebuildKeepPosition() {
-        final List<Chapter> srcChs = !chapters.isEmpty() ? chapters : preChapters;
-        if (pages.isEmpty() && (srcChs == null || srcChs.isEmpty() || provIndex < 0)) { applyStyle(); return; }
-        final int chapter, offset;
-        if (!pages.isEmpty()) {
-            Page cur = pages.get(Math.max(0, Math.min(pages.size() - 1, page)));
-            chapter = cur.chapter;
-            offset = cur.start;
-        } else {
-            // 正在后台分页期间连续调整字号 / 排版：基于当前临时页立即重排并启动新一轮后台分页，不丢弃调整
-            chapter = provIndex;
-            offset = provStart;
-        }
-        final List<Chapter> chs = new ArrayList<Chapter>(srcChs);
+        if (isPdfExt() || destroyed) return;
+        final int gen = pagGen.incrementAndGet();
         final Geometry g = geometry();
-        if (chapter < 0 || chapter >= chs.size()) { buildPages(); page = pageAt(chapter, offset); showText(); return; }
-        Chapter c = chs.get(chapter);
-        int start = skipBreaks(c.text, Math.min(offset, c.text.length()));
-        int end = start < c.text.length() ? pageEnd(c.text, start, g) : c.text.length();
-        pages.clear(); chapterStart.clear();
+        final List<Chapter> source = preChapters;
+        final Page current = pages.isEmpty() ? null : pages.get(Math.max(0, Math.min(pages.size() - 1, page)));
+        int index = current != null ? current.chapter : provIndex;
+        int offset = current != null ? current.start : provStart;
+        Chapter chapter = current != null ? chapters.get(index) : provChapter;
+        if (source != null && !source.isEmpty() && index >= 0) {
+            index = Math.min(index, source.size() - 1);
+            chapter = source.get(index);
+        }
         applyStyle();
-        showFirst(c, chapter, start, end, -1, 0, "");
-        footLeft.setText(""); pageOverlay.setText(""); pageInfo.setText("");
-        final int gen = ++rebuildGen;
-        new Thread(new Runnable() {
+        if (chapter != null) {
+            int start = skipBreaks(chapter.text, Math.min(offset, chapter.text.length()));
+            if (start >= chapter.text.length()) start = skipBreaks(chapter.text, 0);
+            if (start < chapter.text.length()) {
+                pages.clear();
+                chapterStart.clear();
+                showFirst(chapter, index, start, pageEnd(chapter.text, start, g), -1, 0, "");
+                footLeft.setText(""); pageOverlay.setText(""); pageInfo.setText("");
+                paintTruncation(index, source);
+            }
+        }
+        if (source != null && !source.isEmpty())
+            queuePagination(source, g, gen);
+    }
+
+    private void queuePagination(final List<Chapter> chs, final Geometry g, final int gen) {
+        paginationWorker.execute(new Runnable() {
             @Override public void run() {
-                if (destroyed) return;
+                if (pagGen.get() != gen) return;
                 final List<Page> pg = new ArrayList<Page>();
                 final List<Integer> starts = new ArrayList<Integer>();
                 long t0 = SystemClock.uptimeMillis();
-                try { paginate(chs, g, pg, starts); } catch (Throwable t) { android.util.Log.w("VeraHome", "reader: repaginate failed", t); }
-                if (destroyed) return;
-                android.util.Log.i("VeraPerf", "reader repaginate: " + pg.size() + " pages in " + (SystemClock.uptimeMillis() - t0) + " ms (background)");
+                try {
+                    if (!paginate(chs, g, pg, starts, gen)) return;
+                } catch (Throwable t) {
+                    android.util.Log.w("VeraHome", "reader: pagination failed", t);
+                    return;
+                }
+                android.util.Log.i("VeraPerf", "reader pagination: " + pg.size() + " pages in "
+                    + (SystemClock.uptimeMillis() - t0) + " ms (background)");
                 ui.post(new Runnable() { @Override public void run() {
-                    if (destroyed || gen != rebuildGen || isDestroyed() || !pages.isEmpty()) return;
-                    installPages(chs, pg, starts, g.sig);
+                    if (!destroyed && gen == pagGen.get()) installPages(chs, pg, starts, g.sig);
                 } });
             }
-        }, "reader-repaginate").start();
+        });
     }
 
     private void displayDialog() {

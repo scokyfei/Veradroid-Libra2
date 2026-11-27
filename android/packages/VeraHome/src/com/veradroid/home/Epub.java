@@ -59,8 +59,8 @@ final class Epub {
         final List<TocItem> toc = new ArrayList<TocItem>();
         /** 目录从哪来：nav / ncx / headings / files（调试和测试看） */
         String tocSource = "files";
-        /** 书太大（超过 MAX_CHARS 字）后面没读进来 */
-        boolean truncated;
+        boolean truncated, partialChapter, partialSpine;
+        int totalSpine, loadedChapters;
     }
 
     /** 全书最多读多少字（UTF-16 字符）：1600 万字 ≈ 32 MB 内存。以前 600 万字、120 个文件。 */
@@ -108,8 +108,9 @@ final class Epub {
                 }
             }
             if (opf == null) throw new Exception("EPUB 缺少 OPF");
-            String opfXml = readEntry(z, opf);
-            if (opfXml == null) throw new Exception("EPUB 的 OPF 读不到");
+            EntryText opfEntry = readLimitedEntry(z, opf);
+            if (opfEntry == null) throw new Exception("EPUB 的 OPF 读不到");
+            String opfXml = opfEntry.text;
             String base = opf.contains("/") ? opf.substring(0, opf.lastIndexOf('/') + 1) : "";
 
             Map<String, String> items = new HashMap<String, String>();
@@ -131,7 +132,9 @@ final class Epub {
             if (spineTag.find()) { String tocId = attr(spineTag.group(), "toc"); if (tocId != null && items.containsKey(tocId)) ncxHref = items.get(tocId); }
             List<String> order = new ArrayList<String>();
             Matcher sp = P_ITEMREF.matcher(opfXml);
+            int spineCount = 0;
             while (sp.find()) {
+                spineCount++;
                 String idref = attr(sp.group(), "idref");
                 if (idref != null && items.containsKey(idref)) order.add(items.get(idref));
             }
@@ -141,6 +144,8 @@ final class Epub {
             if (dt.find()) bookTitle = clean(htmlToText(dt.group(1)));
 
             Book book = new Book();
+            book.totalSpine = spineCount == 0 ? order.size() : spineCount;
+            book.truncated = book.partialSpine = opfEntry.truncated;
             // 书脊里每个文件 → 读进来的第几章（太短被跳过的文件，比如只有“第一卷”三个字的分卷页，算到它后面那一章上）
             Map<String, Integer> spineAt = new HashMap<String, Integer>();
             List<String> skipped = new ArrayList<String>();
@@ -149,21 +154,31 @@ final class Epub {
             for (String href : order) {
                 // 章的文件名一律存解码后的（OPF 里常写成 %E7%AC%AC1.xhtml）：书内链接的目标也是解码后的，两边对得上才能跳过去
                 String name = resolve(base, pctDecode(href));
-                String html = readEntry(z, name);
-                if (html == null) { String raw = resolve(base, href); html = readEntry(z, raw); if (html != null) name = raw; }
-                if (html == null) { html = readEntry(z, href); name = href; }
-                if (html == null) continue;
-                Chapter c = parseChapter(html, name);
-                if (c.text.length() < 8) { skipped.add(name); continue; }
-                if (total + c.text.length() > MAX_CHARS && !book.chapters.isEmpty()) { book.truncated = true; break; }
-                total += c.text.length();
-                int idx = book.chapters.size();
-                for (String s : skipped) spineAt.put(s, idx);
-                skipped.clear();
-                spineAt.put(name, idx);
-                rawTitles.add(titleTag(html));
-                book.chapters.add(c);
+                EntryText entry = readLimitedEntry(z, name);
+                if (entry == null) {
+                    name = resolve(base, href);
+                    entry = readLimitedEntry(z, name);
+                }
+                if (entry == null) { name = href; entry = readLimitedEntry(z, name); }
+                if (entry == null) continue;
+                Chapter c = parseChapter(entry.text, name);
+                if (total + c.text.length() > MAX_CHARS) { book.truncated = true; break; }
+                if (c.text.length() >= 8) {
+                    total += c.text.length();
+                    int idx = book.chapters.size();
+                    for (String skippedName : skipped) spineAt.put(skippedName, idx);
+                    skipped.clear();
+                    spineAt.put(name, idx);
+                    rawTitles.add(titleTag(entry.text));
+                    book.chapters.add(c);
+                } else skipped.add(name);
+                if (entry.truncated) {
+                    book.truncated = true;
+                    book.partialChapter = c.text.length() >= 8;
+                    break;
+                }
             }
+            book.loadedChapters = book.chapters.size();
             nameTitles(book.chapters, rawTitles, bookTitle);
 
             // 书里的目录：nav 和 ncx 都有时用条目多的那个
@@ -570,21 +585,33 @@ final class Epub {
 
     // ------------------------------------------------------------------ 读文件
 
+    private static final class EntryText {
+        final String text;
+        final boolean truncated;
+        EntryText(String text, boolean truncated) { this.text = text; this.truncated = truncated; }
+    }
+
     static String readEntry(ZipFile z, String name) {
+        EntryText entry = readLimitedEntry(z, name);
+        return entry == null ? null : entry.text;
+    }
+
+    private static EntryText readLimitedEntry(ZipFile z, String name) {
         try {
             ZipEntry e = z.getEntry(name);
-            if (e == null) {
-                String decoded = pctDecode(name);
-                e = z.getEntry(decoded);
-            }
+            if (e == null) e = z.getEntry(pctDecode(name));
             if (e == null) return null;
-            InputStream in = z.getInputStream(e);
-            ByteArrayOutputStream bo = new ByteArrayOutputStream();
-            byte[] b = new byte[8192];
-            int n;
-            while ((n = in.read(b)) > 0) { bo.write(b, 0, n); if (bo.size() > MAX_ENTRY) break; }
-            in.close();
-            return new String(bo.toByteArray(), Charset.forName("UTF-8"));
+            try (InputStream in = z.getInputStream(e)) {
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] buffer = new byte[8192];
+                while (out.size() < MAX_ENTRY) {
+                    int n = in.read(buffer, 0, Math.min(buffer.length, MAX_ENTRY - out.size()));
+                    if (n < 0) break;
+                    out.write(buffer, 0, n);
+                }
+                boolean truncated = out.size() == MAX_ENTRY && in.read() != -1;
+                return new EntryText(new String(out.toByteArray(), Charset.forName("UTF-8")), truncated);
+            }
         } catch (Exception e) {
             return null;
         }
