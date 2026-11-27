@@ -49,6 +49,7 @@ final class BlocksHome {
     private final Icons.IconView stBt, stWifi;
     private final SparseArray<View> pages = new SparseArray<View>();
     private final SparseArray<String> sigs = new SparseArray<String>();
+    private final android.util.SparseIntArray scrollPositions = new android.util.SparseIntArray();
     private int cur = -1;
     /** 设置页 / 全部书页的返回去处（一般是“我的”，从首页“全部”进来的回首页）。 */
     int backTo = ME;
@@ -126,6 +127,7 @@ final class BlocksHome {
 
     /** 显示一页：签名变了先同步重搭，再只让它可见。 */
     void show(int key) {
+        if (!a.viewWorkAllowed()) return;
         Perf.measure(a.perfRoot(), "blocks " + key);
         if (key == HOME || key == FILES) a.ensureLib();
         if (key < 10) dropCats();
@@ -139,7 +141,7 @@ final class BlocksHome {
         cur = key;
         a.blocksWall(key);
         nav.setActive(key == S_LIBRARY ? HOME : key >= 10 ? ME : key);
-        if (key == HOME) { tickClock(); BlocksCards.maybeFetchWeather(a, new BlocksCards.Changed() { @Override public void changed() { if (cur == HOME) { dataChanged(); a.changed(); } } }); }
+        if (key == HOME) { tickClock(); BlocksCards.maybeFetchWeather(a, new BlocksCards.Changed() { @Override public void changed() { if (cur == HOME && a.viewWorkAllowed()) { dataChanged(); a.changed(); } } }); }
         if (key == ME) refreshMe();
         if (key == S_STORAGE && prevCur != S_STORAGE) HostLink.cmd("status");
         if (key == catKey(HomeActivity.CAT_XFER_)) a.updateTransferInfo();
@@ -157,24 +159,36 @@ final class BlocksHome {
         }
     }
 
-    /** Release hidden off-screen tabs/settings pages when VeraHome enters background (512 MB RAM). */
-    void trimHidden() {
-        dropCats();
+    View currentView() { return pages.get(cur); }
+
+    void trimPages(boolean selected, boolean hidden, boolean heavy) {
         for (int i = pages.size() - 1; i >= 0; i--) {
             int k = pages.keyAt(i);
-            if (k == cur) continue;
+            if (selected && k == cur && !(hidden && (heavy || k == HOME || k == FILES || k == S_LIBRARY))) continue;
             View v = pages.valueAt(i);
-            if (v != null) body.removeView(v);
+            android.widget.ScrollView scroller = HomeActivity.findScroll(v);
+            if (scroller != null && scroller.getHeight() > 0) {
+                int position = scroller instanceof PageScrollView
+                    ? ((PageScrollView) scroller).currentPage() - 1 : scroller.getScrollY();
+                scrollPositions.put(k, position);
+            }
+            a.releasePage(v);
+            if (k == HOME) { homeSlots.clear(); clocks.clear(); BlocksCards.dropWidgetViews(); }
+            if (k == FILES) files.dropView();
+            if (k == APPS) { appGrid = null; appPager = null; }
+            if (k == S_LIBRARY) { libGrid = null; libPager = null; }
+            if (k == ME) { meBattery = null; meBatterySub = null; }
             pages.removeAt(i);
             sigs.remove(k);
         }
+        if (hidden || !selected || cur != FILES) files.forget();
     }
 
     /** 当前页的数据可能变了（书库扫完、封面做好、应用装卸）：签名变了就重搭当前页（一次刷新）；别的页等显示时再说。 */
     private final Runnable dataChangedLater = new Runnable() { @Override public void run() { dataChanged(); } };
     void dataChanged() {
         // 不用 isShown()：从应用回来的 onResume 里窗口还没显示，那时正要在第一帧之前把页面换好
-        if (cur < 0 || root.getParent() == null || root.getVisibility() != View.VISIBLE) return;
+        if (!a.viewWorkAllowed() || cur < 0 || root.getParent() == null || root.getVisibility() != View.VISIBLE) return;
         if (a.touching()) { a.afterTouch(dataChangedLater); return; }   // 手指还按着：抬手、点按处理完再换页（见 HomeActivity.touching）
         String s = sig(cur);
         if (!s.equals(sigs.get(cur))) show(cur);
@@ -192,6 +206,8 @@ final class BlocksHome {
         body.addView(nv, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         pages.put(key, nv);
         sigs.put(key, s);
+        HomeActivity.restoreScroll(nv, scrollPositions.get(key));
+        scrollPositions.delete(key);
         return nv;
     }
 
@@ -942,9 +958,10 @@ final class BlocksHome {
         libPer = 0;
         grid.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
             @Override public void onLayoutChange(View v, int l, int t, int r, int b, int ol, int ot, int or, int ob) {
+                if (v != libGrid || !a.viewWorkAllowed()) return;
                 int rows = Math.max(1, (b - t) / libCellH());
                 int np = rows * 3;
-                if (np != libPer && b - t > 0) { libPer = np; v.post(new Runnable() { @Override public void run() { renderLibrary(); } }); }
+                if (np != libPer && b - t > 0) { libPer = np; v.post(new Runnable() { @Override public void run() { if (v == libGrid) renderLibrary(); } }); }
             }
         });
         return pg;
@@ -966,7 +983,7 @@ final class BlocksHome {
     }
 
     private void renderLibrary() {
-        if (libGrid == null || libPer <= 0) return;
+        if (!a.viewWorkAllowed() || libGrid == null || libPer <= 0) return;
         libGrid.removeAllViews();
         List<Lib.Book> all = Lib.sorted(libSort, Lib.FILTER_ALL, null);
         int pages = Math.max(1, (all.size() + libPer - 1) / libPer);
@@ -1048,9 +1065,10 @@ final class BlocksHome {
         appPerPage = 0;
         grid.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
             @Override public void onLayoutChange(View v, int l, int t, int r, int b, int ol, int ot, int or, int ob) {
+                if (v != appGrid || !a.viewWorkAllowed()) return;
                 int rows = Math.max(1, (b - t - v.getPaddingTop() - v.getPaddingBottom()) / appCellH());
                 int np = rows * appCols();
-                if (np != appPerPage && b - t > 0) { appPerPage = np; v.post(new Runnable() { @Override public void run() { renderApps(); } }); }
+                if (np != appPerPage && b - t > 0) { appPerPage = np; v.post(new Runnable() { @Override public void run() { if (v == appGrid) renderApps(); } }); }
             }
         });
         return pg;
@@ -1068,7 +1086,7 @@ final class BlocksHome {
     }
 
     private void renderApps() {
-        if (appGrid == null || appPerPage <= 0) return;
+        if (!a.viewWorkAllowed() || appGrid == null || appPerPage <= 0) return;
         appGrid.removeAllViews();
         List<ResolveInfo> apps = visibleApps();
         int total = apps.size() + 1;   // 软件商店固定在第一格
@@ -1293,6 +1311,7 @@ final class BlocksHome {
      */
     private final Runnable appsChangedLater = new Runnable() { @Override public void run() { appsChanged(); } };
     void appsChanged() {
+        if (!a.viewWorkAllowed()) return;
         if (a.touching()) { a.afterTouch(appsChangedLater); return; }
         if (pages.get(APPS) != null && appPerPage > 0 && cur == APPS && appsHeadN == a.appList().size()) {
             String old = sigs.get(APPS), caps = Blocks.caps(a) + "/" + Fonts.weight(a);

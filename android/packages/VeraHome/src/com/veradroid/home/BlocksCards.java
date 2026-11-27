@@ -140,8 +140,7 @@ final class BlocksCards {
 
     /** 离开主页去开应用时：记下主页自己的画面（两页），回来时用来认出哪一页是应用画的。 */
     static void onLeaveHome(Context c) {
-        if (!wantsLastApp(c)) return;
-        homeSample = sampleFb(c);
+        homeSample = wantsLastApp(c) ? sampleFb(c) : null;
     }
 
     private static boolean wantsLastApp(Context c) { return Blocks.on(c) && order(c).contains("continue"); }
@@ -161,11 +160,14 @@ final class BlocksCards {
 
     /** 首页上没有“继续阅读”卡片时连最近任务都不查（那是一次跨进程调用，单核机型上回到主页时要等它）。 */
     static void captureLastApp(HomeActivity a) {
-        if (!wantsLastApp(a)) return;
-        captureLastApp(a, lastForeground(a));
+        try {
+            if (wantsLastApp(a)) captureLastApp(a, lastForeground(a));
+        } finally { clearCaptureBaseline(); }
     }
 
-    static void captureLastApp(HomeActivity a, String pkg) {
+    static void clearCaptureBaseline() { homeSample = null; }
+
+    private static void captureLastApp(HomeActivity a, String pkg) {
         if (pkg == null || !wantsLastApp(a) || a.findApp(pkg) == null || !readers(a).contains(pkg)) return;
         byte[][] now = sampleFb(a);
         if (now == null) return;
@@ -217,6 +219,8 @@ final class BlocksCards {
 
     private static Bitmap thumb;
     private static String thumbPkg;
+
+    static void dropThumbnail() { thumb = null; thumbPkg = null; }
 
     static Bitmap lastAppThumb(Context c, String pkg) {
         if (thumb != null && pkg.equals(thumbPkg)) return thumb;
@@ -495,17 +499,31 @@ final class BlocksCards {
     // ------------------------------------------------------------------ Android 小部件（AppWidgetHost）
 
     static final int HOST_ID = 0x5648;
-    private static AppWidgetHost host;
+    private static WidgetHost host;
+
+    private static final class WidgetHost extends AppWidgetHost {
+        WidgetHost(Context c) { super(c, HOST_ID); }
+        @Override protected AppWidgetHostView onCreateView(Context c, int id, AppWidgetProviderInfo info) { return new EinkHostView(c); }
+        void dropViews() { clearViews(); }
+    }
 
     /** 墨水屏用的小部件外壳：应用推来的更新至多一分钟用一次（中间的合并掉），没有布局动画。 */
     static final class EinkHostView extends AppWidgetHostView {
         private long last;
         private RemoteViews pending;
+        private boolean discarded;
         private final Runnable apply = new Runnable() { @Override public void run() {
             if (pending != null) { RemoteViews r = pending; pending = null; last = SystemClock.uptimeMillis(); EinkHostView.super.updateAppWidget(r); }
         } };
         EinkHostView(Context c) { super(c); setLayoutTransition(null); }
+        void discard() {
+            discarded = true;
+            pending = null;
+            removeCallbacks(apply);
+            removeAllViews();
+        }
         @Override public void updateAppWidget(RemoteViews rv) {
+            if (discarded) return;
             long now = SystemClock.uptimeMillis();
             if (last == 0 || now - last >= 60000) { last = now; pending = null; removeCallbacks(apply); super.updateAppWidget(rv); return; }
             pending = rv;
@@ -515,11 +533,11 @@ final class BlocksCards {
     }
 
     static AppWidgetHost host(Context c) {
-        if (host == null) host = new AppWidgetHost(c.getApplicationContext(), HOST_ID) {
-            @Override protected AppWidgetHostView onCreateView(Context ctx, int id, AppWidgetProviderInfo info) { return new EinkHostView(ctx); }
-        };
+        if (host == null) host = new WidgetHost(c.getApplicationContext());
         return host;
     }
+
+    static void dropWidgetViews() { if (host != null) host.dropViews(); }
 
     static void startListening(Context c) { try { if (hasWidgets(c)) host(c).startListening(); } catch (Throwable t) { android.util.Log.w("VeraHome", "widget host: " + t); } }
     static void stopListening(Context c) { try { if (host != null) host.stopListening(); } catch (Throwable ignored) { } }

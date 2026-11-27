@@ -371,14 +371,11 @@ final class Lib {
         // 挤出去的不 recycle：可能还挂在某个不可见的格子上，等它被换掉后由 GC 回收
     };
 
-    /** Trim in-memory cover cache when VeraHome moves to background (512 MB RAM budget). */
-    static void trimCovers(int maxKeep) {
-        if (maxKeep < 0) maxKeep = 0;
-        java.util.Iterator<Map.Entry<String, Bitmap>> it = covers.entrySet().iterator();
-        while (covers.size() > maxKeep && it.hasNext()) {
-            it.next();
-            it.remove();
-        }
+    private static volatile int coverGen;
+
+    static void trimCovers(java.util.Set<String> visible) {
+        coverGen++;
+        covers.keySet().retainAll(visible);
     }
 
     private static File coverFile(Context c, Book b) {
@@ -410,24 +407,30 @@ final class Lib {
         return (bm == null || bm.isRecycled()) && !coverFile(c, b).isFile();
     }
 
-    private static final java.util.HashSet<String> generating = new java.util.HashSet<String>();
+    private static final Map<String, Integer> generating = new HashMap<String, Integer>();
 
     /** 后台给这些书生成封面缩略图；全部做完后只通知一次（一次重画）。 */
     static void generate(Context c, List<Book> want) {
         final Context app = c.getApplicationContext();
         capCovers = lowRam(app) ? 18 : 24;
+        final int gen = coverGen;
         final List<Book> todo = new ArrayList<Book>();
-        for (Book b : want) if (coverMissing(app, b) && generating.add(b.path)) todo.add(b);
+        for (Book b : want) {
+            if (coverMissing(app, b) && generating.put(b.path, gen) == null) todo.add(b);
+        }
         if (todo.isEmpty()) return;
         final int cw = coverW(app), ch = coverH(app);
         worker.execute(new Runnable() {
             @Override public void run() {
                 final Map<Book, Bitmap> made = new HashMap<Book, Bitmap>();
+                final List<Book> missing = new ArrayList<Book>();
+                final java.util.Set<Book> written = new java.util.HashSet<Book>();
                 for (Book b : todo) {
+                    if (gen != coverGen) made.clear();
                     try {
                         Bitmap bm = Books.cover(b.file, cw, ch);
                         if (bm == null) {
-                            made.put(b, null);
+                            missing.add(b);
                             continue;
                         }
                         if (bm.getConfig() != Bitmap.Config.RGB_565) {
@@ -437,7 +440,7 @@ final class Lib {
                             if (small == null) continue;
                             bm = small;
                         }
-                        made.put(b, bm);
+                        if (gen == coverGen) made.put(b, bm);
                         File out = coverFile(app, b);
                         out.getParentFile().mkdirs();
                         File tmp = new File(out.getPath() + ".tmp");
@@ -451,8 +454,10 @@ final class Lib {
                                 fo.close();
                             }
                             if (compressed) published = tmp.renameTo(out);
+                            if (published) written.add(b);
                         } finally {
                             if (!published) tmp.delete();
+                            if (!made.containsKey(b)) bm.recycle();
                         }
                     } catch (Throwable ignored) { }
                 }
@@ -460,14 +465,18 @@ final class Lib {
                 ui.post(new Runnable() {
                     @Override public void run() {
                         boolean any = false;
-                        for (Book b : todo) generating.remove(b.path);
-                        for (Map.Entry<Book, Bitmap> e : made.entrySet()) {
-                            Book b = e.getKey();
-                            if (e.getValue() == null) b.noCover = true;
-                            else { covers.put(b.path, e.getValue()); any = true; }
+                        for (Book b : missing) b.noCover = true;
+                        for (Book b : todo) {
+                            Integer request = generating.remove(b.path);
+                            Bitmap bm = made.get(b);
+                            if (gen == coverGen && bm != null) { covers.put(b.path, bm); any = true; }
+                            // A page rebuilt since the purge can request this
+                            // JPEG again. Let it decode from disk in that case.
+                            if (request != null && request == coverGen && written.contains(b)) any = true;
                         }
                         saveIndex(app);
                         if (any) changed(false);
+                        else if (!written.isEmpty()) version++;
                     }
                 });
             }

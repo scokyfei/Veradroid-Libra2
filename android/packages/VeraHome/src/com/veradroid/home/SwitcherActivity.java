@@ -77,9 +77,27 @@ public class SwitcherActivity extends Activity {
     private LinearLayout list, footBox;
     private View root;
     private boolean blk;
+    private boolean refill;
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (refill) fill();
+    }
+
+    @Override protected void onStop() {
+        super.onStop();
+        list.removeAllViews();
+        refill = true;
+    }
+
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= TRIM_MEMORY_UI_HIDDEN) ICONS.clear();
+    }
 
     /** 正在运行的应用 + “桌面”。每次打开都重新取（任务会变），窗口和外框留着复用。 */
     private void fill() {
+        refill = false;
         list.removeAllViews();
         final PackageManager pm = getPackageManager();
         final ActivityManager am = (ActivityManager) getSystemService(ACTIVITY_SERVICE);

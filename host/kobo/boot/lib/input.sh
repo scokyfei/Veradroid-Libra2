@@ -29,6 +29,7 @@ input_touch_start() {
 
     chmod 666 /dev/uinput /dev/input/uinput 2>/dev/null || true
     : > "$W/input.log"
+    : > "$W/input.state"
     if [ "${KFB_GESTURES:-1}" = 0 ]; then touch "$W/nogestures"; else rm -f "$W/nogestures"; fi
     gestures_write
 
@@ -48,7 +49,7 @@ input_touch_start() {
         --flag "$W/nogestures" --inject "$W/inject" \
         --gconf "$W/gestures" --fg "$X/fg" \
         --epd-fifo "$X/epd.fifo" --sleep-flag "$X/ctl/sleep" \
-        --touch-stamp "$W/lastinput" \
+        --touch-stamp "$W/lastinput" --state "$W/input.state" \
         --rt "${INPUT_RT:-5}" $(input_cpufreq_arg) $(rot_args) $extra >"$W/input.err" 2>&1 &
     echo $! > "$W/input.pid"
 

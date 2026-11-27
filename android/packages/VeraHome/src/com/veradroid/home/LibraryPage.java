@@ -38,20 +38,36 @@ final class LibraryPage {
     private PagedBox content;
     private LinearLayout pager;
     private int page, sort, filter, view;   // view: 0 = 封面，1 = 列表
+    private int restorePage = -1;
     private boolean searching;
     private String query = "";
     private int renderedVersion = -1;
     private String renderedSig = "";
     private final List<CoverView> shownCovers = new ArrayList<CoverView>();
+    private boolean discarded;
     private final Runnable searchNow = new Runnable() { @Override public void run() { page = 0; render(); } };
 
-    LibraryPage(HomeActivity activity) {
+    static final class Position {
+        final int page;
+        final boolean searching;
+        final String query;
+        Position(int page, boolean searching, String query) {
+            this.page = page; this.searching = searching; this.query = query;
+        }
+    }
+
+    LibraryPage(HomeActivity activity, Position position) {
         a = activity;
         prefs = Store.prefs(a, "home");
         // 老版本只有“最近 / 书名”一个开关（lib_recent）
         sort = prefs.getInt("lib_sort", prefs.getBoolean("lib_recent", true) ? Lib.SORT_RECENT : Lib.SORT_TITLE);
         filter = prefs.getInt("lib_filter", Lib.FILTER_ALL);
         view = prefs.getInt("lib_view", 0);
+        if (position != null) {
+            page = restorePage = position.page;
+            searching = position.searching;
+            query = position.query;
+        }
         root = new LinearLayout(a);
         root.setOrientation(LinearLayout.VERTICAL);
         build();
@@ -59,6 +75,14 @@ final class LibraryPage {
 
     View root() { return root; }
     boolean searching() { return searching; }
+
+    Position discard() {
+        discarded = true;
+        root.removeCallbacks(searchNow);
+        root.removeCallbacks(refreshHidden);
+        shownCovers.clear();
+        return new Position(restorePage >= 0 ? restorePage : page, searching, query);
+    }
 
     private int dp(int v) { return Ui.dp(a, v); }
 
@@ -82,6 +106,7 @@ final class LibraryPage {
         search.setPadding(dp(18), dp(9), dp(18), dp(9));
         search.setBackground(pill());
         search.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+        if (searching) search.setText(query);
         search.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int x, int y, int z) { }
             @Override public void onTextChanged(CharSequence s, int x, int y, int z) { }
@@ -98,7 +123,8 @@ final class LibraryPage {
         searchRow.addView(Icons.bar(a, Icons.Kind.CLOSE, 28, new View.OnClickListener() {
             @Override public void onClick(View v) { endSearch(); }
         }));
-        searchRow.setVisibility(View.GONE);
+        searchRow.setVisibility(searching ? View.VISIBLE : View.GONE);
+        chrome.setVisibility(searching ? View.GONE : View.VISIBLE);
         root.addView(searchRow);
         root.addView(Ui.rule(a, 2, Color.BLACK));
 
@@ -134,7 +160,13 @@ final class LibraryPage {
         content.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
             @Override public void onLayoutChange(View v, int l, int t, int r, int b, int ol, int ot, int or, int ob) {
                 // 高度变了（第一次排版、输入法顶上来）：每页能放的数量可能变，重排一次
-                if (b - t != ob - ot && b - t > 0) v.post(new Runnable() { @Override public void run() { if (!sig().equals(renderedSig)) render(); } });
+                if (b - t != ob - ot && b - t > 0) v.post(new Runnable() {
+                    @Override public void run() {
+                        if (discarded || !a.viewWorkAllowed()) return;
+                        if (restorePage >= 0) { page = restorePage; restorePage = -1; }
+                        if (!sig().equals(renderedSig)) render();
+                    }
+                });
             }
         });
 
@@ -208,6 +240,7 @@ final class LibraryPage {
     }
 
     void render() {
+        if (discarded || !a.viewWorkAllowed()) return;
         boolean list = view == 1 || searching;
         List<Lib.Book> shown = Lib.sorted(sort, searching ? Lib.FILTER_ALL : filter, searching ? query : null);
         List<ResolveInfo> apps = searching && query.length() > 0 ? a.appsMatching(query) : new ArrayList<ResolveInfo>();

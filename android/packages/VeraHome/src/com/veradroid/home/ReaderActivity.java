@@ -326,6 +326,8 @@ public class ReaderActivity extends Activity {
      */
     private void load() {
         final File f = new File(path);
+        // Decode before layout so the background and first page can appear together.
+        final Runnable background = bgMode == 3 && !isPdfExt() ? prepareImageBackground() : null;
         final Geometry g = isPdfExt() ? null : geometry();
         final SharedPreferences p = prefs();
         final boolean hasPos = p.contains("c:" + path);
@@ -337,11 +339,7 @@ public class ReaderActivity extends Activity {
         new Thread(new Runnable() {
             @Override public void run() {
                 try {
-                    if (bgMode == 3 && !isPdfExt()) {
-                        // 图片背景：在排第一页之前读好（缓存文件几十毫秒），和第一页同一帧出来，不多刷一次
-                        loadBgInk();
-                        ui.post(new Runnable() { @Override public void run() { applyBackground(); } });
-                    }
+                    if (background != null) background.run();
                     long t0 = SystemClock.uptimeMillis();
                     // 书名书库里已经有了（Intent 带过来），不为它先解析一遍 EPUB 的 OPF
                     String given = getIntent().getStringExtra("title");
@@ -1555,6 +1553,26 @@ public class ReaderActivity extends Activity {
         } catch (Throwable ignored) { }
     }
 
+    @Override protected void onStart() {
+        super.onStart();
+        readers.add(this);
+        readerVisible = true;
+        if (bgReleased) { bgReleased = false; applyBackground(); }
+    }
+
+    @Override protected void onStop() {
+        super.onStop();
+        readerVisible = false;
+    }
+
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= TRIM_MEMORY_BACKGROUND
+                || (level == TRIM_MEMORY_UI_HIDDEN && HomeActivity.heavyReader(this, HomeActivity.foregroundPackage()))) {
+            trimInactiveBackgrounds();
+        }
+    }
+
     @Override protected void onResume() {
         super.onResume();
         Ui.noOverlay(this);
@@ -1586,6 +1604,7 @@ public class ReaderActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        readers.remove(this);
         destroyed = true;
         pdfGen++;
         gone = true;
@@ -1648,26 +1667,39 @@ public class ReaderActivity extends Activity {
     /** 处理好的背景图（屏幕大小的 8 位墨量图），几个阅读器窗口共用；换了图 / 屏幕大小才重做。 */
     private static Bitmap bgInk;
     private static String bgInkKey = "";
+    private static final Object bgDecodeLock = new Object();
+    private static final java.util.Set<ReaderActivity> readers =
+        java.util.Collections.newSetFromMap(new java.util.WeakHashMap<ReaderActivity, Boolean>());
+    private boolean readerVisible, bgReleased;
+    private volatile int bgRequest;
+
+    static void trimInactiveBackgrounds() {
+        boolean visible = false;
+        for (ReaderActivity reader : readers) {
+            if (reader.readerVisible) { visible = true; continue; }
+            if (!reader.bgReleased && reader.bgMode != 0 && reader.pageRoot != null) {
+                reader.bgRequest++;
+                reader.bgReleased = true;
+                reader.pageRoot.setBackgroundColor(Color.WHITE);
+            }
+        }
+        if (!visible) {
+            bgInk = null; bgInkKey = "";
+            spread = spreadFrom = null;
+        }
+    }
 
     private String bgKey(File f, int w, int h) { return f.getAbsolutePath() + "|" + f.lastModified() + "|" + f.length() + "|" + w + "x" + h + "|" + BG_KEEP + "|dots"; }
 
     /** 后台线程：图片背景的墨量图（内存里有就用，没有读缓存文件，再没有才解码原图）。 */
-    private Bitmap loadBgInk() {
-        if (bgImg == null) return null;
-        File f = new File(bgImg);
-        if (!f.isFile()) return null;
-        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
-        int w = dm.widthPixels, h = dm.heightPixels;
-        String key = bgKey(f, w, h);
-        synchronized (ReaderActivity.class) {
-            if (bgInk != null && !bgInk.isRecycled() && key.equals(bgInkKey)) return bgInk;
+    private Bitmap loadBgInk(File f, int w, int h, String key, int request) {
+        if (f == null || !f.isFile()) return null;
+        synchronized (bgDecodeLock) {
+            if (request != bgRequest || gone) return null;
             File dir = Store.cache("readerbg");
             File cf = new File(dir, Integer.toHexString(key.hashCode()) + ".a8");
             if (!cf.isFile()) { File[] old = dir.listFiles(); if (old != null) for (File o : old) o.delete(); }
-            Bitmap b = Theme.inkImage(f, w, h, BG_KEEP, cf);
-            if (b == null) return null;
-            bgInk = b; bgInkKey = key;   // 旧的那张可能还画在别的阅读器窗口上：不 recycle，交给 GC
-            return b;
+            return Theme.inkImage(f, w, h, BG_KEEP, cf);
         }
     }
 
@@ -1750,25 +1782,40 @@ public class ReaderActivity extends Activity {
     /** 按 bgMode 换背景。图片背景还没处理好时先白底，后台做好再贴（只有第一次选图时会这样）。 */
     private void applyBackground() {
         if (pageRoot == null) return;
+        if (bgMode == 3) {
+            Runnable load = prepareImageBackground();
+            if (load != null) new Thread(load, "reader-bg").start();
+            return;
+        }
+        bgRequest++;
         // 有背景图时整页都由 pageRoot 画（不透明），窗口自己的白底不用再涂一遍（每翻一页省一次整屏填充）
         getWindow().setBackgroundDrawable(bgMode == 0 ? new android.graphics.drawable.ColorDrawable(Color.WHITE) : null);
         if (bgMode == 1) pageRoot.setBackground(new BgDrawable(greyTile(), true));
         else if (bgMode == 2) pageRoot.setBackground(new BgDrawable(paperTile(), true));
-        else if (bgMode == 3) {
-            Bitmap b = bgInk;
-            File f = bgImg == null ? null : new File(bgImg);
-            android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
-            if (b != null && f != null && bgKey(f, dm.widthPixels, dm.heightPixels).equals(bgInkKey)) { pageRoot.setBackground(new BgDrawable(b, false)); return; }
-            pageRoot.setBackgroundColor(Color.WHITE);
-            new Thread(new Runnable() { @Override public void run() {
-                final Bitmap nb = loadBgInk();
-                ui.post(new Runnable() { @Override public void run() {
-                    if (isDestroyed() || bgMode != 3) return;
-                    if (nb == null) { VeraToast.show(ReaderActivity.this, "背景图片打不开，先用白底"); return; }
-                    pageRoot.setBackground(new BgDrawable(nb, false));
-                } });
-            } }, "reader-bg").start();
-        } else pageRoot.setBackgroundColor(Color.WHITE);
+        else pageRoot.setBackgroundColor(Color.WHITE);
+    }
+
+    private Runnable prepareImageBackground() {
+        final int request = ++bgRequest;
+        final File f = bgImg == null ? null : new File(bgImg);
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        final int w = dm.widthPixels, h = dm.heightPixels;
+        final String key = f == null ? "" : bgKey(f, w, h);
+        getWindow().setBackgroundDrawable(null);
+        if (bgInk != null && key.equals(bgInkKey)) {
+            pageRoot.setBackground(new BgDrawable(bgInk, false));
+            return null;
+        }
+        pageRoot.setBackgroundColor(Color.WHITE);
+        return new Runnable() { @Override public void run() {
+            final Bitmap nb = loadBgInk(f, w, h, key, request);
+            ui.post(new Runnable() { @Override public void run() {
+                if (isDestroyed() || bgReleased || request != bgRequest) return;
+                if (nb == null) { VeraToast.show(ReaderActivity.this, "背景图片打不开，先用白底"); return; }
+                bgInk = nb; bgInkKey = key;
+                pageRoot.setBackground(new BgDrawable(nb, false));
+            } });
+        } };
     }
 
     private void setBg(int mode) {

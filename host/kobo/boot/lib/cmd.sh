@@ -131,8 +131,15 @@ cmd_listen() {
     [ -p "$cmdfifo" ] || { t "cmd: cannot create $cmdfifo"; return 1; }
     chmod 666 "$cmdfifo"
     exec 3<>"$cmdfifo"
+    { IFS= read -r _bgtrim_fg < "$X/fg"; } 2>/dev/null || _bgtrim_fg=
     while :; do
-        read -r c a <&3 || { usleep 300000; continue; }
+        [ -z "${_bgtrim_watch_until:-}${_bgtrim_pending:-}" ] || bgnice_trim_tick
+        if [ -n "${_bgtrim_watch_until:-}${_bgtrim_pending:-}" ]; then
+            # BusyBox ash builtin. Keep the listener blocking when idle.
+            read -r -t 1 c a <&3 || continue
+        else
+            read -r c a <&3 || { usleep 300000; continue; }
+        fi
         case "$c" in
         exit)    do_exit ;;
         stop)    do_stop ;;
@@ -189,7 +196,8 @@ cmd_listen() {
             mkdir -p "$SYS/data/media/0/Screenshots"
             sf="$SYS/data/media/0/Screenshots/screen-$(date +%Y%m%d-%H%M%S).png"
             epd_send SHOT "$sf" && t "screenshot saved: $sf" ;;
-        fg)      type appprof_fg >/dev/null 2>&1 && appprof_fg "$a"
+        fg)      type bgnice_fg_watch >/dev/null 2>&1 && bgnice_fg_watch "$a"
+                 type appprof_fg >/dev/null 2>&1 && appprof_fg "$a"
                  type bgnice_tick >/dev/null 2>&1 && bgnice_tick ;;
         appset)  type appprof_set >/dev/null 2>&1 && appprof_set "$a" ;;
         appdisp)

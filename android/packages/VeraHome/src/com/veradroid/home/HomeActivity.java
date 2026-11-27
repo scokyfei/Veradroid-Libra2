@@ -16,6 +16,7 @@ import android.content.pm.ResolveInfo;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.Drawable;
@@ -45,9 +46,11 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * VeraDroid home: a paged grid of the installed apps and a settings page with tabs. White background, black text, no
@@ -66,6 +69,7 @@ public class HomeActivity extends Activity {
     private final Handler handler = new Handler();
     private final List<ResolveInfo> apps = new ArrayList<ResolveInfo>();
     private final Map<String, Long> installed = new HashMap<String, Long>();
+    private final Map<String, Long> iconUpdates = new HashMap<String, Long>();
     private final Map<String, String> appLabels = new HashMap<String, String>();
     private final Map<String, Drawable> iconCache = new HashMap<String, Drawable>();
     private PackageManager pm;
@@ -292,35 +296,184 @@ public class HomeActivity extends Activity {
     };
     private final Runnable reloadSoon = new Runnable() { @Override public void run() { reload(); } };
 
+    private boolean started;
+    private Intent pendingHomeIntent;
+    private int hiddenPurge, purgeGen;
+    private volatile int iconGen;
+    private boolean reloadNeeded;
+
+    static String foregroundPackage() {
+        try (java.io.BufferedReader in = new java.io.BufferedReader(new java.io.FileReader(HostLink.KFB + "fg"))) {
+            String pkg = in.readLine();
+            return pkg == null ? "" : pkg.trim();
+        } catch (java.io.IOException ignored) { return ""; }
+    }
+
+    static boolean heavyReader(Context c, String pkg) {
+        return !pkg.isEmpty() && !pkg.equals(c.getPackageName())
+            && ("com.tencent.weread.eink".equals(pkg) || BlocksCards.readers(c).contains(pkg)
+                || java.util.Arrays.asList(BlocksCards.READERS_DEFAULT.split(",")).contains(pkg));
+    }
+
+    private final Runnable checkStoppedForeground = new Runnable() {
+        @Override public void run() {
+            if (started || isDestroyed() || sameProcessHandoff) return;
+            String pkg = foregroundPackage();
+            if (isExternal(pkg)) purgeHidden(heavyReader(HomeActivity.this, pkg));
+        }
+    };
+
+    private boolean isExternal(String pkg) { return !pkg.isEmpty() && !pkg.equals(getPackageName()); }
+    boolean viewWorkAllowed() { return hiddenPurge == 0 && !isDestroyed(); }
+
     @Override protected void onStop() {
         super.onStop();
+        started = false;
         if (standalone) return;   // 设置页开了个子页面（Wi-Fi、统计……）：回来时还在原来那一页
         BlocksCards.stopListening(this);
-        // coming back (back gesture out of an app) should show the app grid, not whatever page we were on last
-        if (inSettings) { tab = -1; showHome(); }
-        else if (libPage != null && libPage.searching()) libPage.endSearch();
-        try {
-            Class<?> vm = Class.forName("dalvik.system.VMRuntime");
-            Object rt = vm.getMethod("getRuntime").invoke(null);
-            vm.getMethod("trimHeap").invoke(rt);
-        } catch (Throwable ignored) { }
+        if (sameProcessHandoff) return;
+        String pkg = isExternal(departedTo) ? departedTo : foregroundPackage();
+        if (isExternal(pkg)) purgeHidden(heavyReader(this, pkg));
+        // TaskStackListener may publish the actual foreground after onStop.
+        handler.postDelayed(checkStoppedForeground, 500);
+        handler.postDelayed(checkStoppedForeground, 2000);
     }
 
     @Override public void onTrimMemory(int level) {
         super.onTrimMemory(level);
         if (standalone) return;
-        if (level >= TRIM_MEMORY_UI_HIDDEN) {
-            if (blocks != null) blocks.trimHidden();
-            trimClassicHidden();
-            Lib.trimCovers(4);
-            SwitcherActivity.ICONS.clear();
-        }
-        if (level >= TRIM_MEMORY_RUNNING_LOW) {
-            iconCache.clear();
+        if (level >= TRIM_MEMORY_BACKGROUND && !resumed) purgeHidden(true);
+        else if (level == TRIM_MEMORY_UI_HIDDEN && !resumed) {
+            purgeHidden(heavyReader(this, foregroundPackage()) || heavyReader(this, departedTo));
+        } else if (level == TRIM_MEMORY_RUNNING_LOW || level == TRIM_MEMORY_RUNNING_CRITICAL
+                || (level >= TRIM_MEMORY_BACKGROUND && resumed)) {
+            if (viewWorkAllowed()) purgeCaches(false, false);
         }
     }
 
+    private void purgeHidden(boolean heavy) {
+        if (heavy) ReaderActivity.trimInactiveBackgrounds();
+        int requested = heavy ? 2 : 1;
+        if (hiddenPurge >= requested) return;
+        hiddenPurge = requested;
+        purgeCaches(true, heavy);
+    }
+
+    private void purgeCaches(boolean hidden, boolean heavy) {
+        purgeGen++;
+        iconGen++;
+        handler.removeCallbacks(prebuild);
+        dropWarm();
+        Set<String> covers = new HashSet<String>();
+        Set<Drawable> icons = new HashSet<Drawable>();
+        View selected = null;
+        for (int i = 0; i < page.getChildCount(); i++) {
+            View child = page.getChildAt(i);
+            if (child.getVisibility() == View.VISIBLE) { selected = child; break; }
+        }
+        boolean blocksSelected = blocks != null && selected == blocks.root();
+        if (!heavy) collectAssets(blocksSelected ? blocks.currentView() : selected,
+                                  hidden ? 4 : Integer.MAX_VALUE, covers, icons);
+        if (blocks != null) blocks.trimPages(blocksSelected, hidden, heavy);
+        if (homeRoot != null && (homeRoot != selected || heavy)) {
+            releasePage(homeRoot);
+            homeRoot = null;
+            gridHolder = homeGrid = null;
+            pager = homePager = null;
+            pageLabel = homeLabel = clockViews[TAB_HOME] = stateViews[TAB_HOME] = null;
+            gridRenderedAt = 0;
+        }
+        if (libPage != null && (libPage.root() != selected || hidden)) {
+            libraryPosition = libPage.discard();
+            releasePage(libPage.root());
+            libPage = null;
+            clockViews[TAB_LIB] = stateViews[TAB_LIB] = null;
+        }
+        for (int i = 0; i < settingsViews.length; i++) {
+            View v = settingsViews[i];
+            if (v == null || v == selected) continue;
+            releasePage(v);
+            settingsViews[i] = null;
+            settingsSigs[i] = null;
+        }
+        Lib.trimCovers(covers);
+        iconCache.values().retainAll(icons);
+        if (hidden) {
+            BlocksCards.dropThumbnail();
+            SwitcherActivity.ICONS.clear();
+            reloadGen++;
+            reloadRunning = false;
+            reloadQueued = false;
+            reloadNeeded = true;
+        }
+        Theme.trimWallpaper(heavy);
+        if (wallPending || heavy) { wallPending = false; wallApplied = ""; }
+        if (heavy) page.setBackgroundColor(Color.WHITE);
+        else if (!hidden && resumed && wallApplied.isEmpty()) applyWallpaper(wallHome);
+    }
+
+    private static void collectAssets(View v, int coverLimit, Set<String> covers, Set<Drawable> icons) {
+        if (v == null || v.getVisibility() != View.VISIBLE) return;
+        if (v instanceof CoverView && covers.size() < coverLimit) {
+            CoverView cover = (CoverView) v;
+            if (cover.hasBitmap() && v.getLocalVisibleRect(new Rect())) covers.add(cover.book().path);
+        } else if (v instanceof ImageView && v.getLocalVisibleRect(new Rect())) {
+            Drawable icon = ((ImageView) v).getDrawable();
+            if (icon != null) icons.add(icon);
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) v;
+            for (int i = 0; i < group.getChildCount(); i++) collectAssets(group.getChildAt(i), coverLimit, covers, icons);
+        }
+    }
+
+    void releasePage(View v) {
+        releasePageReferences(v);
+        if (v.getParent() instanceof ViewGroup) ((ViewGroup) v.getParent()).removeView(v);
+    }
+
+    private void releasePageReferences(View v) {
+        if (v == xferInfo) xferInfo = null;
+        if (v instanceof CoverView) ((CoverView) v).setBitmap(null);
+        else if (v instanceof ImageView) ((ImageView) v).setImageDrawable(null);
+        else if (v instanceof BlocksCards.EinkHostView) { ((BlocksCards.EinkHostView) v).discard(); return; }
+        if (v instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) v;
+            for (int i = 0; i < group.getChildCount(); i++) releasePageReferences(group.getChildAt(i));
+        }
+    }
+
+    static ScrollView findScroll(View v) {
+        if (v instanceof ScrollView) return (ScrollView) v;
+        if (v instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) v;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                ScrollView scroll = findScroll(group.getChildAt(i));
+                if (scroll != null) return scroll;
+            }
+        }
+        return null;
+    }
+
+    static void restoreScroll(View v, final int position) {
+        if (position <= 0) return;
+        ScrollView scroll = findScroll(v);
+        if (scroll == null) return;
+        scroll.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            @Override public void onLayoutChange(View view, int l, int t, int r, int b, int ol, int ot, int or, int ob) {
+                if (b <= t) return;
+                view.removeOnLayoutChangeListener(this);
+                if (view instanceof PageScrollView) {
+                    for (int i = 0; i < position && ((PageScrollView) view).page(1); i++) { }
+                } else view.scrollTo(0, position);
+            }
+        });
+    }
+
     @Override protected void onDestroy() {
+        handler.removeCallbacks(checkStoppedForeground);
+        if (leftForApp) BlocksCards.clearCaptureBaseline();
+        if (blocks != null) blocks.trimPages(false, true, true);
         try { unregisterReceiver(pkgReceiver); } catch (Exception ignored) { }
         Lib.removeListener(libListener);
         stopUploadWatch();
@@ -331,17 +484,33 @@ public class HomeActivity extends Activity {
     @Override protected void onNewIntent(Intent i) {
         super.onNewIntent(i);
         setIntent(i);
+        if (!viewWorkAllowed()) { pendingHomeIntent = i; return; }
+        handleHomeIntent(i);
+    }
+
+    private void handleHomeIntent(Intent i) {
         if (standalone || i.getBooleanExtra("settings", false)) openSettingsEntry();
         else if (i.getBooleanExtra("library", false) && libOn()) showMain(TAB_LIB);
-        else if (inSettings) showHome();
+        else if (inSettings && resumed) showHome();
         else if (resumed && blocks != null && Blocks.on(this)) { if (blocks.current() != BlocksHome.HOME) { blocks.show(BlocksHome.HOME); changed(); } }
         else if (resumed && mainTab != TAB_HOME) showMain(TAB_HOME);   // 已经在桌面上再按一次主页：回“主页”标签
     }
 
     @Override protected void onResume() {
         super.onResume();
+        boolean restoring = hiddenPurge != 0;
+        hiddenPurge = 0;
+        sameProcessHandoff = false;
+        departedTo = "";
         // 方块风格的“继续阅读”：刚离开的第三方应用最后的画面，趁主页还没画先从显示缓冲里取一张缩略图
-        if (Blocks.on(this) && leftForApp && !standalone) { leftForApp = false; try { BlocksCards.captureLastApp(this); } catch (Throwable t) { android.util.Log.w("VeraHome", "lastapp: " + t); } }
+        if (leftForApp) {
+            leftForApp = false;
+            try { BlocksCards.captureLastApp(this); } catch (Throwable t) { android.util.Log.w("VeraHome", "lastapp: " + t); }
+        }
+        if (pendingHomeIntent != null) {
+            handleHomeIntent(pendingHomeIntent);
+            pendingHomeIntent = null;
+        }
         resumed = true;
         // 桌面到了前台：马上告诉宿主（换回默认密度、桌面的显示参数），不等任务栈通知——那个通知有时晚好几秒，偶尔整个漏掉
         if (!standalone && AppProf.host()) HostService.foregroundHome();
@@ -367,7 +536,10 @@ public class HomeActivity extends Activity {
         if (standalone) { if (appsLoadedAt == 0) reload(); refreshStatus(); }
         else if (!inSettings) {
             // Returning from an app does not change the launcher list; keep the existing e-ink grid.
-            if (appsLoadedAt == 0) { if (blocks != null) reloadAfterFirstDraw(); else reload(); }
+            if (restoring) {
+                showHome();
+                handler.removeCallbacks(prebuild);
+            } else if (appsLoadedAt == 0) { if (blocks != null) reloadAfterFirstDraw(); else reload(); }
             else if (!iconKey().equals(iconCacheKey)) showHome();   // 主题变了：同步重画这一页
             Update.maybe(this);
             // 从阅读器 / 应用回来：进度、时间在窗口重新画出来之前就同步改好，不留到之后再补一次
@@ -381,6 +553,10 @@ public class HomeActivity extends Activity {
             // 自动更新选了“只提醒”而宿主发现了新版本：列出更新内容让用户选。上面刚让宿主重写状态（status），等它写完再看
             handler.removeCallbacks(updateNotice);
             handler.postDelayed(updateNotice, 2000);
+        }
+        if (!standalone) {
+            if (blocks == null || inSettings) applyWallpaper(!inSettings && mainTab == TAB_HOME);
+            if (reloadNeeded) reloadAfterFirstDraw();
         }
         if (libReady) Lib.scan(this, 20000);
         handler.removeCallbacks(tick);
@@ -413,12 +589,16 @@ public class HomeActivity extends Activity {
     private final Runnable updateNotice = new Runnable() { @Override public void run() { if (!HostLink.isKobo() && resumed && !isFinishing()) SysUpdate.maybeNotify(HomeActivity.this); } };
 
     /** 这次离开主页是去开别的应用（不是自己的阅读器 / 设置页），回来时才取它的画面。 */
-    private boolean leftForApp, ownStart;
+    private boolean leftForApp, sameProcessHandoff;
+    private String launchingPackage = "", departedTo = "";
 
     /** 所有 startActivity 都走这里：记下打开的是不是 VeraHome 自己的页面（阅读器、统计、商店……）。 */
     @Override public void startActivityForResult(Intent intent, int requestCode, Bundle options) {
-        try { android.content.ComponentName cn = intent.getComponent(); ownStart = cn != null && getPackageName().equals(cn.getPackageName()); } catch (Throwable ignored) { }
-        super.startActivityForResult(intent, requestCode, options);
+        android.content.ComponentName cn = intent.getComponent();
+        String pkg = cn != null ? cn.getPackageName() : intent.getPackage();
+        launchingPackage = pkg == null ? "" : pkg;
+        try { super.startActivityForResult(intent, requestCode, options); }
+        catch (RuntimeException e) { launchingPackage = ""; throw e; }
     }
 
     @Override protected void onPause() {
@@ -426,8 +606,10 @@ public class HomeActivity extends Activity {
         resumed = false;
         handler.removeCallbacks(prebuild);
         dropWarm();
-        if (Blocks.on(this) && !ownStart && !standalone) { leftForApp = true; BlocksCards.onLeaveHome(this); }
-        ownStart = false;
+        departedTo = launchingPackage;
+        sameProcessHandoff = getPackageName().equals(departedTo);
+        launchingPackage = "";
+        if (Blocks.on(this) && !sameProcessHandoff && !standalone) { leftForApp = true; BlocksCards.onLeaveHome(this); }
         handler.removeCallbacks(tick);
         if (statusWatch != null) { CtlWatch.remove(statusWatch); statusWatch = null; }
         if (timeReceiverOn) { try { unregisterReceiver(timeReceiver); } catch (Throwable ignored) { } timeReceiverOn = false; }
@@ -687,11 +869,12 @@ public class HomeActivity extends Activity {
     }
 
     private void showBlocks(int key) {
+        if (!viewWorkAllowed()) return;
         Perf.measure(page, "blocks main");
         inSettings = false;
         if (blocks == null) { blocks = new BlocksHome(this); if (!standalone) BlocksCards.startListening(this); }
         refreshStatus();
-        if (appsLoadedAt == 0) reloadAfterFirstDraw();
+        if (appsLoadedAt == 0 || reloadNeeded) reloadAfterFirstDraw();
         else if (prefs.getInt("sort", 0) != loadedSort) reload();
         blocks.show(key < 0 ? blocks.current() : key);
         showOnly(blocks.root());
@@ -710,6 +893,8 @@ public class HomeActivity extends Activity {
 
     @Override protected void onStart() {
         super.onStart();
+        started = true;
+        handler.removeCallbacks(checkStoppedForeground);
         if (blocks != null) BlocksCards.startListening(this);
     }
 
@@ -718,16 +903,19 @@ public class HomeActivity extends Activity {
     static final int TAB_HOME = 0, TAB_LIB = 1;
     private int mainTab = TAB_HOME;
     private LibraryPage libPage;
+    private LibraryPage.Position libraryPosition;
     private final TextView[] clockViews = new TextView[2], stateViews = new TextView[2];
     private long themeVer;
 
     /** 主题壁纸：只在主页显示，书库和设置页保持白底。 */
     private String wallApplied = "";
     private void applyWallpaper(boolean home) {
+        if (!viewWorkAllowed()) return;
         // 状态没变就不碰：主题版本只在回到前台 / 应用里改了主题时更新，换页面时不查文件
         final String key = home + "|" + themeVer + "|" + prefs.getInt("wallpaperdim", 2) + "|" + prefs.getInt("wallmode", 0);
         if (key.equals(wallApplied)) return;
         wallApplied = key;
+        wallPending = false;
         int sw = getResources().getDisplayMetrics().widthPixels, sh = getResources().getDisplayMetrics().heightPixels;
         // 只拿已经处理好的那张，主线程不等后台的处理、也不自己解码（Theme.wallpaperIfReady）。还没好就先白底，
         // 后台做好后再贴一次（只重试一次：图打不开时不会来回转）。
@@ -736,9 +924,11 @@ public class HomeActivity extends Activity {
         if (w != null) page.setBackground(w); else page.setBackgroundColor(Color.WHITE);
         if (home && w == null && Theme.hasWallpaper() && !wallPending) {
             wallPending = true;
+            final int gen = purgeGen;
             Theme.prepareAsync(this, new Runnable() { @Override public void run() {
+                if (gen != purgeGen || !viewWorkAllowed() || !key.equals(wallApplied)) return;
                 wallPending = false;
-                if (isFinishing() || !wallHome || !key.equals(wallApplied)) return;   // 已经换了页面 / 设置
+                if (isFinishing() || !wallHome) return;
                 Drawable d = Theme.wallpaperIfReady(HomeActivity.this, getResources().getDisplayMetrics().widthPixels,
                                                     getResources().getDisplayMetrics().heightPixels);
                 if (d != null) page.setBackground(d);
@@ -765,21 +955,29 @@ public class HomeActivity extends Activity {
      * 以前书库是另一个 Activity：先起窗口、再后台扫目录、再一格一格补封面，墨水屏上要刷四五次。
      */
     private void showMain(int which) {
+        if (!viewWorkAllowed()) return;
         if (standalone) { openSettingsEntry(); return; }   // 单独的设置页里换了界面风格：按新风格再开设置
         shownStyle = styleName(Blocks.on(this));
+        String ik = iconKey();
+        if (!ik.equals(iconCacheKey)) {
+            if (blocks != null) appsGen++;
+            iconCache.clear();
+            iconCacheKey = ik;
+            gridRenderedAt = 0;
+        }
         if (Blocks.on(this)) { showBlocks(-1); return; }
         if (which == TAB_LIB && !libOn()) which = TAB_HOME;
         Perf.measure(page, which == TAB_LIB ? "library" : "home");
         inSettings = false;
         mainTab = which;
-        // 图标缓存只在图标大小、样式或主题变了时才丢：以前每回一次主页就把所有图标重新解码一遍
-        String ik = iconKey();
-        if (!ik.equals(iconCacheKey)) { iconCache.clear(); iconCacheKey = ik; gridRenderedAt = 0; }
         // 主页的控件树搭一次留着：从设置回来只是换回这棵树。影响排版的设置（列数、大小、时钟格式）变了才重搭。
         String sig = homeSig();
-        if (homeRoot == null || !sig.equals(homeSigBuilt)) {
-            if (libPage != null && libPage.root().getParent() != null) ((ViewGroup) libPage.root().getParent()).removeView(libPage.root());
-            libPage = null;
+        if (which == TAB_HOME && (homeRoot == null || !sig.equals(homeSigBuilt))) {
+            if (homeSigBuilt != null && !sig.equals(homeSigBuilt) && libPage != null) {
+                libraryPosition = libPage.discard();
+                releasePage(libPage.root());
+                libPage = null;
+            }
             homeRoot = new LinearLayout(this);
             homeRoot.setOrientation(LinearLayout.VERTICAL);
             homeSigBuilt = sig;
@@ -787,15 +985,14 @@ public class HomeActivity extends Activity {
             buildHome();
             homeGrid = gridHolder; homePager = pager; homeLabel = pageLabel;
             // 新搭的网格要等第一次排版才知道一页放几个：排好那一页之前不画，免得先画一版再改
-            if (page.isAttachedToWindow()) holdFirstFrame(600);
+            if (page.isAttachedToWindow() && !reloadNeeded) holdFirstFrame(600);
         } else {
             gridHolder = homeGrid; pager = homePager; pageLabel = homeLabel;
         }
         applyWallpaper(which == TAB_HOME);
-        refreshStatus();
         if (which == TAB_LIB) {
             ensureLib();
-            if (libPage == null) libPage = new LibraryPage(this);
+            if (libPage == null) libPage = newLibraryPage();
             else libPage.refresh();
             Lib.scan(this, 20000);   // 后台看看有没有新书；没变化就什么都不动
             showOnly(libPage.root());
@@ -803,13 +1000,20 @@ public class HomeActivity extends Activity {
             if (libPage != null && libPage.searching()) libPage.endSearch();
             showOnly(homeRoot);
         }
+        refreshStatus();
         // 列表已经有了、排序方式也没变：直接用它画（应用装卸由 pkgReceiver 触发 reload），不再每回主页都重新查一遍
-        if (appsLoadedAt == 0 || prefs.getInt("sort", 0) != loadedSort) reload();
-        else if (gridRenderedAt < appsLoadedAt) renderGrid();
+        if (appsLoadedAt == 0 || prefs.getInt("sort", 0) != loadedSort) {
+            if (reloadNeeded) reloadAfterFirstDraw(); else reload();
+        } else if (which == TAB_HOME && gridRenderedAt < appsLoadedAt) renderGrid();
         prebuildSettingsSoon();
     }
 
     private LinearLayout homeRoot;
+    private LibraryPage newLibraryPage() {
+        LibraryPage next = new LibraryPage(this, libraryPosition);
+        libraryPosition = null;
+        return next;
+    }
     private String homeSigBuilt;
     private TextView homeLabel;
     private LinearLayout homeGrid, homePager;
@@ -986,14 +1190,17 @@ public class HomeActivity extends Activity {
                 int h = b - t - v.getPaddingTop() - v.getPaddingBottom();
                 int rows = Math.max(1, h / cellHeight());
                 int np = rows * cols();
-                if (np != perPage && h > 0) { perPage = np; gridDirty = true; v.post(new Runnable() { @Override public void run() { renderGrid(); } }); }
+                if (v == gridHolder && viewWorkAllowed() && np != perPage && h > 0) {
+                    perPage = np; gridDirty = true;
+                    v.post(new Runnable() { @Override public void run() { if (v == gridHolder) renderGrid(); } });
+                }
             }
         });
     }
 
     private final Lib.Listener libListener = new Lib.Listener() {
         @Override public void onLibraryChanged(boolean listChanged) {
-            if (isFinishing() || isDestroyed()) return;
+            if (isFinishing() || !viewWorkAllowed()) return;
             if (libPage != null) libPage.onLibraryChanged(listChanged, !inSettings && mainTab == TAB_LIB && blocks == null);
             if (blocks != null && !inSettings) { if (listChanged) blocks.files.forget(); blocks.dataChanged(); }
         }
@@ -1061,7 +1268,7 @@ public class HomeActivity extends Activity {
     private boolean gridDirty;
 
     private void renderGrid() {
-        if (gridHolder == null) return;
+        if (gridHolder == null || !viewWorkAllowed()) return;
         gridDirty = false;
         gridRenderedAt = System.currentTimeMillis();
         gridHolder.removeAllViews();
@@ -1165,7 +1372,10 @@ public class HomeActivity extends Activity {
         String pkg = ri.activityInfo.packageName;
         Drawable cached = iconCache.get(pkg);
         if (cached != null) return cached;
-        Drawable d = loadIcon(ri, iconPx(), iconStyle());
+        int size = iconPx(), style = iconStyle();
+        Long upd = iconUpdates.get(pkg);
+        Drawable d = upd == null ? null : readCachedIcon(iconFile(ri, size, style, upd, iconKey()), size);
+        if (d == null) d = loadIcon(ri, size, style);
         iconCache.put(pkg, d);
         return d;
     }
@@ -1206,8 +1416,8 @@ public class HomeActivity extends Activity {
         return new android.graphics.drawable.BitmapDrawable(getResources(), out);
     }
 
-    private int reloadGen;
-    private boolean reloadQueued, firstDrawn;
+    private volatile int reloadGen;
+    private boolean reloadRunning, reloadQueued, firstDrawn;
 
     /**
      * 方块风格开机第一次读应用列表：等主页第一帧画出来再开始。以前 onCreate 和 onResume 各起一个读取线程，
@@ -1215,22 +1425,26 @@ public class HomeActivity extends Activity {
      * 也和窗口的第一次排版抢 system_server（单核机型上第一帧要多等几百毫秒）。经典风格的网格要等应用列表（holdFirstFrame），照旧马上读。
      */
     private void reloadAfterFirstDraw() {
-        if (reloadGen > 0) return;   // 第一次读取已经开始了（还没回来）
-        if (firstDrawn) { reload(); return; }
+        if (!viewWorkAllowed() || reloadRunning) return;
+        if (firstDrawn && !reloadNeeded) { reload(); return; }
         if (reloadQueued) return;
         reloadQueued = true;
+        final int gen = reloadGen;
         Perf.whenAttached(page, new Runnable() { @Override public void run() {
-            page.getViewTreeObserver().addOnDrawListener(new android.view.ViewTreeObserver.OnDrawListener() {
+            if (gen != reloadGen || !viewWorkAllowed()) return;
+            final android.view.ViewTreeObserver observer = page.getViewTreeObserver();
+            observer.addOnDrawListener(new android.view.ViewTreeObserver.OnDrawListener() {
                 private boolean done;
                 @Override public void onDraw() {
                     if (done) return;
                     done = true;
                     final android.view.ViewTreeObserver.OnDrawListener self = this;
                     handler.post(new Runnable() { @Override public void run() {
-                        try { page.getViewTreeObserver().removeOnDrawListener(self); } catch (Throwable ignored) { }
+                        try { observer.removeOnDrawListener(self); } catch (Throwable ignored) { }
+                        if (gen != reloadGen) return;
                         firstDrawn = true;
                         reloadQueued = false;
-                        if (appsLoadedAt == 0) reload();
+                        if (viewWorkAllowed() && (appsLoadedAt == 0 || reloadNeeded)) reload();
                     } });
                 }
             });
@@ -1241,30 +1455,51 @@ public class HomeActivity extends Activity {
      * 后台读应用列表时用：做好的图标（已经按大小、样式画好的那张）存在缓存目录里，下次进程起来直接解这张小 PNG，
      * 不再每次开机都从每个 APK 里读资源、缩放、重画（单核机型上一个应用几十毫秒）。应用更新、图标设置或主题变了，文件名就变了。
      */
-    private Drawable cachedIcon(ResolveInfo ri, int size, int style, long upd, String ik) {
+    private String iconPrefix(ResolveInfo ri) {
         String pkg = ri.activityInfo.packageName;
-        File dir = Store.cache("icons");
-        String prefix = pkg + "-" + Integer.toHexString(ri.activityInfo.name.hashCode()) + "-";
-        String name = prefix + Integer.toHexString((upd + "|" + size + "|" + style + "|" + ik).hashCode()) + ".png";
-        File f = new File(dir, name);
-        if (upd > 0 && f.isFile()) {
+        return pkg + "-" + Integer.toHexString(ri.activityInfo.name.hashCode()) + "-";
+    }
+
+    private File iconFile(ResolveInfo ri, int size, int style, long upd, String ik) {
+        return new File(Store.cache("icons"), iconPrefix(ri)
+            + Integer.toHexString((upd + "|" + size + "|" + style + "|" + ik).hashCode()) + ".png");
+    }
+
+    private Drawable readCachedIcon(File f, int size) {
+        if (f.isFile()) {
             try {
                 BitmapFactory.Options o = new BitmapFactory.Options();
                 o.inScaled = false;
                 Bitmap bm = BitmapFactory.decodeFile(f.getAbsolutePath(), o);
-                if (bm != null && bm.getWidth() == size) return new android.graphics.drawable.BitmapDrawable(getResources(), bm);
+                if (bm != null && bm.getWidth() == size && bm.getHeight() == size)
+                    return new android.graphics.drawable.BitmapDrawable(getResources(), bm);
             } catch (Throwable ignored) { }
         }
+        return null;
+    }
+
+    private Drawable cachedIcon(ResolveInfo ri, int size, int style, long upd, String ik) {
+        File f = iconFile(ri, size, style, upd, ik);
+        Drawable cached = upd > 0 ? readCachedIcon(f, size) : null;
+        if (cached != null) return cached;
         Drawable d = loadIcon(ri, size, style);
         if (upd > 0 && d instanceof android.graphics.drawable.BitmapDrawable) {
-            File[] old = dir.listFiles();
-            if (old != null) for (File x : old) if (x.getName().startsWith(prefix)) x.delete();
-            File tmp = new File(dir, name + ".tmp");
+            File tmp = null;
             try {
-                java.io.FileOutputStream out = new java.io.FileOutputStream(tmp);
-                try { ((android.graphics.drawable.BitmapDrawable) d).getBitmap().compress(Bitmap.CompressFormat.PNG, 100, out); } finally { out.close(); }
-                if (!tmp.renameTo(f)) tmp.delete();
-            } catch (Throwable t) { tmp.delete(); }
+                tmp = File.createTempFile(iconPrefix(ri), ".tmp", f.getParentFile());
+                boolean written;
+                try (java.io.FileOutputStream out = new java.io.FileOutputStream(tmp)) {
+                    written = ((android.graphics.drawable.BitmapDrawable) d).getBitmap().compress(Bitmap.CompressFormat.PNG, 100, out);
+                }
+                if (written && tmp.renameTo(f)) {
+                    File[] old = f.getParentFile().listFiles();
+                    String prefix = iconPrefix(ri);
+                    if (old != null) for (File x : old) {
+                        if (!x.equals(f) && x.getName().startsWith(prefix) && x.getName().endsWith(".png")) x.delete();
+                    }
+                }
+            } catch (Throwable ignored) { }
+            finally { if (tmp != null) tmp.delete(); }
         }
         return d;
     }
@@ -1274,7 +1509,13 @@ public class HomeActivity extends Activity {
      * 以前全在主线程：装了几十个应用时，回到主页 / 装卸应用都要卡一下。连着来几次时只用最后一次的结果。
      */
     void reload() {
+        if (!viewWorkAllowed()) { reloadNeeded = true; return; }
+        if (reloadNeeded && reloadQueued) return;
         final int gen = ++reloadGen;
+        final int assetsGen = iconGen;
+        reloadRunning = true;
+        reloadQueued = false;
+        reloadNeeded = false;
         final int mode = prefs.getInt("sort", 0);
         final String self = getPackageName();
         final String ik = iconKey();
@@ -1284,11 +1525,13 @@ public class HomeActivity extends Activity {
                 Ui.lowPriority();
                 final List<ResolveInfo> list = new ArrayList<ResolveInfo>();
                 final Map<String, Long> inst = new HashMap<String, Long>();
+                final Map<String, Long> updates = new HashMap<String, Long>();
                 final Map<String, String> labels = new HashMap<String, String>();
                 final Map<String, Drawable> icons = new HashMap<String, Drawable>();
                 try {
                     Intent main = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
                     for (ResolveInfo ri : pm.queryIntentActivities(main, 0)) {
+                        if (gen != reloadGen) return;
                         String pkg = ri.activityInfo.packageName;
                         if (self.equals(pkg)) continue;
                         ApplicationInfo ai = ri.activityInfo.applicationInfo;
@@ -1297,8 +1540,15 @@ public class HomeActivity extends Activity {
                         list.add(ri);
                         try { labels.put(pkg, String.valueOf(ri.loadLabel(pm))); } catch (Throwable ignored) { }
                         long upd = 0;
-                        try { android.content.pm.PackageInfo pi = pm.getPackageInfo(pkg, 0); inst.put(pkg, pi.firstInstallTime); upd = pi.lastUpdateTime; } catch (Exception ignored) { }
-                        try { icons.put(pkg, cachedIcon(ri, size, style, upd, ik)); } catch (Throwable ignored) { }
+                        try {
+                            PackageInfo pi = pm.getPackageInfo(pkg, 0);
+                            inst.put(pkg, pi.firstInstallTime);
+                            upd = pi.lastUpdateTime;
+                            updates.put(pkg, upd);
+                        } catch (Exception ignored) { }
+                        if (assetsGen == iconGen) {
+                            try { icons.put(pkg, cachedIcon(ri, size, style, upd, ik)); } catch (Throwable ignored) { }
+                        } else icons.clear();
                     }
                     final Collator zh = Collator.getInstance(Locale.CHINA);
                     Collections.sort(list, new Comparator<ResolveInfo>() {
@@ -1320,9 +1570,10 @@ public class HomeActivity extends Activity {
                 } catch (Throwable t) { android.util.Log.w("VeraHome", "reload: " + t); }
                 handler.post(new Runnable() {
                     @Override public void run() {
-                        if (gen != reloadGen || isDestroyed()) return;
+                        if (gen != reloadGen || !viewWorkAllowed()) return;
+                        reloadRunning = false;
                         // 和屏幕上的一样（同样的应用、顺序、名字，图标也是同一套设置做的）就不重画：没有平白多出的一次刷新
-                        boolean sameList = sameApps(list, labels) && ik.equals(appsIconKey);
+                        boolean sameList = sameApps(list, labels) && ik.equals(appsIconKey) && updates.equals(iconUpdates);
                         boolean same = gridRenderedAt > 0 && ik.equals(iconCacheKey) && sameList;
                         // 方块风格的页面按 appsVersion 认“应用变了没有”：只有列表 / 顺序 / 名字 / 图标设置真变了才算新版本，
                         // 不然每读一次（开机、回到前台、装卸别的应用）首页和应用页都要整页重搭一次
@@ -1330,8 +1581,16 @@ public class HomeActivity extends Activity {
                         appsIconKey = ik;
                         apps.clear(); apps.addAll(list);
                         installed.clear(); installed.putAll(inst);
+                        iconUpdates.clear(); iconUpdates.putAll(updates);
                         appLabels.clear(); appLabels.putAll(labels);
-                        if (ik.equals(iconKey())) { iconCache.clear(); iconCache.putAll(icons); iconCacheKey = ik; }
+                        if (assetsGen == iconGen && ik.equals(iconKey())) {
+                            // Keep the drawables the visible page already uses.
+                            for (Map.Entry<String, Drawable> e : icons.entrySet()) {
+                                if (!sameList || !iconCache.containsKey(e.getKey())) iconCache.put(e.getKey(), e.getValue());
+                            }
+                            iconCache.keySet().retainAll(icons.keySet());
+                            iconCacheKey = ik;
+                        }
                         appsLoadedAt = System.currentTimeMillis();
                         loadedSort = mode;
                         if (same) gridRenderedAt = appsLoadedAt; else renderGrid();
@@ -1925,6 +2184,7 @@ public class HomeActivity extends Activity {
     }
 
     private void showSettings() {
+        if (!viewWorkAllowed()) return;
         if (tab >= CATS.length || tab < -1) tab = -1;
         // 方块风格：经典设置的各类都是方块的设置页（BlocksHome 里的 S_CATS 一组）。这里的“重画设置页”就是重画当前那一页。
         if (blocks != null && Blocks.on(this)) {
@@ -1970,16 +2230,6 @@ public class HomeActivity extends Activity {
     private final View[] settingsViews = new View[CATS.length + 1];
     private final String[] settingsSigs = new String[CATS.length + 1];
 
-    private void trimClassicHidden() {
-        if (inSettings) return;
-        for (int i = 0; i < settingsViews.length; i++) {
-            View v = settingsViews[i];
-            if (v != null && v.getParent() == page) page.removeView(v);
-            settingsViews[i] = null;
-            settingsSigs[i] = null;
-        }
-    }
-
     private View settingsView(int t) {
         String sig = settingsSig();
         if (t != CAT_ABOUT && settingsViews[t + 1] != null && sig.equals(settingsSigs[t + 1])) return settingsViews[t + 1];
@@ -2024,7 +2274,7 @@ public class HomeActivity extends Activity {
             }
             // 书库页先搭好（第一页的封面这时同步解码）：第一次点“书库”和以后每次一样，只是换一棵树
             if (libOn()) {
-                if (libPage == null) { ensureLib(); libPage = new LibraryPage(HomeActivity.this); }
+                if (libPage == null) { ensureLib(); libPage = newLibraryPage(); }
                 if (libPage.root().getParent() == null) { warm(libPage.root()); handler.postDelayed(this, 300); return; }
             }
             if (Ui.ONE_CORE) { dropWarm(); return; }

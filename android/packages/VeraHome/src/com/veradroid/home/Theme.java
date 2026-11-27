@@ -60,8 +60,10 @@ final class Theme {
     /** “壁纸深浅”（偏好键 wallpaperdim，0..4 = 20% / 30% / 50% / 70% / 原图）盖的白色有多浓。 */
     private static final int[] VEIL_ALPHA = { 180, 160, 128, 77, 0 };
 
-    private static volatile Bitmap wall;   // ALPHA_8，墨量
-    private static volatile String wallKey = "";
+    private static Bitmap wall;   // ALPHA_8，墨量
+    private static String wallKey = "";
+    private static final Object wallCacheLock = new Object();
+    private static volatile int wallGen;
     private static volatile int bump;      // 应用里自己改了主题：version() 跟着变
     private static Context app;
     private static int lastW, lastH;
@@ -117,7 +119,7 @@ final class Theme {
     static synchronized Drawable wallpaper(Context c, int w, int h) {
         app = c.getApplicationContext();
         lastW = w; lastH = h;
-        Bitmap b = wallBitmap(c, w, h);
+        Bitmap b = wallBitmap(c, w, h, wallGen);
         return b == null ? null : new WallDrawable(b);
     }
 
@@ -132,27 +134,35 @@ final class Theme {
         lastW = w; lastH = h;
         File f = wallFile();
         if (f == null || w <= 0 || h <= 0) return null;
-        Bitmap b = wall; String k = wallKey;
-        if (b == null || b.isRecycled() || !keyFor(f, w, h, fitOf(c), dimOf(c)).equals(k)) return null;
-        return new WallDrawable(b);
-    }
-
-    private static synchronized Bitmap wallBitmap(Context c, int w, int h) {
-        File f = wallFile();
-        if (f == null || w <= 0 || h <= 0) { dropWall(); return null; }
         String key = keyFor(f, w, h, fitOf(c), dimOf(c));
-        if (wall != null && key.equals(wallKey)) return wall;
-        Bitmap b = readCache(key, w, h);
-        if (b == null) b = build(f, w, h, fitOf(c), dimOf(c), key);
-        if (b == null) return null;
-        dropWall();
-        wall = b; wallKey = key;
-        return wall;
+        synchronized (wallCacheLock) {
+            return wall != null && key.equals(wallKey) ? new WallDrawable(wall) : null;
+        }
     }
 
-    private static void dropWall() {
-        if (wall != null && !wall.isRecycled()) wall.recycle();
-        wall = null; wallKey = "";
+    private static synchronized Bitmap wallBitmap(Context c, int w, int h, int gen) {
+        File f = wallFile();
+        if (f == null || w <= 0 || h <= 0) return null;
+        int fit = fitOf(c), dim = dimOf(c);
+        String key = keyFor(f, w, h, fit, dim);
+        synchronized (wallCacheLock) {
+            if (wall != null && key.equals(wallKey)) return wall;
+        }
+        Bitmap b = readCache(key, w, h);
+        if (b == null) b = build(f, w, h, fit, dim, key);
+        synchronized (wallCacheLock) {
+            if (b != null && gen == wallGen) { wall = b; wallKey = key; }
+        }
+        return b;
+    }
+
+    static void trimWallpaper(boolean drop) {
+        // Decoding and disk I/O run outside this lock. Drawables may still
+        // reference old bitmaps, so their owners release them independently.
+        synchronized (wallCacheLock) {
+            wallGen++;
+            if (drop) { wall = null; wallKey = ""; }
+        }
     }
 
     /** 在后台把当前设置下的壁纸先处理好（换了图、铺法、深浅时调用）。done 在主线程跑。 */
@@ -160,10 +170,11 @@ final class Theme {
         final Context a = c.getApplicationContext();
         final int w = lastW > 0 ? lastW : a.getResources().getDisplayMetrics().widthPixels;
         final int h = lastH > 0 ? lastH : a.getResources().getDisplayMetrics().heightPixels;
+        final int gen = wallGen;
         new Thread(new Runnable() {
             @Override public void run() {
                 Ui.lowPriority();
-                try { wallBitmap(a, w, h); } catch (Throwable ignored) { }
+                try { if (gen == wallGen) wallBitmap(a, w, h, gen); } catch (Throwable ignored) { }
                 if (done != null) new android.os.Handler(android.os.Looper.getMainLooper()).post(done);
             }
         }, "wall-prepare").start();
@@ -329,6 +340,7 @@ final class Theme {
         final int w = lastW > 0 ? lastW : a.getResources().getDisplayMetrics().widthPixels;
         final int h = lastH > 0 ? lastH : a.getResources().getDisplayMetrics().heightPixels;
         final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
+        final int gen = wallGen;
         new Thread(new Runnable() {
             @Override public void run() {
                 Ui.lowPriority();
@@ -338,7 +350,7 @@ final class Theme {
                 try {
                     place("wallpaper." + ext, new FileInputStream(src), src.length());
                     touched();
-                    if (wallBitmap(a, w, h) == null) { clearWallpaper(); err = "这张图打不开"; }
+                    if (wallBitmap(a, w, h, gen) == null) { clearWallpaper(); err = "这张图打不开"; }
                 } catch (Throwable t) { err = "设置失败：" + t.getMessage(); }
                 final String e = err;
                 ui.post(new Runnable() { @Override public void run() { done.done(e); } });
@@ -350,7 +362,7 @@ final class Theme {
 
     static void clearWallpaper() {
         for (String o : WALL_NAMES) new File(DIR, o).delete();
-        synchronized (Theme.class) { dropWall(); }
+        trimWallpaper(true);
         File[] old = cacheDir().listFiles();
         if (old != null) for (File o : old) o.delete();
         touched();

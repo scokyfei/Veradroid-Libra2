@@ -194,6 +194,36 @@ static void on_usr1(int s) { (void)s; want_release = 1; }   /* give the touch sc
 static void on_usr2(int s) { (void)s; want_grab = 1; }      /* take it again */
 static long long now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL; }
 
+static int state_fd = -1, state_active;
+static unsigned char state_slots[MAXSLOT];
+
+static void input_state(int active)
+{
+    state_active = active;
+    if (state_fd < 0) return;
+    struct timespec ts;
+    /* /proc/uptime on the host uses the same suspend-inclusive clock. */
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) < 0) { ftruncate(state_fd, 0); return; }
+    long long ms = (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    char line[48];
+    int len = snprintf(line, sizeof(line), "active=%d ms=%lld\n", active, ms);
+    if (pwrite(state_fd, line, len, 0) != len || ftruncate(state_fd, len) < 0)
+        ftruncate(state_fd, 0);
+}
+
+static void input_state_contacts(void)
+{
+    int active = 0;
+    for (int i = 0; i < MAXSLOT; i++) active |= state_slots[i];
+    if (active != state_active) input_state(active);
+}
+
+static void input_state_reset(void)
+{
+    memset(state_slots, 0, sizeof(state_slots));
+    input_state(0);
+}
+
 static void logf_(const char *fmt, ...)
 {
     FILE *f = fopen(LOGF, "a");
@@ -452,6 +482,7 @@ static int cur_slot = 0, slot_ign = 0;   /* slot_ign: the driver is talking abou
 
 static void slots_reset(void)
 {
+    input_state_reset();
     memset(sl, 0, sizeof(sl));
     for (int i = 0; i < MAXSLOT; i++) { sl[i].tid = -1; sl[i].sx = sl[i].sy = -1; }
 }
@@ -469,7 +500,7 @@ static int count_active(void) { int n = 0; for (int i = 0; i < MAXSLOT; i++) n +
 #endif
 static unsigned long resync_lifts = 0, drops = 0;
 #define STALE_MS 3000
-static void handle_frame(struct input_event *fr, int n);
+static void handle_frame(struct input_event *fr, int n, int physical);
 /* after_drop: 1 = after SYN_DROPPED, 0 = a new finger lands over one believed down, 2 = the watchdog (no events for
    --stuck-ms): only what the kernel says counts, without kernel slot state nothing is lifted (a finger resting still) */
 static void resync_slots(int after_drop)
@@ -504,7 +535,10 @@ static void resync_slots(int after_drop)
         if (sl[i].active && q.v[i] < 0 && (after_drop != 0 || now - sl[i].tl >= 250)) {
             RS(EV_ABS, ABS_MT_SLOT, i); RS(EV_ABS, ABS_MT_TRACKING_ID, -1); lifted++;
         } else if (sl[i].active) left++;
+        if (after_drop == 1) state_slots[i] = q.v[i] >= 0;
+        else if (q.v[i] < 0 && (after_drop == 2 || now - sl[i].tl >= 250)) state_slots[i] = 0;
     }
+    input_state_contacts();
     if (!lifted) return;
     RS(EV_ABS, ABS_MT_SLOT, keep);          /* Android's slot pointer must be where the driver's next events expect it */
     if (src_btn_touch && !left) RS(EV_KEY, BTN_TOUCH, 0);
@@ -518,7 +552,7 @@ static void resync_slots(int after_drop)
 #endif
     resync_lifts += lifted;
     logf_("resync (%s): %d stuck finger(s) lifted, %d still down", after_drop == 1 ? "events dropped" : after_drop == 2 ? "watchdog" : "new touch", lifted, left);
-    handle_frame(fr, n);
+    handle_frame(fr, n, 0);
     cur_slot = keep;
 }
 /* does this frame put a genuinely NEW finger down while another stale finger is still believed down?
@@ -1217,16 +1251,17 @@ static int pending_moved(void)
     return abs(s->x - s->sx) > thr || abs(s->y - s->sy) > thr;
 }
 
-static void handle_frame(struct input_event *fr, int n)
+static void handle_frame(struct input_event *fr, int n, int physical)
 {
     /* update state from the frame's events */
-    int down_edge = 0;
+    int contact_event = 0;
     for (int i = 0; i < n; i++) {
         struct input_event *e = &fr[i];
         if (e->type == EV_ABS) {
             if (e->code == ABS_MT_SLOT) { slot_ign = !(e->value >= 0 && e->value < MAXSLOT); if (!slot_ign) cur_slot = e->value; }
             else if (slot_ign) continue;   /* a slot we do not track: Android still gets the events, the gestures ignore it */
             else if ((sl[cur_slot].tl = now_ms()), e->code == ABS_MT_TRACKING_ID) {
+                if (physical) { state_slots[cur_slot] = e->value >= 0; contact_event = 1; }
                 if (e->value >= 0) {
                     /* Some drivers (e.g. Kobo Libra 2 Elan Touchscreen) repeat the same non-negative
                        ABS_MT_TRACKING_ID on every move frame. Only reset the contact start point when
@@ -1246,7 +1281,7 @@ static void handle_frame(struct input_event *fr, int n)
         }
     }
     int active = count_active();
-    (void)down_edge;
+    if (contact_event) input_state_contacts();
     static int prev_any = 0;
     if (active && !prev_any) {        /* first finger down: boost before anything else (the gconf may switch it off) */
         idle_thaw();                  /* the container first: the frame below goes to its input reader */
@@ -1737,7 +1772,7 @@ static long long wd_last = 0;
 static void stuck_watchdog(void)
 {
     if (STUCK_MS <= 0 || paused) return;
-    if (!out_any() && !count_active()) return;
+    if (!out_any() && !count_active() && !state_active) return;
     long long now = now_ms();
     if (now - last_hw_ms < STUCK_MS || now - wd_last < STUCK_MS) return;
     wd_last = now;
@@ -1763,7 +1798,7 @@ static void inj_move(int x, int y)
     mkev(&fr[n++], EV_ABS, ABS_MT_POSITION_Y, y);
     mkev(&fr[n++], EV_SYN, SYN_REPORT, 0);
     rot_frame(fr, n);
-    handle_frame(fr, n);
+    handle_frame(fr, n, 0);
 }
 static void inj_frame(int tid, int x, int y)
 {
@@ -1775,7 +1810,7 @@ static void inj_frame(int tid, int x, int y)
     mkev(&fr[n++], EV_KEY, BTN_TOUCH, tid >= 0 ? 1 : 0);
     mkev(&fr[n++], EV_SYN, SYN_REPORT, 0);
     rot_frame(fr, n);
-    handle_frame(fr, n);
+    handle_frame(fr, n, 0);
 }
 static void gyro_report(int deg, int raw);
 static void handle_page_key(int code);
@@ -1837,6 +1872,7 @@ static void tap_read(void)
         ssize_t n = read(tapfd, &ev, sizeof(ev));
         if (n == (ssize_t)sizeof(ev)) {
             if (ev.type != EV_KEY || ev.value != 1) continue;
+            input_state(state_active);
             gconf_load();
             if (paused || !G_TAP || (FLAGF && access(FLAGF, F_OK) == 0)) { logf_("tap key %d ignored", ev.code); continue; }
             logf_("bezel tap (key %d) -> key %d", ev.code, G_TAP_KEY);
@@ -1954,6 +1990,7 @@ static void keydev_read(void)
     for (;;) {
         ssize_t n = read(keyfd, &ev, sizeof(ev));
         if (n == (ssize_t)sizeof(ev)) {
+            if (ev.type == EV_KEY && ev.value == 1) input_state(state_active);
             if (paused) continue;
             if (ev.type == EV_MSC && ev.code == MSC_RAW) {
                 int deg = -1;
@@ -2025,6 +2062,7 @@ static void keydev_read(void)
 
 int main(int argc, char **argv)
 {
+    const char *state_path = NULL;
     const char *dev = NULL;
     int pos = 0;
     for (int i = 1; i < argc; i++) {
@@ -2065,6 +2103,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--idle-freezer") && i + 1 < argc) IDLE_FZ = argv[++i];
         else if (!strcmp(argv[i], "--slirp-pid") && i + 1 < argc) SLIRP_PID = argv[++i];
         else if (!strcmp(argv[i], "--touch-stamp") && i + 1 < argc) TOUCH_STAMP = argv[++i];
+        else if (!strcmp(argv[i], "--state") && i + 1 < argc) state_path = argv[++i];
         else if (!strcmp(argv[i], "--cpufreq") && i + 1 < argc) {   /* cpufreq dir of the CPU(s) to boost, e.g. /sys/devices/system/cpu/cpu0/cpufreq */
             const char *d = argv[++i];
             snprintf(CPUFREQ_MIN, sizeof(CPUFREQ_MIN), "%s/scaling_min_freq", d);
@@ -2117,6 +2156,10 @@ int main(int argc, char **argv)
         keyfd = open(KEYDEV, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (keyfd < 0) fprintf(stderr, "keydev %s: %s\n", KEYDEV, strerror(errno));
         else if (ioctl(keyfd, EVIOCGRAB, 1) < 0) perror("EVIOCGRAB keydev");
+    }
+    if (state_path) {
+        state_fd = open(state_path, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+        if (state_fd < 0) logf_("input state: %s (%s)", state_path, strerror(errno));
     }
     slots_reset();
     {
@@ -2289,7 +2332,7 @@ int main(int argc, char **argv)
         if (n < (ssize_t)sizeof(rb[0])) { if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue; break; }
         last_hw_ms = now_ms();
         if (paused || is_sleeping()) {
-            if (count_active() || out_any()) {
+            if (count_active() || out_any() || state_active) {
                 release_android(1, "sleeping");
                 slots_reset();
                 memset(as_, 0, sizeof(as_));
@@ -2304,6 +2347,7 @@ int main(int argc, char **argv)
             if (e.type == EV_SYN && e.code == SYN_DROPPED) {
                 /* the kernel lost events: throw away the partial frame and everything up to the next SYN_REPORT,
                    then take the finger state from the kernel (evdev's documented recovery) */
+                input_state_reset();
                 nf = 0; dropping = 1; drops++;
                 continue;
             }
@@ -2327,11 +2371,11 @@ int main(int argc, char **argv)
                         if (frame[k].type == EV_ABS && frame[k].code == ABS_MT_SLOT && frame[k].value >= 0 && frame[k].value < MAXSLOT) hw_slot = frame[k].value;
                     if (new_touch_over_active(frame, nf)) resync_slots(0);
                     rot_frame(frame, nf);
-                    handle_frame(frame, nf);
+                    handle_frame(frame, nf, 1);
                 } else {
                     static struct input_event conv[MAXEV];
                     int nc = normalize_frame(frame, nf, conv, MAXEV);
-                    if (nc) { rot_frame(conv, nc); handle_frame(conv, nc); }
+                    if (nc) { rot_frame(conv, nc); handle_frame(conv, nc, 1); }
                 }
                 nf = 0;
             } else if (!dropping && nf < MAXEV - 1) frame[nf++] = e;
@@ -2345,6 +2389,7 @@ int main(int argc, char **argv)
     if (keyfd >= 0) ioctl(keyfd, EVIOCGRAB, 0);
     ioctl(ufd, UI_DEV_DESTROY);
     if (kfd >= 0) ioctl(kfd, UI_DEV_DESTROY);
+    if (state_fd >= 0) { ftruncate(state_fd, 0); close(state_fd); }
     logf_("boost: %lu times, scroll hints: %lu, idle thaws: %lu, compacted: %lu, dz_taps: %lu, dz_drops: %lu", n_boost, n_scroll, n_thaw, n_compact, n_dz_taps, n_dz_drops);
     logf_("stuck contacts: %lu lifted in Android, %lu tracking id changes, %lu watchdog checks, %lu resets", n_released, n_tidchg, n_wd, n_reset);
     logf_("stopped, forwarded %lu events, %lu drops, %lu stuck fingers lifted, %lu BTN_TOUCH fixed, %lu pressure fixed", fwd_count, drops, resync_lifts, btn_fixes, pres_fixes);

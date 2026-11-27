@@ -26,6 +26,150 @@ _bgnice_tid_nice() {
     _bn_nice=$1
 }
 
+# The command listener owns this state. Its FIFO read only has a timeout while
+# confirming a foreground notification or waiting on a trim candidate.
+_bgtrim_clock() {
+    local up whole fraction
+    read -r up _ < /proc/uptime || return 1
+    whole=${up%%.*}; fraction=${up#*.}
+    case "$whole" in ''|*[!0-9]*) return 1 ;; esac
+    case "$fraction" in [0-9][0-9]) ;; *) return 1 ;; esac
+    _bgtrim_now=$((whole * 1000 + (1$fraction - 100) * 10))
+}
+
+_bgtrim_package() {
+    case "$1" in
+        com.veradroid.home|com.veradroid.ime|android|com.android.*|com.google.android.gms*) return 1 ;;
+        ''|*[!A-Za-z0-9_.]*|.*|*.|*..*|[!A-Za-z]*|*.[!A-Za-z]*) return 1 ;;
+        *.*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+_bgtrim_third_party() {
+    # PackageManager's active record must be a data APK without SYSTEM or
+    # UPDATED_SYSTEM_APP flags. Ignore the separate updated-package records.
+    awk -v pkg="$1" '
+        $1 == "<package" {
+            name = path = flags = status = ""
+            for (i = 2; i <= NF; i++) {
+                split($i, attr, "\"")
+                if (attr[1] == "name=") name = attr[2]
+                if (attr[1] == "codePath=") path = attr[2]
+                if (attr[1] == "publicFlags=") flags = attr[2]
+                if (attr[1] == "installStatus=") status = attr[2]
+            }
+            if (name == pkg && status != "false" && path ~ /^\/data\/app\// && flags ~ /^-?[0-9]+$/ &&
+                    flags % 2 == 0 && int((flags % 256 + 256) % 256 / 128) == 0) found = 1
+        }
+        END { exit !found }
+    ' "$SYS/data/system/packages.xml" 2>/dev/null
+}
+
+_bgtrim_quiet() {
+    local active stamp extra
+    [ ! -f "$W/frozen" ] && [ ! -f "$W/saver_frozen" ] && [ ! -f "$W/sleeping" ] || return 1
+    [ -e "$W/input.state" ] || [ -L "$W/input.state" ] || return 0
+    [ -f "$W/input.state" ] || return 1
+    { read -r active stamp extra < "$W/input.state"; } 2>/dev/null || return 1
+    [ "$active" = active=0 ] && [ -z "$extra" ] || return 1
+    case "$stamp" in ms=*) stamp=${stamp#ms=} ;; *) return 1 ;; esac
+    case "$stamp" in ''|*[!0-9]*|0[0-9]*) return 1 ;; esac
+    [ "$stamp" -le "$((_bgtrim_now - 2000))" ] 2>/dev/null
+}
+
+_bgtrim_demoted() {
+    local pid proc prefix length adj found
+    # pidof can also match comm or the executable name. Verify the exact
+    # NUL-terminated argv[0] as bytes since this ash read skips NUL.
+    prefix=$(printf '%s\000' "$1" | od -An -tx1 -v)
+    length=$((${#1} + 1))
+    found=
+    for pid in $(pidof "$1" 2>/dev/null); do
+        proc=/proc/$pid
+        [ "$(head -c "$length" "$proc/cmdline" 2>/dev/null | od -An -tx1 -v)" = "$prefix" ] || continue
+        [ -z "$found" ] || return 1
+        { read -r adj < "$proc/oom_score_adj"; } 2>/dev/null || return 1
+        case "$adj" in ''|*[!0-9]*) return 1 ;; esac
+        [ "$adj" -ge 500 ] 2>/dev/null || return 1
+        found=$proc
+    done
+    [ -n "$found" ] &&
+        [ "$(head -c "$length" "$found/cmdline" 2>/dev/null | od -An -tx1 -v)" = "$prefix" ]
+}
+
+_bgtrim_worker() {
+    vd_timeout_init
+    [ "$VD_TMO_STYLE" != none ] || return 0
+    # timeout needs an executable. Load the existing adb_sh wrapper in its
+    # own session so a BusyBox timeout also stops adb_sh's child processes.
+    if vd_timeout 6 env VD="$VD" SYS="$SYS" setsid sh -c '
+        trap "trap \"\" TERM; kill -TERM 0; exit 124" TERM
+        . "$VD/boot/lib/common.sh"
+        . "$VD/boot/lib/afterboot.sh"
+        . "$VD/boot/lib/bgnice.sh"
+        _bgtrim_third_party "$1" || exit 1
+        _bgtrim_demoted "$1" || exit 1
+        { IFS= read -r current < "$X/fg"; } 2>/dev/null && [ "$current" = "$2" ] && [ "$current" != "$1" ] || exit 1
+        _bgtrim_clock && _bgtrim_quiet || exit 1
+        (
+            _out=$(adb_sh "am send-trim-memory $1 COMPLETE" 2>&1) || exit 1
+            case "$_out" in *Error:*|*Exception*) exit 1 ;; esac
+        ) &
+        wait "$!"
+    ' sh "$1" "$2" >/dev/null 2>&1; then
+        t "bgtrim: trimmed $1"
+    fi
+}
+
+bgnice_fg_watch() {
+    _bgtrim_clock || return 0
+    _bgtrim_watch_until=$((_bgtrim_now + 10000))
+    # fg commands can precede launch or the atomic fg file update.
+    case "$1" in home) _bgtrim_expected=com.veradroid.home ;; *) _bgtrim_expected=$1 ;; esac
+}
+
+bgnice_trim_tick() {
+    [ -n "${_bgtrim_watch_until:-}${_bgtrim_pending:-}" ] || return 0
+    local current previous pending last
+    _bgtrim_clock || return 0
+    if [ "$_bgtrim_now" -ge "${_bgtrim_watch_until:-0}" ]; then
+        _bgtrim_watch_until= _bgtrim_expected=
+    fi
+    if ! { IFS= read -r current < "$X/fg"; } 2>/dev/null || [ -z "$current" ]; then
+        _bgtrim_pending= _bgtrim_fg=
+        return 0
+    fi
+    [ "$current" != "${_bgtrim_expected:-}" ] || _bgtrim_expected=
+    if [ "$current" != "${_bgtrim_fg:-}" ]; then
+        previous=${_bgtrim_fg:-}
+        pending=${_bgtrim_pending:-}
+        _bgtrim_fg=$current _bgtrim_since=$_bgtrim_now _bgtrim_pending=
+        if [ "$current" != "$pending" ] && _bgtrim_package "$previous" && _bgtrim_third_party "$previous"; then
+            _bgtrim_pending=$previous
+        fi
+    fi
+    pending=${_bgtrim_pending:-}
+    [ -n "$pending" ] || return 0
+    if [ "$((_bgtrim_now - _bgtrim_since))" -ge 15000 ]; then _bgtrim_pending=; return 0; fi
+    [ -z "${_bgtrim_expected:-}" ] && [ "$((_bgtrim_now - _bgtrim_since))" -ge 2000 ] || return 0
+    _bgtrim_quiet || return 0
+    alive "$W/bgtrim.pid" && return 0
+    { read -r last < "$W/bgtrim/$pending"; } 2>/dev/null || last=
+    case "$last" in
+        ''|*[!0-9]*) ;;
+        *) [ "$((_bgtrim_now - last))" -ge 15000 ] || { _bgtrim_pending=; return 0; } ;;
+    esac
+    # AMS may still be demoting the process. Keep the candidate until it
+    # qualifies or expires, without spawning a worker just to retry.
+    _bgtrim_demoted "$pending" || return 0
+    [ -d "$W/bgtrim" ] || mkdir -p "$W/bgtrim" || return 0
+    printf '%s\n' "$_bgtrim_now" > "$W/bgtrim/$pending" || return 0
+    _bgtrim_pending=
+    _bgtrim_worker "$pending" "$current" 3<&- </dev/null >>"$LOG" 2>&1 &
+    printf '%s\n' "$!" > "$W/bgtrim.pid"
+}
+
 bgnice_tick() {
     { read -r _bn_now _ < /proc/uptime; } 2>/dev/null || _bn_now=0
     _bn_now=${_bn_now%%.*}

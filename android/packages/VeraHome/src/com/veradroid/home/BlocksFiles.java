@@ -150,8 +150,12 @@ final class BlocksFiles {
         perPage = 0;
         pbox.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
             @Override public void onLayoutChange(View v, int l, int t, int r, int b, int ol, int ot, int or, int ob) {
+                if (list == null || list.getParent() != v || !a.viewWorkAllowed()) return;
                 int np = Math.max(3, (b - t - dp(12) - Blocks.shade(a)) / rowH());
-                if (np != perPage && b - t > 0) { perPage = np; v.post(new Runnable() { @Override public void run() { render(); } }); }
+                if (np != perPage && b - t > 0) {
+                    perPage = np;
+                    v.post(new Runnable() { @Override public void run() { if (list != null && list.getParent() == v) render(); } });
+                }
             }
         });
         return pg;
@@ -187,7 +191,7 @@ final class BlocksFiles {
     }
 
     private void render() {
-        if (list == null || perPage <= 0) return;
+        if (!a.viewWorkAllowed() || list == null || perPage <= 0) return;
         List<Item> items = filtered(items());
         if (actionCount != null) {
             String ac = "已选 " + picked.size() + " 个";
@@ -196,7 +200,7 @@ final class BlocksFiles {
             if (actionBar.getVisibility() != av) actionBar.setVisibility(av);
         }
         int pages = Math.max(1, (items.size() + perPage - 1) / perPage);
-        if (page >= pages) page = pages - 1;
+        if (page >= pages && !loading()) page = pages - 1;
         list.removeAllViews();
         int from = page * perPage, to = Math.min(items.size(), from + perPage);
         for (int i = from; i < to; i++) {
@@ -209,7 +213,7 @@ final class BlocksFiles {
         if (!p.contentEquals(pathText.getText())) pathText.setText(p);
         String c = items.size() + " 项";
         if (!c.contentEquals(countText.getText())) countText.setText(c);
-        pager.set(page + 1, pages);
+        pager.set(Math.min(page + 1, pages), pages);
     }
 
     private static boolean isSlowDir(String p) {
@@ -615,6 +619,13 @@ final class BlocksFiles {
         listing.clear();
         images = null;
         findingImages = false;
+    }
+
+    void dropView() {
+        list = actionBar = null;
+        actionCount = pathText = countText = capText = null;
+        pager = null;
+        segBar = null;
     }
 
     private void viewImage(final File f) {
