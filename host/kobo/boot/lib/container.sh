@@ -310,6 +310,110 @@ rgb565_mount() {
     return 0
 }
 
+# Skip audioserver when Kobo has no active Bluetooth A2DP audio (VD_AUDIO=auto|1|0):
+# Kobo Libra 2 has no speaker or headphone jack; audio is only used over BlueALSA A2DP.
+# Patches exact Thumb-2 service-getter prologues in libmedia.so, libsoundtrigger.so, and libradio.so
+# so AudioService / SoundTrigger / Radio return immediately instead of spinning in getService() loops.
+# Fail-safe: $X/noaudio is created ONLY after all 3 patched libs are bind-mounted and verified; if
+# anything mismatches or fails, $X/noaudio is absent and slim.sh's vd_audio starts audioserver normally.
+NOAUDIO_MEDIA_LIB=system/lib/libmedia.so
+NOAUDIO_AF_OFF=410716;  NOAUDIO_AF_OLD=2de9f04f8bb0064685488649;  NOAUDIO_AF_NEW=00210160704700bf00bf00bf
+NOAUDIO_AP_OFF=417848;  NOAUDIO_AP_OLD=2de9f04f8bb0054680488149;  NOAUDIO_AP_NEW=00210160704700bf00bf00bf
+NOAUDIO_CHK_OFF=411916; NOAUDIO_CHK_OLD=70b584b01c48784400680068; NOAUDIO_CHK_NEW=0020704700bf00bf00bf00bf
+NOAUDIO_ST_LIB=system/lib/libsoundtrigger.so
+NOAUDIO_ST_OFF=26208;   NOAUDIO_ST_OLD=2de9f04f89b004466f487844;  NOAUDIO_ST_NEW=00210160704700bf00bf00bf
+NOAUDIO_RAD_LIB=system/lib/libradio.so
+NOAUDIO_RAD_OFF=25028;  NOAUDIO_RAD_OLD=2de9f04f89b004466f487844; NOAUDIO_RAD_NEW=00210160704700bf00bf00bf
+
+noaudio_want() {
+    [ "${SLIM:-1}" = 1 ] || return 1
+    case "${VD_AUDIO:-auto}" in
+        0) return 0 ;;
+        1) return 1 ;;
+    esac
+    # VD_AUDIO=auto: keep audioserver if Bluetooth is enabled or an A2DP sink is paired
+    [ "$(cat "$SYS/bt.enabled" 2>/dev/null)" = 1 ] && return 1
+    type bt_has_a2dp_paired >/dev/null 2>&1 && bt_has_a2dp_paired && return 1
+    return 0
+}
+noaudio_prepare() {
+    rm -rf "$W/noaudio" "$X/noaudio"
+    noaudio_want || return 0
+    na_m=$R/$NOAUDIO_MEDIA_LIB; na_s=$R/$NOAUDIO_ST_LIB; na_r=$R/$NOAUDIO_RAD_LIB
+    [ -f "$na_m" ] && [ -f "$na_s" ] && [ -f "$na_r" ] || return 0
+    if grep -q '/dev/kfb/noaudio' "$na_m" 2>/dev/null; then
+        touch "$X/noaudio" 2>/dev/null && chmod 644 "$X/noaudio" 2>/dev/null || true
+        t "noaudio: native libmedia /dev/kfb/noaudio enabled (audioserver skipped)"
+        return 0
+    fi
+    [ "$(alarmfix_hex "$na_m" $NOAUDIO_AF_OFF 12)" = $NOAUDIO_AF_OLD ] &&
+    [ "$(alarmfix_hex "$na_m" $NOAUDIO_AP_OFF 12)" = $NOAUDIO_AP_OLD ] &&
+    [ "$(alarmfix_hex "$na_m" $NOAUDIO_CHK_OFF 12)" = $NOAUDIO_CHK_OLD ] &&
+    [ "$(alarmfix_hex "$na_s" $NOAUDIO_ST_OFF 12)" = $NOAUDIO_ST_OLD ] &&
+    [ "$(alarmfix_hex "$na_r" $NOAUDIO_RAD_OFF 12)" = $NOAUDIO_RAD_OLD ] || return 0
+    mkdir -p "$W/noaudio" &&
+        cp "$na_m" "$W/noaudio/libmedia.so" &&
+        cp "$na_s" "$W/noaudio/libsoundtrigger.so" &&
+        cp "$na_r" "$W/noaudio/libradio.so" || { rm -rf "$W/noaudio"; return 0; }
+    alarmfix_put "$W/noaudio/libmedia.so" $NOAUDIO_AF_OFF $NOAUDIO_AF_NEW
+    alarmfix_put "$W/noaudio/libmedia.so" $NOAUDIO_AP_OFF $NOAUDIO_AP_NEW
+    alarmfix_put "$W/noaudio/libmedia.so" $NOAUDIO_CHK_OFF $NOAUDIO_CHK_NEW
+    alarmfix_put "$W/noaudio/libsoundtrigger.so" $NOAUDIO_ST_OFF $NOAUDIO_ST_NEW
+    alarmfix_put "$W/noaudio/libradio.so" $NOAUDIO_RAD_OFF $NOAUDIO_RAD_NEW
+    if [ "$(alarmfix_hex "$W/noaudio/libmedia.so" $NOAUDIO_AF_OFF 12)" = $NOAUDIO_AF_NEW ] &&
+       [ "$(alarmfix_hex "$W/noaudio/libmedia.so" $NOAUDIO_AP_OFF 12)" = $NOAUDIO_AP_NEW ] &&
+       [ "$(alarmfix_hex "$W/noaudio/libmedia.so" $NOAUDIO_CHK_OFF 12)" = $NOAUDIO_CHK_NEW ] &&
+       [ "$(alarmfix_hex "$W/noaudio/libsoundtrigger.so" $NOAUDIO_ST_OFF 12)" = $NOAUDIO_ST_NEW ] &&
+       [ "$(alarmfix_hex "$W/noaudio/libradio.so" $NOAUDIO_RAD_OFF 12)" = $NOAUDIO_RAD_NEW ] &&
+       [ "$(wc -c < "$W/noaudio/libmedia.so")" = "$(wc -c < "$na_m")" ] &&
+       [ "$(wc -c < "$W/noaudio/libsoundtrigger.so")" = "$(wc -c < "$na_s")" ] &&
+       [ "$(wc -c < "$W/noaudio/libradio.so")" = "$(wc -c < "$na_r")" ]; then
+        chmod 644 "$W/noaudio/libmedia.so" "$W/noaudio/libsoundtrigger.so" "$W/noaudio/libradio.so"
+        t "noaudio: patched libmedia/libsoundtrigger/libradio (audioserver skipped, VD_AUDIO=${VD_AUDIO:-auto})"
+    else
+        rm -rf "$W/noaudio" "$X/noaudio"
+        t "noaudio: patching copy failed, keeping audioserver"
+    fi
+    return 0
+}
+noaudio_mount() {
+    [ -s "$W/noaudio/libmedia.so" ] && [ -s "$W/noaudio/libsoundtrigger.so" ] && [ -s "$W/noaudio/libradio.so" ] || return 0
+    mkdir -p "$R/dev/vdlib" &&
+        cp "$W/noaudio/libmedia.so" "$R/dev/vdlib/libmedia.so" &&
+        cp "$W/noaudio/libsoundtrigger.so" "$R/dev/vdlib/libsoundtrigger.so" &&
+        cp "$W/noaudio/libradio.so" "$R/dev/vdlib/libradio.so" &&
+        chmod 644 "$R/dev/vdlib/libmedia.so" "$R/dev/vdlib/libsoundtrigger.so" "$R/dev/vdlib/libradio.so" &&
+        mount --bind "$R/dev/vdlib/libmedia.so" "$R/$NOAUDIO_MEDIA_LIB" &&
+        mount --bind "$R/dev/vdlib/libsoundtrigger.so" "$R/$NOAUDIO_ST_LIB" &&
+        mount --bind "$R/dev/vdlib/libradio.so" "$R/$NOAUDIO_RAD_LIB"
+    if [ "$(alarmfix_hex "$R/$NOAUDIO_MEDIA_LIB" $NOAUDIO_AF_OFF 12)" = $NOAUDIO_AF_NEW ] &&
+       [ "$(alarmfix_hex "$R/$NOAUDIO_MEDIA_LIB" $NOAUDIO_AP_OFF 12)" = $NOAUDIO_AP_NEW ] &&
+       [ "$(alarmfix_hex "$R/$NOAUDIO_MEDIA_LIB" $NOAUDIO_CHK_OFF 12)" = $NOAUDIO_CHK_NEW ] &&
+       [ "$(alarmfix_hex "$R/$NOAUDIO_ST_LIB" $NOAUDIO_ST_OFF 12)" = $NOAUDIO_ST_NEW ] &&
+       [ "$(alarmfix_hex "$R/$NOAUDIO_RAD_LIB" $NOAUDIO_RAD_OFF 12)" = $NOAUDIO_RAD_NEW ]; then
+        touch "$X/noaudio" 2>/dev/null && chmod 644 "$X/noaudio" 2>/dev/null || true
+        return 0
+    fi
+    umount "$R/$NOAUDIO_RAD_LIB" 2>/dev/null || true
+    umount "$R/$NOAUDIO_ST_LIB" 2>/dev/null || true
+    umount "$R/$NOAUDIO_MEDIA_LIB" 2>/dev/null || true
+    rm -f "$R/dev/vdlib/libmedia.so" "$R/dev/vdlib/libsoundtrigger.so" "$R/dev/vdlib/libradio.so" "$X/noaudio"
+    echo "veradroid: noaudio patch not mounted, keeping audioserver" >&2
+    return 0
+}
+
+# Slim Zygote preloaded-classes (drops 267 telephony/NFC/camera/print/SIP/HDMI/OpenGL classes).
+preloaded_slim_mount() {
+    [ "${SLIM:-1}" = 1 ] && [ "${SLIM_PRELOAD:-1}" != 0 ] || return 0
+    [ -s "$VD/boot/preloaded-classes-slim" ] && [ -f "$R/system/etc/preloaded-classes" ] || return 0
+    mkdir -p "$R/dev/vdlib" && cp "$VD/boot/preloaded-classes-slim" "$R/dev/vdlib/preloaded-classes" &&
+        chmod 644 "$R/dev/vdlib/preloaded-classes" &&
+        mount --bind "$R/dev/vdlib/preloaded-classes" "$R/system/etc/preloaded-classes" 2>/dev/null || {
+        rm -f "$R/dev/vdlib/preloaded-classes"
+    }
+    return 0
+}
+
 # Drop CAP_BLOCK_SUSPEND and CAP_WAKE_ALARM from healthd so it cannot arm 10-min CLOCK_BOOTTIME_ALARM
 # wakeups or hold EPOLLWAKEUP wakeup sources while frozen. NOCAP_FIX=0 disables.
 nocap_mount() {
@@ -408,6 +512,7 @@ container_start() {
     alarmfix_prepare
     onepage_prepare
     rgb565_prepare
+    noaudio_prepare
     sysfont_prepare
     type skia_opt_sync >/dev/null 2>&1 && skia_opt_sync
     fstrim_defuse
@@ -573,7 +678,9 @@ run_in_ns() {
     alarmfix_mount
     onepage_mount
     rgb565_mount
+    noaudio_mount
     nocap_mount
+    preloaded_slim_mount
 
     # Switch WeRead WRBook & WRReader SQLite DBs to WAL mode and run periodic offline checkpoint
     # using Android's built-in /system/xbin/sqlite3 (no KOReader dependency).

@@ -81,6 +81,7 @@ settings_defaults() {
     KEY_LONG_MS=500
     USB_MTP=1
     BT_BRIDGE=auto
+    VD_AUDIO=auto
     BT_PT_MAP=volume
     BT_PT_SWAP=0
     WIFI_PS=auto

@@ -54,6 +54,19 @@ service bootanim /system/bin/true
     group graphics
     disabled
     oneshot
+
+service audioserver /system/bin/audioserver
+    class main
+    user audioserver
+    group audio camera drmrpc inet media mediadrm net_bt net_bt_admin net_bw_acct
+    ioprio rt 4
+    writepid /dev/cpuset/foreground/tasks /dev/stune/foreground/tasks
+    disabled
+
+service vd_audio /system/bin/sh -c "[ -e /dev/kfb/noaudio ] || start audioserver"
+    class main
+    user root
+    oneshot
 RC
     if [ ! -f "$VD/debugboot" ]; then
         cat <<'RC_DBG'

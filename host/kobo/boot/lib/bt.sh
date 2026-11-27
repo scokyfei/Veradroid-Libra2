@@ -102,7 +102,11 @@ bt_audio_start() { # $1 = MAC, $2 = display name
         rm -f "$W/bt-audio.pid" "$X/audio.active"
     ) </dev/null >>"$W/bt-audio.log" 2>&1 &
     echo $! > "$W/bt-audio.pid"
-    t "bt: A2DP audio bridge active for ${name:-$mac} ($mac)"
+    if [ -e "$X/noaudio" ]; then
+        t "bt: A2DP connected for ${name:-$mac} ($mac) while audioserver is disabled; restart VeraDroid to enable BT audio"
+    else
+        t "bt: A2DP audio bridge active for ${name:-$mac} ($mac)"
+    fi
 }
 
 # True if any paired device advertises A2DP Audio Sink (UUID 0000110b). Zero D-Bus forks.
