@@ -43,6 +43,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.FileReader;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
@@ -58,6 +59,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.FutureTask;
 
 public final class KoboWeReadOpt {
     private static final String TAG = "KoboWeRead";
@@ -673,9 +676,11 @@ public final class KoboWeReadOpt {
     /* ---------------------------------------------------------------------- */
     private static final class SegDictRelease implements Runnable {
         private static final String SERVICE = "com.tencent.weread.reader.segment.aidl.SegmentService";
+        private enum DictionaryState { MISSING, BUSY, IDLE, RELEASED }
         private static volatile boolean segBusy;
         private final Application app;
-        private Field singleton, services, loaded, loading, segmenting;
+        private final Handler main = new Handler(Looper.getMainLooper());
+        private Field singleton, services, loading, segmenting;
         private Object lastService;
 
         private SegDictRelease(Application app) {
@@ -712,27 +717,39 @@ public final class KoboWeReadOpt {
             return null;
         }
 
-        private boolean busy(Object service, boolean includeLoaded) throws Exception {
+        private boolean busy(Object service) throws Exception {
             if (service == null) return false;
             if (segmenting == null) {
                 Class<?> c = service.getClass();
                 segmenting = findField(c, "segmentingSet");
                 loading = findField(c, "loadingSet");
-                loaded = findField(c, "segmentLoadedMap");
             }
-            if (!((Collection<?>) segmenting.get(service)).isEmpty()
-                    || !((Collection<?>) loading.get(service)).isEmpty()) {
-                return true;
-            }
-            return includeLoaded && !((Map<?, ?>) loaded.get(service)).isEmpty();
+            return !((Collection<?>) segmenting.get(service)).isEmpty()
+                    || !((Collection<?>) loading.get(service)).isEmpty();
         }
 
         private boolean idle() throws Exception {
             Object s = currentService();
             if (s != null) lastService = s;
-            segBusy = busy(s != null ? s : lastService, false);
-            if (segBusy) return false;
-            return s == null || !busy(s, true);
+            segBusy = busy(s != null ? s : lastService);
+            return s == null && !segBusy;
+        }
+
+        private DictionaryState checkDictionary(final boolean mayRelease) throws Exception {
+            // Serialize with service creation/destruction on ActivityThread. The
+            // dictionary is used from worker threads while the service is live.
+            FutureTask<DictionaryState> check = new FutureTask<DictionaryState>(new Callable<DictionaryState>() {
+                @Override public DictionaryState call() throws Exception {
+                    boolean serviceIdle = idle();
+                    if (singleton.get(null) == null) return DictionaryState.MISSING;
+                    if (!serviceIdle) return DictionaryState.BUSY;
+                    if (!mayRelease) return DictionaryState.IDLE;
+                    singleton.set(null, null);
+                    lastService = null;
+                    return DictionaryState.RELEASED;
+                }
+            });
+            return main.post(check) ? check.get() : DictionaryState.BUSY;
         }
 
         public void run() {
@@ -743,30 +760,19 @@ public final class KoboWeReadOpt {
             while (failures < 5) {
                 try {
                     Thread.sleep(5000);
-                    boolean serviceIdle = idle();
                     if (singleton == null) {
                         ClassLoader cl = app.getClassLoader();
                         singleton = findField(Class.forName("moai.ik.dic.Dictionary", false, cl), "singleton");
                         Log.i(TAG, "SEG_DICT field_found");
                     }
-                    Object dict = singleton.get(null);
-                    if (dict != null && !wasLoaded) {
+                    DictionaryState state = checkDictionary(idleChecks >= 5 && !recentlyTouched(6000));
+                    boolean loaded = state == DictionaryState.BUSY || state == DictionaryState.IDLE;
+                    if (loaded && !wasLoaded) {
                         Log.i(TAG, "SEG_DICT loaded heap_kb=" + heapKb() + " rss_kb=" + readSelfRssKb());
                     }
-                    wasLoaded = (dict != null);
-                    if (dict == null) { idleChecks = 0; continue; }
-                    idleChecks = serviceIdle ? idleChecks + 1 : 0;
-                    if (idleChecks < 6 || recentlyTouched(6000)) continue;
-                    singleton.set(null, null);
-                    if (!idle()) {
-                        singleton.set(null, dict);
-                        idleChecks = 0;
-                        Log.i(TAG, "SEG_DICT kept busy");
-                        continue;
-                    }
-                    dict = null;
-                    wasLoaded = false;
-                    idleChecks = 0;
+                    wasLoaded = loaded;
+                    idleChecks = state == DictionaryState.IDLE ? Math.min(idleChecks + 1, 5) : 0;
+                    if (state != DictionaryState.RELEASED) continue;
                     long before = heapKb();
                     int rss = readSelfRssKb();
                     Class<?> vm = Class.forName("dalvik.system.VMRuntime");
@@ -1139,7 +1145,7 @@ public final class KoboWeReadOpt {
         private Method pageContainer, firstCharPos, charChapter, charPosition;
         private Method checkTypeSetting, canReTypeSetting, visibleRealChapter, needTypeSetting, chapters, chapterUid;
         private Field cursorField, preloadSetField, retypingField;
-        private Object fragment;
+        private WeakReference<Object> fragment;
         private long fragmentSince, pendingSince, movedAt, pageAt;
         private final Set<Integer> tried = new HashSet<Integer>();
         private final Set<Integer> prepared = new HashSet<Integer>();
@@ -1154,10 +1160,23 @@ public final class KoboWeReadOpt {
             h.postDelayed(new ChapterPrefetch(app, h), TICK_MS);
         }
 
+        private void clearReader() {
+            fragment = null;
+            bookActive = false;
+            bookComplete = false;
+            pendingUid = 0;
+            bookDone = 0;
+            lastAt = 0;
+            lastPage = null;
+            tried.clear();
+            prepared.clear();
+        }
+
         public void run() {
             if (failed) return;
             try { tick(); }
             catch (Throwable err) {
+                clearReader();
                 failed = true;
                 Log.w(TAG, "CHAPTER_PREFETCH err=" + err);
                 return;
@@ -1169,7 +1188,7 @@ public final class KoboWeReadOpt {
         private void tick() throws Exception {
             Class<?> atc = Class.forName("android.app.ActivityThread");
             Object at = atc.getMethod("currentActivityThread").invoke(null);
-            if (at == null) return;
+            if (at == null) { clearReader(); return; }
             if (bookFragmentClass == null) {
                 if (++polls > 360) return;
                 ClassLoader cl = app.getClassLoader();
@@ -1193,20 +1212,14 @@ public final class KoboWeReadOpt {
                 Log.i(TAG, "CHAPTER_PREFETCH ready range=" + RANGE + " power=" + power());
             }
             Object f = findBookFragment(at);
-            if (f == null) return;
-            if (f != fragment) {
-                bookActive = false;
-                fragment = f;
-                fragmentSince = System.currentTimeMillis();
-                tried.clear();
-                prepared.clear();
-                pendingUid = 0;
-                lastAt = 0;
-                lastPage = null;
-                bookComplete = false;
-                bookDone = 0;
-            }
+            Object cursor = f == null ? null : cursorField.get(f);
+            if (cursor == null) { clearReader(); return; }
             long now = System.currentTimeMillis();
+            if (fragment == null || f != fragment.get()) {
+                clearReader();
+                fragment = new WeakReference<Object>(f);
+                fragmentSince = movedAt = pageAt = now;
+            }
             Object where = pageContainer.invoke(f) == null ? null : firstCharPos.invoke(f);
             if (where != null) {
                 String pg = charChapter.invoke(where) + ":" + charPosition.invoke(where);
@@ -1218,8 +1231,6 @@ public final class KoboWeReadOpt {
             }
             if (bookActive && !charging()) bookActive = false;
             if (now - fragmentSince < SETTLE_MS) return;
-            Object cursor = cursorField.get(f);
-            if (cursor == null) return;
             if (pendingUid != 0) {
                 boolean need = (Boolean) needTypeSetting.invoke(cursor, pendingUid);
                 long age = now - pendingSince;
@@ -1301,8 +1312,7 @@ public final class KoboWeReadOpt {
         }
 
         private static boolean charging() {
-            String p = power();
-            return !"none".equals(p) && !"Discharging".equals(p) && !"Unknown".equals(p);
+            return "Charging".equals(power());
         }
 
         private Object findBookFragment(Object at) throws Exception {
@@ -1310,7 +1320,9 @@ public final class KoboWeReadOpt {
             if (acts == null) return null;
             for (Object record : acts.values()) {
                 Object activity = findField(record.getClass(), "activity").get(record);
-                if (activity == null) continue;
+                if (!(activity instanceof Activity)) continue;
+                Activity owner = (Activity) activity;
+                if (owner.isFinishing() || owner.isDestroyed()) continue;
                 Method fm;
                 try { fm = activity.getClass().getMethod("getSupportFragmentManager"); }
                 catch (NoSuchMethodException none) { continue; }

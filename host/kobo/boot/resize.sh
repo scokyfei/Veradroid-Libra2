@@ -14,15 +14,16 @@ exec >> "$ST_LOG" 2>&1 </dev/null
 TO=$1
 [ -f "$SYSTEM_IMG" ] || { echo "no system image"; exit 2; }
 st_num "$TO" || { echo "usage: resize.sh <MB>"; exit 2; }
-tail -n 400 "$ST_LOG" > "$ST_LOG.tmp" 2>/dev/null && cat "$ST_LOG.tmp" > "$ST_LOG"; rm -f "$ST_LOG.tmp"
 st_lock $$ || { st_log "another resize is running"; exit 3; }
-ST_OWNER=$$; export ST_OWNER
-trap 'st_unlock' EXIT
+trap 'st_unlock' 0
+alive "$W/starting/pid" && { st_log "Android startup is in progress"; exit 3; }
+tail -n 400 "$ST_LOG" > "$ST_LOG.tmp" 2>/dev/null && cat "$ST_LOG.tmp" > "$ST_LOG"; rm -f "$ST_LOG.tmp"
 
 st_calc
 FROM=$ST_IMG
 e=$(st_check "$TO")
 [ -z "$e" ] || { st_last refused resize "$FROM" "$TO" "$e"; exit 4; }
+st_battery_ok || { st_last refused resize "$FROM" "$TO" battery; exit 4; }
 [ "$TO" -gt "$FROM" ] && OP=grow || OP=shrink
 RES=$(st_tool resize2fs) || { st_last failed $OP "$FROM" "$TO" notool; exit 5; }
 WAS=; P=$(cat "$W/pid" 2>/dev/null); [ -n "$P" ] && kill -0 "$P" 2>/dev/null && WAS=1
@@ -48,7 +49,7 @@ restart_after() {
 if [ -n "$WAS" ]; then
     me=$$
     ( trap '' HUP INT TERM
-      while kill -0 $me 2>/dev/null; do sleep 2; done
+      while pid_alive "$me"; do sleep 2; done
       [ -f "$RDONE" ] && { rm -f "$RDONE"; exit 0; }
       st_log "resize.sh ended unexpectedly: recovering"
       i=0; while pgrep -f "$SYSTEM_IMG" >/dev/null 2>&1 && [ $i -lt 900 ]; do sleep 2; i=$((i + 1)); done
@@ -75,8 +76,8 @@ finish() {
     rm -f "$ST_STATE"
     st_last "$1" $OP "$FROM" "$(st_img_mb)" "$2"
     st_notify_last
-    st_unlock; trap - EXIT; unset ST_OWNER
     touch "$RDONE"
+    st_unlock; trap - 0
     if [ -n "$WAS" ]; then
         case "$1" in ok) splash "存储空间已调整为 $(st_img_mb) MB，正在启动…" 36 ;; *) splash "存储空间未变更，正在启动…" 36 ;; esac
         restart_after

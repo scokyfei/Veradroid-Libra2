@@ -133,8 +133,8 @@ cmd_listen() {
     exec 3<>"$cmdfifo"
     { IFS= read -r _bgtrim_fg < "$X/fg"; } 2>/dev/null || _bgtrim_fg=
     while :; do
-        [ -z "${_bgtrim_watch_until:-}${_bgtrim_pending:-}" ] || bgnice_trim_tick
-        if [ -n "${_bgtrim_watch_until:-}${_bgtrim_pending:-}" ]; then
+        [ -z "${_bgtrim_watch_until:-}${_bgtrim_pending:-}${_bgtrim_child:-}" ] || bgnice_trim_tick
+        if [ -n "${_bgtrim_watch_until:-}${_bgtrim_pending:-}${_bgtrim_child:-}" ]; then
             # BusyBox ash builtin. Keep the listener blocking when idle.
             read -r -t 1 c a <&3 || continue
         else

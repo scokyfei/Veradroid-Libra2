@@ -95,6 +95,10 @@ if ! mkdir "$W/starting" 2>/dev/null; then
 fi
 echo $$ > "$W/starting/pid"
 trap 'rm -f "$W/starting/pid"; rmdir "$W/starting" 2>/dev/null' EXIT
+if type st_locked_by_other >/dev/null 2>&1 && st_locked_by_other; then
+    t "storage: offline resize is in progress"
+    exit 1
+fi
 
 sp=$(cat /tmp/veradroid-stop.pid 2>/dev/null); i=0
 while [ -n "$sp" ] && [ "$sp" != "$$" ] && [ "$sp" != "$PPID" ] && kill -0 "$sp" 2>/dev/null; do
@@ -181,7 +185,7 @@ fi
 
 rm -f "$SYS/settings.app" "$W/appprof.pkg"
 
-storage_mount || { t "storage_mount failed"; splash "VeraDroid：系统镜像挂载失败" 36; sleep 4; framework_paused && framework_start; exit 1; }
+ST_START=1 storage_mount || { t "storage_mount failed"; splash "VeraDroid：系统镜像挂载失败" 36; sleep 4; framework_paused && framework_start; exit 1; }
 vd_art_stack
 settings_load
 APP=${1:-$SYSTEM_APP}

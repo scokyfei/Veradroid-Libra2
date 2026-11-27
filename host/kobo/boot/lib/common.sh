@@ -2,14 +2,27 @@
 # Common definitions for VeraDroid on Kobo Libra 2.
 
 pid_lock_acquire() {
-    # $1 = absolute lock path, $2 = retry limit, $3 = retries before reaping an empty lock.
+    # $1 = lock path, $2 = retry limit, $3 = empty-lock grace, $4 = publication mode, $5 = optional owner.
     _pl_me=
     read -r _pl_me _pl_rest 2>/dev/null < /proc/self/stat || _pl_me=$$
-    _pl_me=${_pl_me:-$$}
+    _pl_me=${5:-${_pl_me:-$$}}
     _pl_tries=0
     _pl_empty=0
     while [ "$_pl_tries" -lt "$2" ]; do
-        if mkdir "$1" 2>/dev/null; then
+        if [ "${4:-}" = atomic-dir ]; then
+            if [ ! -d "$1" ] && (
+                _pl_stage=$(mktemp -d "$1.tmp.XXXXXX") || exit 1
+                _pl_name=${1##*/}
+                trap 'rm -rf "$_pl_stage"' 0
+                # Move under the parent using the final basename. rename cannot
+                # replace an existing non-empty lock directory on this filesystem.
+                mkdir "$_pl_stage/$_pl_name" &&
+                    printf '%s\n' "$_pl_me" > "$_pl_stage/$_pl_name/pid" &&
+                    mv -f "$_pl_stage/$_pl_name" "${1%/*}/"
+            ) 2>/dev/null; then
+                return 0
+            fi
+        elif mkdir "$1" 2>/dev/null; then
             if (
                 cd "$1" || exit 1
                 # Publish a complete PID atomically so readers never see a partial write.
@@ -34,7 +47,7 @@ pid_lock_acquire() {
             case "$_pl_owner" in
                 '') [ "$_pl_empty" -ge "$3" ] || exit 1 ;;
                 *[!0-9]*|0) ;;
-                *) kill -0 "$_pl_owner" 2>/dev/null && exit 1 ;;
+                *) pid_alive "$_pl_owner" && exit 1 ;;
             esac
             rm -f pid && rmdir "$1"
         ) 2>/dev/null; then
@@ -135,8 +148,12 @@ e2fsck_bin() {
     return 1
 }
 
-storage_mount() {
+storage_mount() (
     [ -f "$SYSTEM_IMG" ] || return 0
+    if type st_lock >/dev/null 2>&1; then
+        st_lock || return 1
+        trap 'st_unlock' 0
+    fi
     if grep -q " $SYS " /proc/mounts; then return 0; fi
     mkdir -p "$SYS" "$VD/logs" 2>/dev/null || true
     i=0
@@ -160,7 +177,7 @@ storage_mount() {
         echo "-- $(date) e2fsck rc=$rc" >>"$VD/logs/fsck.log"
     fi
     loop_mount "$SYSTEM_IMG" "$SYS" || return 1
-}
+)
 
 sys_holders_kill() {
     sk_anc=" $$ "; sk_p=$$
@@ -235,9 +252,16 @@ t() {
     echo "[$(date +%H:%M:%S) up=$_tu] $*"
 }
 alive() {
-    [ -r "$1" ] || return 1
-    read -r _al_p < "$1" 2>/dev/null || return 1
-    [ -n "$_al_p" ] && kill -0 "$_al_p" 2>/dev/null
+    { IFS= read -r _al_p < "$1"; } 2>/dev/null || return 1
+    pid_alive "$_al_p"
+}
+
+pid_alive() {
+    case "$1" in ''|0|*[!0-9]*) return 1 ;; esac
+    kill -0 "$1" 2>/dev/null || return 1
+    { IFS= read -r _al_stat < "/proc/$1/stat"; } 2>/dev/null || return 1
+    case "${_al_stat##*) }" in Z*|X*) return 1 ;; esac
+    return 0
 }
 log_release() { :; }
 

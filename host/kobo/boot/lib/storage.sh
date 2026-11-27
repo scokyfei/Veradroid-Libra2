@@ -45,7 +45,7 @@ st_fstype() { awk -v m="$SYS" '$2 == m { print $3 }' /proc/mounts | tail -1; }
 st_battery_ok() {
     kobo_is_charging && return 0
     b=$(kobo_battery 2>/dev/null)
-    st_num "$b" || return 0
+    st_num "$b" || return 1
     [ "$b" -ge 15 ]
 }
 
@@ -167,22 +167,18 @@ st_fsck() {
 
 st_state() { mkdir -p "$VD/state" 2>/dev/null || true; printf 'op=%s\nfrom=%s\nto=%s\nphase=%s\n' "$1" "$2" "$3" "$4" > "$ST_STATE.tmp" && mv -f "$ST_STATE.tmp" "$ST_STATE" && sync; }
 st_lock() {
-    mkdir -p "${ST_LOCK%/*}" 2>/dev/null
-    if ! mkdir "$ST_LOCK" 2>/dev/null; then
-        op=$(cat "$ST_LOCK/pid" 2>/dev/null)
-        [ -n "$op" ] && kill -0 "$op" 2>/dev/null && return 1
-    fi
-    _spid=
-    [ -r /proc/self/stat ] && read -r _spid _ < /proc/self/stat 2>/dev/null || true
-    echo "${1:-${_spid:-$$}}" > "$ST_LOCK/pid"
+    mkdir -p "${ST_LOCK%/*}" 2>/dev/null || return 1
+    pid_lock_acquire "$ST_LOCK" 5 1 atomic-dir "${1:-}" || return 1
+    _st_owner=$_pl_me
 }
-st_unlock() { rm -f "$ST_LOCK/pid"; rmdir "$ST_LOCK" 2>/dev/null; return 0; }
+st_unlock() {
+    [ -z "${_st_owner:-}" ] || pid_lock_release "$ST_LOCK" "$_st_owner" 2>/dev/null || true
+    _st_owner=
+}
 st_locked_by_other() {
     [ -d "$ST_LOCK" ] || return 1
-    op=$(cat "$ST_LOCK/pid" 2>/dev/null)
-    [ "$op" = "${ST_OWNER:-}" ] && return 1
-    [ -n "$op" ] && kill -0 "$op" 2>/dev/null && return 0
-    st_unlock; return 1
+    { IFS= read -r _st_lock_pid < "$ST_LOCK/pid"; } 2>/dev/null || return 0
+    [ "$_st_lock_pid" != "${_st_owner:-}" ] && pid_alive "$_st_lock_pid"
 }
 
 st_needs_fill() {
@@ -196,10 +192,12 @@ st_fill() {
 
 st_recover() {
     [ -f "$SYSTEM_IMG" ] || return 0
-    st_locked_by_other && return 1
+    # storage_mount holds this lock through loop attachment, including recovery.
+    { IFS= read -r _st_lock_pid < "$ST_LOCK/pid"; } 2>/dev/null || return 1
+    [ -n "${_st_owner:-}" ] && [ "$_st_lock_pid" = "$_st_owner" ] || return 1
+    if st_mounted || [ -n "$(img_loops)" ]; then return 1; fi
     mkdir -p "$VD/state" "$VD/logs" 2>/dev/null
     [ -f "$ST_STATE" ] || [ -f "$ST_PENDING" ] || return 0
-    [ -n "${ST_OWNER:-}" ] && return 0
     if [ -f "$ST_STATE" ]; then
         op=$(sed -n 's/^op=//p' "$ST_STATE" | tr -cd 'a-z'); from=$(sed -n 's/^from=//p' "$ST_STATE" | tr -cd '0-9')
         to=$(sed -n 's/^to=//p' "$ST_STATE" | tr -cd '0-9'); ph=$(sed -n 's/^phase=//p' "$ST_STATE" | tr -cd 'a-z')
@@ -271,25 +269,42 @@ st_recover() {
         fi
         st_notify_last
     fi
-    if [ -f "$ST_PENDING" ] && [ -n "${ST_START:-}" ]; then
-        to=$(head -c 8 "$ST_PENDING" | tr -cd '0-9'); rm -f "$ST_PENDING"
-        st_calc
-        if st_num "$to" && [ "$to" -gt "$ST_IMG" ] && [ -z "$(st_check "$to")" ] && st_tool resize2fs >/dev/null; then
-            from=$ST_IMG
-            st_log "pending grow $from -> $to MB"
-            type splash >/dev/null 2>&1 && splash "VeraDroid：正在扩大存储空间，请稍候…" 36
-            st_state grow "$from" "$to" extend
-            if st_fsck && st_extend "$to" && st_fill && st_fsck; then
-                st_last ok grow "$from" "$to" auto; st_notify "grown $from $to"
-            else
-                st_last failed grow "$from" "$to" offline
-                if ! { st_cut "$from" && st_fsck; }; then
-                    st_notify_last
-                    return 1
-                fi
-            fi
-            rm -f "$ST_STATE"
+    if [ -f "$ST_PENDING" ] && [ "${ST_START:-}" = 1 ]; then
+        to=$(cat "$ST_PENDING") || return 0
+        if ! st_num "$to" || [ "$to" -gt "$ST_HARDMAX" ] ||
+                { st_isfat && [ "$to" -gt "$ST_FATCAP" ]; }; then
+            rm -f "$ST_PENDING"
+            return 0
         fi
+        # Normalize decimal strings before using them in shell arithmetic.
+        while [ "${to#0}" != "$to" ]; do to=${to#0}; done
+        to=${to:-0}
+        st_calc
+        st_num "$ST_IMG" || return 1
+        if [ "$ST_IMG" -ge "$to" ]; then
+            rm -f "$ST_PENDING"
+            return 0
+        fi
+        [ "$to" -le "$ST_MAX" ] && [ "$ST_KFREE" -ge $((to - ST_IMG + ST_KEEP)) ] ||
+            { st_log "pending grow deferred: insufficient free space"; return 0; }
+        st_battery_ok || { st_log "pending grow deferred: battery low"; return 0; }
+        st_tool resize2fs >/dev/null && st_tool e2fsck >/dev/null || return 0
+        from=$ST_IMG
+        st_log "pending grow $from -> $to MB"
+        type splash >/dev/null 2>&1 && splash "VeraDroid：正在扩大存储空间，请稍候…" 36
+        st_state grow "$from" "$to" extend || return 1
+        if st_fsck && st_extend "$to" && st_fill && st_fsck; then
+            sync
+            rm -f "$ST_PENDING"
+            st_last ok grow "$from" "$to" auto; st_notify "grown $from $to"
+        else
+            st_last failed grow "$from" "$to" offline
+            if ! { st_cut "$from" && st_fsck; }; then
+                st_notify_last
+                return 1
+            fi
+        fi
+        rm -f "$ST_STATE"
     fi
     return 0
 }
@@ -333,7 +348,9 @@ st_auto_tick() {
         [ -f "$W/st.full" ] || { touch "$W/st.full"; st_log "auto: image low ($f MB free) but cannot grow"; st_notify "full $ST_CAP"; }
         return 0
     fi
-    echo "$to" > "$ST_PENDING"; st_notify "pending $to"
+    printf '%s\n' "$to" > "$ST_PENDING.tmp.$$" && mv -f "$ST_PENDING.tmp.$$" "$ST_PENDING" ||
+        { rm -f "$ST_PENDING.tmp.$$"; return 0; }
+    st_notify "pending $to"
 }
 
 st_cmd() {

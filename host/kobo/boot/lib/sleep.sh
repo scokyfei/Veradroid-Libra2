@@ -365,8 +365,10 @@ sleep_watch() {
     WD_CHK_TICK=0
     WD_RESTARTS=0
     while :; do
-        # Non-blocking check with 30s timeout (FIFO events still wake immediately with 0ms latency)
-        if read -t 30 -r ev <&4 2>/dev/null; then
+        # Recheck active transfers promptly while the screensaver is up.
+        sw_timeout=30
+        [ -f "$W/saver_nofreeze" ] && sw_timeout=5
+        if read -t "$sw_timeout" -r ev <&4 2>/dev/null; then
             case "$ev" in
                 toggle|power)
                     if [ -f "$W/sleeping" ] || [ -f "$W/saver_frozen" ]; then
@@ -403,6 +405,18 @@ sleep_watch() {
         # While sleeping in screensaver fallback (e.g. unplugged after charging sleep or transient suspend failure),
         # automatically upgrade to true mem deep suspend once not charging.
         if [ -f "$W/sleeping" ]; then
+            if [ -f "$W/saver_nofreeze" ] && ! sleep_transfer_busy; then
+                [ -f "$W/sleeping" ] || continue
+                rm -f "$W/saver_nofreeze"
+                [ -f "$W/sleeping" ] || continue
+                if android_freeze; then
+                    touch "$W/saver_frozen"
+                    type wifi_ps_restore >/dev/null 2>&1 && wifi_ps_restore
+                elif [ -f "$W/sleeping" ]; then
+                    touch "$W/saver_nofreeze"
+                fi
+            fi
+            [ -f "$W/sleeping" ] || continue
             now=$(date +%s)
             if ! kobo_is_charging && [ ! -f "$W/saver_nofreeze" ] && [ "$now" -ge "${SUSPEND_BACKOFF_UNTIL:-0}" ]; then
                 kobo_deep_suspend

@@ -6,7 +6,7 @@
  * madvise(2) returns -1/ENOSYS, causing ART (RosAlloc) to abort during
  * zygote/patchoat startup. When madvise(2) returns ENOSYS, this shim forwards
  * MADV_DONTNEED and sequential/random hints to /dev/kobo_madvise (provided by
- * kobo_madvise.ko), and closes the fd immediately so zygote never inherits it.
+ * kobo_madvise.ko). Root processes, including zygote, use transient descriptors.
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -23,6 +23,14 @@ extern int ioctl(int, unsigned long, ...);
 extern int *__errno(void);
 extern void *dlopen(const char *, int);
 extern void *dlsym(void *, const char *);
+#ifdef __arm__
+extern int pthread_once(int *, void (*)(void));
+extern int pthread_key_create(int *, void (*)(void *));
+extern void *pthread_getspecific(int);
+extern int pthread_setspecific(int, const void *);
+extern void *malloc(size_t);
+extern void free(void *);
+#endif
 extern int getpid(void);
 extern unsigned int getuid(void);
 extern int usleep(unsigned int);
@@ -37,11 +45,28 @@ extern const struct prop_info *__system_property_find(const char *);
 extern int __system_property_read(const struct prop_info *, char *, char *);
 
 #define RTLD_LAZY       1
+#ifdef __arm__
+#define RTLD_NEXT       ((void *)-2L)  /* Historical 32-bit Bionic ABI. */
+#else
+#define RTLD_NEXT       ((void *)-1L)
+#endif
 #define PRIO_PROCESS    0
 #define ARM_NR_MADVISE  220L
 #define ERR_EBADF       9
+#define ERR_EINVAL      22
+#define ERR_ENOTTY      25
 #define ERR_ENOSYS      38
-#define O_RDWR_CLOEXEC  (2 | 02000000)
+#define O_RDWR          2
+#define O_CLOEXEC       02000000
+
+#define MADV_NORMAL      0
+#define MADV_RANDOM      1
+#define MADV_SEQUENTIAL  2
+#define MADV_WILLNEED    3
+#define MADV_DONTNEED    4
+#define MADV_FREE        8
+#define MADV_MERGEABLE   12
+#define MADV_UNMERGEABLE 13
 
 #define KOBO_IOCTL_DISCARD 0x40084b41UL  /* _IOW('K', 0x41, {u32 start, u32 len}) */
 #define KOBO_IOCTL_HINT    0x400c4b42UL  /* _IOW('K', 0x42, {u32 start, u32 len, u32 advice}) */
@@ -55,81 +80,79 @@ struct kobo_madv_req {
 static void maybe_init_weread_opt(void);
 static int is_weread_proc(void);
 
-static volatile int madv_nosys = 0;
-static volatile int madv_fd = -1;
-static volatile int madv_fd_pid = 0;
-static volatile int madv_lock = 0;
+static int madv_nosys;
+static int madv_fd = -1;
+static int madv_fd_pid;
+static int madv_lock;
+
+static int kobo_madvise(unsigned long cmd, struct kobo_madv_req *req)
+{
+    int pid = getpid();
+    int lock_owner = __atomic_load_n(&madv_lock, __ATOMIC_RELAXED);
+    /* Serialize cached ioctl and invalidation. A child may inherit the lock
+       held by a parent thread that no longer exists in the child. */
+    int cache = getuid() > 0 && lock_owner != pid &&
+        __atomic_compare_exchange_n(&madv_lock, &lock_owner, pid, 0,
+                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+    if (cache && __atomic_load_n(&madv_fd_pid, __ATOMIC_RELAXED) != pid) {
+        __atomic_store_n(&madv_fd, -1, __ATOMIC_RELAXED);
+        __atomic_store_n(&madv_fd_pid, pid, __ATOMIC_RELAXED);
+    }
+
+    int rc = -1, err = ERR_EBADF;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int fd = cache ? __atomic_load_n(&madv_fd, __ATOMIC_RELAXED) : -1;
+        if (fd < 0) {
+            fd = open("/dev/kobo_madvise", O_RDWR | O_CLOEXEC);
+            if (fd < 0) { err = *__errno(); break; }
+            if (cache) __atomic_store_n(&madv_fd, fd, __ATOMIC_RELAXED);
+        }
+        rc = ioctl(fd, cmd, req);
+        err = *__errno();
+        if (rc < 0 && (err == ERR_EBADF || err == ERR_ENOTTY)) {
+            /* The number may now belong to the app. Do not close it. */
+            if (cache) __atomic_store_n(&madv_fd, -1, __ATOMIC_RELAXED);
+            continue;
+        }
+        if (!cache) close(fd);
+        break;
+    }
+    if (cache) __atomic_store_n(&madv_lock, 0, __ATOMIC_RELEASE);
+    *__errno() = err;
+    return rc;
+}
 
 int madvise(void *addr, size_t length, int advice)
 {
     maybe_init_weread_opt();
     int saved_errno = *__errno();
-    if (!madv_nosys) {
+    if (!__atomic_load_n(&madv_nosys, __ATOMIC_RELAXED)) {
         int rc = (int)syscall(ARM_NR_MADVISE, addr, length, advice);
-        if (rc == 0 || *__errno() != ERR_ENOSYS) {
-            return rc;
-        }
-        madv_nosys = 1;
+        if (rc == 0 || *__errno() != ERR_ENOSYS) return rc;
+        __atomic_store_n(&madv_nosys, 1, __ATOMIC_RELAXED);
     }
 
-    if (advice == 4 || (advice >= 0 && advice <= 2)) {
-        struct kobo_madv_req req;
-        req.start = (uint32_t)(uintptr_t)addr;
-        req.length = (uint32_t)length;
-        req.advice = (uint32_t)advice;
-        unsigned long cmd = (advice == 4) ? KOBO_IOCTL_DISCARD : KOBO_IOCTL_HINT;
-
-        /* Cache /dev/kobo_madvise fd per non-root PID (excludes zygote & init which run as uid 0,
-           so zygote never leaks an unexpected open fd across fork). Cuts 4 syscalls -> 1 ioctl. */
-        int pid = getpid();
-        if (__builtin_expect(madv_fd_pid == pid, 1)) {
-            int cfd = madv_fd;
-            if (__builtin_expect(cfd >= 0, 1)) {
-                int rc = ioctl(cfd, cmd, &req);
-                if (__builtin_expect(rc == 0 || *__errno() != ERR_EBADF, 1)) {
-                    int ioctl_errno = *__errno();
-                    *__errno() = (rc == 0) ? saved_errno : ioctl_errno;
-                    return rc;
-                }
-            }
-        }
-
-        if (getuid() > 0 && __sync_lock_test_and_set(&madv_lock, 1) == 0) {
-            int cfd = (madv_fd_pid == pid) ? madv_fd : -1;
-            if (cfd < 0) {
-                cfd = open("/dev/kobo_madvise", O_RDWR_CLOEXEC);
-                if (cfd >= 0) {
-                    madv_fd = cfd;
-                    __sync_synchronize();
-                    madv_fd_pid = pid;
-                }
-            }
-            __sync_lock_release(&madv_lock);
-            if (cfd >= 0) {
-                int rc = ioctl(cfd, cmd, &req);
-                if (rc == 0 || *__errno() != ERR_EBADF) {
-                    int ioctl_errno = *__errno();
-                    *__errno() = (rc == 0) ? saved_errno : ioctl_errno;
-                    return rc;
-                }
-                /* Fall through to transient open if app closed cached fd */
-            }
-        }
-
-        int fd = open("/dev/kobo_madvise", O_RDWR_CLOEXEC);
-        if (fd < 0) {
-            return -1;
-        }
-        int rc = ioctl(fd, cmd, &req);
-        int ioctl_errno = *__errno();
-        close(fd);
-        *__errno() = (rc == 0) ? saved_errno : ioctl_errno;
+    switch (advice) {
+    case MADV_NORMAL:
+    case MADV_RANDOM:
+    case MADV_SEQUENTIAL:
+    case MADV_DONTNEED: {
+        struct kobo_madv_req req = { (uint32_t)(uintptr_t)addr, (uint32_t)length, (uint32_t)advice };
+        unsigned long cmd = advice == MADV_DONTNEED ? KOBO_IOCTL_DISCARD : KOBO_IOCTL_HINT;
+        int rc = kobo_madvise(cmd, &req);
+        if (rc == 0) *__errno() = saved_errno;
         return rc;
     }
-
-    /* Non-destructive advisory hints (e.g. MADV_WILLNEED=3, MADV_MERGEABLE=12) */
-    *__errno() = saved_errno;
-    return 0;
+    case MADV_WILLNEED:
+    case MADV_FREE:
+    case MADV_MERGEABLE:
+    case MADV_UNMERGEABLE:
+        *__errno() = saved_errno;
+        return 0;
+    default:
+        *__errno() = ERR_EINVAL;
+        return -1;
+    }
 }
 
 /*
@@ -144,6 +167,39 @@ int madvise(void *addr, size_t length, int advice)
  */
 typedef int (*ssl_write_fn)(void *, const void *, int);
 static ssl_write_fn real_ssl_write;
+#define SSL_BUF_SIZE 4096
+
+#ifdef __arm__
+/* The Kobo shim links against Android 7.1 Bionic, which has no ELF TLS loader. */
+static int ssl_buf_once, ssl_buf_key, ssl_buf_ready;
+
+static void ssl_buf_init(void)
+{
+    ssl_buf_ready = pthread_key_create(&ssl_buf_key, free) == 0;
+}
+
+static unsigned char *ssl_thread_buf(void)
+{
+    if (pthread_once(&ssl_buf_once, ssl_buf_init) != 0 || !ssl_buf_ready) return NULL;
+    unsigned char *buf = pthread_getspecific(ssl_buf_key);
+    if (!buf) {
+        buf = malloc(SSL_BUF_SIZE);
+        if (buf && pthread_setspecific(ssl_buf_key, buf) != 0) {
+            free(buf);
+            return NULL;
+        }
+    }
+    return buf;
+}
+#else
+static __thread unsigned char tls_buf[SSL_BUF_SIZE];
+
+static unsigned char *ssl_thread_buf(void)
+{
+    return tls_buf;
+}
+#endif
+
 
 static int match_bytes(const unsigned char *hay, int hlen,
                        const unsigned char *needle, int nlen)
@@ -170,20 +226,20 @@ int SSL_write(void *ssl, const void *buf, int num)
         0x61, 0x25, 0x42, 0x56, 0x96, 0x83, 0x4d, 0x3a, 0x58, 0xed, 0x69, 0x6c
     };
 
-    if (!real_ssl_write) {
-        void *h = dlopen("/system/lib/libssl.so", RTLD_LAZY);
-        if (!h)
-            h = dlopen("libssl.so", RTLD_LAZY);
-        if (h) {
-            void *fn = dlsym(h, "SSL_write");
-            if (fn && fn != (void *)SSL_write)
-                real_ssl_write = (ssl_write_fn)fn;
+    ssl_write_fn write_ssl = __atomic_load_n(&real_ssl_write, __ATOMIC_ACQUIRE);
+    if (!write_ssl) {
+        void *fn = dlsym(RTLD_NEXT, "SSL_write");
+        if (!fn) {
+            void *h = dlopen("/system/lib/libssl.so", RTLD_LAZY);
+            if (!h) h = dlopen("libssl.so", RTLD_LAZY);
+            if (h) fn = dlsym(h, "SSL_write");
         }
-        if (!real_ssl_write)
-            return -1;
+        if (!fn || fn == (void *)SSL_write) return -1;
+        write_ssl = (ssl_write_fn)fn;
+        __atomic_store_n(&real_ssl_write, write_ssl, __ATOMIC_RELEASE);
     }
 
-    if (buf && num >= 12 && num <= 4096) {
+    if (buf && num >= 12 && num <= SSL_BUF_SIZE && is_weread_proc()) {
         const unsigned char *p = (const unsigned char *)buf;
         int pos = match_bytes(p, num, hpack_pat, 12);
         int apos = (pos < 0 && num >= 17) ? match_bytes(p, num, ascii_pat, 17) : -1;
@@ -191,10 +247,11 @@ int SSL_write(void *ssl, const void *buf, int num)
         static const unsigned char oss_pat[17] = {
             '/', 'w', 'r', 'b', 'u', 's', '/', 'r', 'e', 'p', 'o', 'r', 't', '/', 'o', 's', 's'
         };
-        int opos = (pos < 0 && apos < 0 && num >= 17 && is_weread_proc())
+        int opos = (pos < 0 && apos < 0 && num >= 17)
                  ? match_bytes(p, num, oss_pat, 17) : -1;
         if (pos >= 0 || apos >= 0 || opos >= 0) {
-            unsigned char tmp[4096];
+            unsigned char *tmp = ssl_thread_buf();
+            if (!tmp) return write_ssl(ssl, buf, num);
             int i;
             for (i = 0; i < num; i++)
                 tmp[i] = p[i];
@@ -204,11 +261,11 @@ int SSL_write(void *ssl, const void *buf, int num)
                 tmp[apos + 16] = 'l';
             if (opos >= 0)
                 tmp[opos + 16] = 'x';
-            return real_ssl_write(ssl, tmp, num);
+            return write_ssl(ssl, tmp, num);
         }
     }
 
-    return real_ssl_write(ssl, buf, num);
+    return write_ssl(ssl, buf, num);
 }
 
 /*
@@ -1175,14 +1232,14 @@ static void *weread_opt_thread(void *unused)
 }
 
 static volatile int init_pid = 0;
-static volatile int weread_pid = 0;
-static volatile int weread_flag = 0;
+static int weread_pid;
+static int weread_flag;
 
 static int is_weread_proc(void)
 {
     int pid = getpid();
-    if (__builtin_expect(weread_pid == pid, 1))
-        return weread_flag;
+    if (__builtin_expect(__atomic_load_n(&weread_pid, __ATOMIC_ACQUIRE) == pid, 1))
+        return __atomic_load_n(&weread_flag, __ATOMIC_RELAXED);
     if (getuid() < 10000)
         return 0;
     char cmd[64];
@@ -1190,10 +1247,9 @@ static int is_weread_proc(void)
         return 0;
     if (str_starts(cmd, "zygote") || str_starts(cmd, "<pre-initialized>"))
         return 0;
-    int match = str_starts(cmd, "com.tencent.weread.eink");
-    weread_flag = match;
-    __sync_synchronize();
-    weread_pid = pid;
+    int match = str_eq(cmd, "com.tencent.weread.eink") || str_starts(cmd, "com.tencent.weread.eink:");
+    __atomic_store_n(&weread_flag, match, __ATOMIC_RELAXED);
+    __atomic_store_n(&weread_pid, pid, __ATOMIC_RELEASE);
     return match;
 }
 

@@ -176,10 +176,14 @@ static const char *KEYDEV = NULL, *SLEEP_FLAG = NULL;    /* optional hardware ke
 static int keyfd = -1, KEY_SWAP = 0, KEY_SWAP_CLI = 0, KEY_MAP_PAGE = 0, KEY_MAP_CLI = 0;   /* KEY_MAP_PAGE: 0 = volume, 1 = page, 2 = dpad */
 static char KEY_NEXT_LONG[32] = "clear", KEY_PREV_LONG[32] = "back";       /* physical page-key long-press actions */
 static int KEY_LONG_MS = 500;
-struct pk_state { int active; int code; long long t0; int fired; };
-static struct pk_state pk_down[2];                                         /* 0 = logical prev, 1 = logical next */
+static const int page_key_codes[] = { 193, 194, KEY_PAGEUP, KEY_PAGEDOWN };
+struct pk_state { int down, is_next, out_key; long long deadline; char long_action[32]; };
+static struct pk_state pk_down[sizeof(page_key_codes) / sizeof(page_key_codes[0])];
+static int key_dropping, key_power_armed, key_hall_down, key_sleeping;
+static long long key_reopen_at;
 static volatile sig_atomic_t quit = 0, want_release = 0, want_grab = 0;
 static int paused = 0;
+static int hw_slots = MAXSLOT;
 static int hw_slot = 0;          /* protocol B: the slot the panel's next events refer to (it only sends ABS_MT_SLOT on change) */
 static long long last_hw_ms = 0; /* last event read from the panel */
 static int STUCK_MS = 2000;      /* --stuck-ms: the watchdog, see the header */
@@ -214,7 +218,7 @@ static void input_state(int active)
 static void input_state_contacts(void)
 {
     int active = 0;
-    for (int i = 0; i < MAXSLOT; i++) active |= state_slots[i];
+    for (int i = 0; i < hw_slots; i++) active |= state_slots[i];
     if (active != state_active) input_state(active);
 }
 
@@ -507,7 +511,8 @@ static void resync_slots(int after_drop)
 {
     if (src_proto != PROTO_B || tfd < 0) return;
     struct { uint32_t code; int32_t v[MAXSLOT]; } q;
-    memset(&q, 0, sizeof(q));
+    for (int i = 0; i < MAXSLOT; i++) q.v[i] = -1;
+    for (int i = hw_slots; i < MAXSLOT; i++) state_slots[i] = 0;
     q.code = ABS_MT_TRACKING_ID;
     if (ioctl(tfd, EVIOCGMTSLOTS(sizeof(q)), &q) < 0) {
         /* no kernel slot state (a driver without input_mt_init_slots): after lost events lift every finger -- a finger
@@ -517,18 +522,18 @@ static void resync_slots(int after_drop)
         if (!warned) { warned = 1; logf_("resync: EVIOCGMTSLOTS failed (%s), using the fallback", strerror(errno)); }
         if (after_drop == 2) return;
         long long now = now_ms();
-        for (int i = 0; i < MAXSLOT; i++) q.v[i] = (sl[i].active && !after_drop && now - sl[i].tl < STALE_MS) ? 1 : -1;
+        for (int i = 0; i < hw_slots; i++) q.v[i] = (sl[i].active && !after_drop && now - sl[i].tl < STALE_MS) ? 1 : -1;
     }
     if (after_drop == 1) {                  /* the slot the driver's next events refer to (it only sends ABS_MT_SLOT on change) */
         struct input_absinfo ai;
-        if (ioctl(tfd, EVIOCGABS(ABS_MT_SLOT), &ai) == 0 && ai.value >= 0 && ai.value < MAXSLOT) cur_slot = hw_slot = ai.value;
+        if (ioctl(tfd, EVIOCGABS(ABS_MT_SLOT), &ai) == 0 && ai.value >= 0 && ai.value < hw_slots) cur_slot = hw_slot = ai.value;
     }
     struct input_event fr[2 * MAXSLOT + 4];
     int n = 0, lifted = 0, keep = cur_slot, left = 0;
     long long now = now_ms();
     memset(fr, 0, sizeof(fr));
 #define RS(t, c, v) do { fr[n].type = (t); fr[n].code = (c); fr[n].value = (v); n++; } while (0)
-    for (int i = 0; i < MAXSLOT; i++) {
+    for (int i = 0; i < hw_slots; i++) {
         /* When after_drop == 0 (a new touch while another is active), skip slots that sent an event < 250 ms ago:
            EVIOCGMTSLOTS reflects the live kernel state ahead of unread events in the evdev ring buffer, so lifting
            a fresh contact would prematurely destroy fast taps / two-finger taps whose lift frame is already queued. */
@@ -1258,7 +1263,7 @@ static void handle_frame(struct input_event *fr, int n, int physical)
     for (int i = 0; i < n; i++) {
         struct input_event *e = &fr[i];
         if (e->type == EV_ABS) {
-            if (e->code == ABS_MT_SLOT) { slot_ign = !(e->value >= 0 && e->value < MAXSLOT); if (!slot_ign) cur_slot = e->value; }
+            if (e->code == ABS_MT_SLOT) { slot_ign = !(e->value >= 0 && e->value < (physical ? hw_slots : MAXSLOT)); if (!slot_ign) cur_slot = e->value; }
             else if (slot_ign) continue;   /* a slot we do not track: Android still gets the events, the gestures ignore it */
             else if ((sl[cur_slot].tl = now_ms()), e->code == ABS_MT_TRACKING_ID) {
                 if (physical) { state_slots[cur_slot] = e->value >= 0; contact_event = 1; }
@@ -1744,6 +1749,8 @@ static int setup_uinput_keys(void)
    every contact lifted. On sleep/thaw ("freeze" / "thaw"), the panel may have been powered down across mem suspend
    or had lift events dropped while sleeping, so clear all cached slot state too so no phantom finger can trap
    later single taps in TWO/SWALLOW mode. */
+static void keydev_resync(void);
+
 static void touch_reset(const char *why)
 {
     n_reset++;
@@ -1751,13 +1758,14 @@ static void touch_reset(const char *why)
     nheld = 0;
     el_active = 0;
     if (why && (!strcmp(why, "thaw") || !strcmp(why, "freeze"))) {
+        keydev_resync();
         slots_reset();
         memset(as_, 0, sizeof(as_));
         st_btn = 0;
         md = IDLE;
         struct input_absinfo ai;
         if (src_proto == PROTO_B && tfd >= 0 && ioctl(tfd, EVIOCGABS(ABS_MT_SLOT), &ai) == 0
-                && ai.value >= 0 && ai.value < MAXSLOT)
+                && ai.value >= 0 && ai.value < hw_slots)
             hw_slot = cur_slot = ai.value;
         else
             hw_slot = cur_slot = 0;
@@ -1939,14 +1947,16 @@ static int pk_is_next(int code)
     return is_next;
 }
 
-static void handle_page_key(int code)
+static int page_output_key(int is_next)
+{
+    return KEY_MAP_PAGE == 1 ? (is_next ? KEY_PAGEDOWN : KEY_PAGEUP)
+         : KEY_MAP_PAGE == 2 ? (is_next ? KEY_RIGHT : KEY_LEFT)
+                             : (is_next ? KEY_VOLUMEDOWN : KEY_VOLUMEUP);
+}
+
+static void send_page_key(int code, int is_next, int out_key)
 {
     if (is_sleeping()) return;
-    gconf_load();
-    int is_next = pk_is_next(code);
-    int out_key = KEY_MAP_PAGE == 1 ? (is_next ? KEY_PAGEDOWN : KEY_PAGEUP)
-                : KEY_MAP_PAGE == 2 ? (is_next ? KEY_RIGHT : KEY_LEFT)
-                                    : (is_next ? KEY_VOLUMEDOWN : KEY_VOLUMEUP);
     logf_("hw key %d -> key %d (rot=%d swap=%d)", code, out_key, ROT, KEY_SWAP);
     idle_thaw();
     activity_touch();
@@ -1962,35 +1972,124 @@ static void handle_page_key(int code)
     }
 }
 
+static void handle_page_key(int code)
+{
+    gconf_load();
+    int is_next = pk_is_next(code);
+    send_page_key(code, is_next, page_output_key(is_next));
+}
+
+static void keydev_cancel(void)
+{
+    memset(pk_down, 0, sizeof(pk_down));
+    key_power_armed = 0;
+}
+
+#define KEY_WORD_BITS (8 * sizeof(unsigned long))
+
+static int key_is_down(const unsigned long *bits, unsigned int code)
+{
+    return (bits[code / KEY_WORD_BITS] >> (code % KEY_WORD_BITS)) & 1;
+}
+
+static void keydev_resync(void)
+{
+    unsigned long bits[KEY_MAX / KEY_WORD_BITS + 1] = {0};
+    keydev_cancel();
+    if (keyfd < 0 || key_dropping || ioctl(keyfd, EVIOCGKEY(sizeof(bits)), bits) < 0) return;
+    for (unsigned int i = 0; i < sizeof(pk_down) / sizeof(pk_down[0]); i++)
+        pk_down[i].down = key_is_down(bits, page_key_codes[i]);
+    key_hall_down = key_is_down(bits, KEY_F1);
+}
+
+static void keydev_sleep_check(void)
+{
+    int sleeping = is_sleeping();
+    if (sleeping == key_sleeping) return;
+    key_sleeping = sleeping;
+    /* EVIOCGKEY also discards queued EV_KEY events on Kobo. A plain sleep
+       transition must leave real wake events queued for keydev_read. */
+    keydev_cancel();
+}
+
 static void pk_check(void)
 {
-    if (paused || is_sleeping()) { pk_down[0].active = pk_down[1].active = 0; return; }
+    if (paused || key_sleeping || key_dropping) return;
     long long now = now_ms();
-    for (int i = 0; i < 2; i++) {
-        if (!pk_down[i].active || pk_down[i].fired) continue;
-        if (now - pk_down[i].t0 >= KEY_LONG_MS) {
-            pk_down[i].fired = 1;
-            gconf_load();
-            const char *act = i ? KEY_NEXT_LONG : KEY_PREV_LONG;
-            logf_("hw key %d (%s) long-press %dms -> %s", pk_down[i].code, i ? "next" : "prev", KEY_LONG_MS, act);
-            if (act[0] && strcmp(act, "none")) {
-                idle_thaw();
-                activity_touch();
-                boost_begin();
-                if (boost_on) boost_until = now + BOOST_MS;
-                action("keylong", act);
-            }
-        }
+    for (unsigned int i = 0; i < sizeof(pk_down) / sizeof(pk_down[0]); i++) {
+        struct pk_state *key = &pk_down[i];
+        if (!key->deadline || now < key->deadline) continue;
+        key->deadline = 0;
+        logf_("hw key %d (%s) long-press -> %s", page_key_codes[i], key->is_next ? "next" : "prev", key->long_action);
+        idle_thaw();
+        activity_touch();
+        boost_begin();
+        if (boost_on) boost_until = now + BOOST_MS;
+        action("keylong", key->long_action);
     }
+}
+
+static void page_key_event(unsigned int code, int value)
+{
+    for (unsigned int i = 0; i < sizeof(pk_down) / sizeof(pk_down[0]); i++) {
+        if (code != (unsigned int)page_key_codes[i]) continue;
+        struct pk_state *key = &pk_down[i];
+        if (value == 0) {
+            int send = key->deadline != 0;
+            key->deadline = 0;
+            key->down = 0;
+            if (send) send_page_key(code, key->is_next, key->out_key);
+        } else if (value == 1 && !key->down) {
+            key->down = 1;
+            if (key_sleeping) return;
+            gconf_load();
+            key->is_next = pk_is_next(code);
+            key->out_key = page_output_key(key->is_next);
+            const char *act = key->is_next ? KEY_NEXT_LONG : KEY_PREV_LONG;
+            if (!act[0] || !strcmp(act, "none")) {
+                send_page_key(code, key->is_next, key->out_key);
+                return;
+            }
+            snprintf(key->long_action, sizeof(key->long_action), "%s", act);
+            key->deadline = now_ms() + KEY_LONG_MS;
+            idle_thaw();
+            activity_touch();
+            boost_begin();
+            if (boost_on) boost_until = now_ms() + BOOST_MS;
+        }
+        return;
+    }
+}
+
+static void keydev_open(void)
+{
+    key_reopen_at = now_ms() + 1000;
+    keyfd = open(KEYDEV, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (keyfd < 0) return;
+    if (!paused && ioctl(keyfd, EVIOCGRAB, 1) < 0) perror("EVIOCGRAB keydev");
+    key_dropping = key_hall_down = 0;
+    keydev_resync();
 }
 
 static void keydev_read(void)
 {
     struct input_event ev;
+    keydev_sleep_check();
     for (;;) {
         ssize_t n = read(keyfd, &ev, sizeof(ev));
         if (n == (ssize_t)sizeof(ev)) {
-            if (ev.type == EV_KEY && ev.value == 1) input_state(state_active);
+            if (ev.type == EV_SYN && ev.code == SYN_DROPPED) {
+                key_dropping = 1;
+                keydev_cancel();
+                continue;
+            }
+            if (key_dropping) {
+                if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
+                    key_dropping = key_hall_down = 0;
+                    keydev_resync();
+                }
+                continue;
+            }
             if (paused) continue;
             if (ev.type == EV_MSC && ev.code == MSC_RAW) {
                 int deg = -1;
@@ -2001,61 +2100,33 @@ static void keydev_read(void)
                 if (deg >= 0) gyro_report(deg, ev.value);
                 continue;
             }
-            if (ev.type == EV_KEY && ev.code == KEY_POWER) {
-                /* Trigger sleep/wake toggle on release so long-press hardware power-off still works */
-                if (ev.value == 0) {
+            if (ev.type != EV_KEY) continue;
+            if (ev.value == 1) input_state(state_active);
+            if (ev.code == KEY_POWER) {
+                /* A snapshot of a held power key must never arm a sleep/wake toggle. */
+                if (ev.value == 1) key_power_armed = 1;
+                else if (ev.value == 0 && key_power_armed) {
+                    key_power_armed = 0;
                     logf_("hw key: KEY_POWER release -> action power");
                     action("power", NULL);
                 }
-                continue;
-            }
-            if (ev.type == EV_KEY && ev.code == KEY_F1) {
-                /* Kobo magnetic SleepCover (Hall sensor): press (1) = cover closed -> sleep, release (0) = opened -> wake */
-                if (ev.value == 1) {
-                    logf_("hw key: KEY_F1 (Hall cover closed) -> action sleep");
-                    action("sleep", NULL);
-                } else if (ev.value == 0) {
-                    logf_("hw key: KEY_F1 (Hall cover opened) -> action wake");
-                    action("wake", NULL);
+            } else if (ev.code == KEY_F1) {
+                if ((ev.value == 0 || ev.value == 1) && ev.value != key_hall_down) {
+                    key_hall_down = ev.value;
+                    logf_("hw key: KEY_F1 (Hall cover %s)", ev.value ? "closed" : "opened");
+                    action(ev.value ? "sleep" : "wake", NULL);
                 }
-                continue;
-            }
-            if (ev.type == EV_KEY && (ev.code == 193 || ev.code == 194 || ev.code == KEY_PAGEUP || ev.code == KEY_PAGEDOWN)) {
-                if (is_sleeping()) { pk_down[0].active = pk_down[1].active = 0; continue; }
-                gconf_load();
-                int is_next = pk_is_next(ev.code);
-                const char *act = is_next ? KEY_NEXT_LONG : KEY_PREV_LONG;
-                int has_long = act[0] && strcmp(act, "none") != 0;
-                if (ev.value == 1) {
-                    if (!has_long) {
-                        pk_down[is_next].active = 0;
-                        handle_page_key(ev.code);      /* no long-press bound: fire immediately on press */
-                    } else {
-                        /* Pre-lift 792 MHz idle cap and ramp to full 996 MHz on press-down so the
-                           CPU is already at peak clock the instant release fires the page turn. */
-                        idle_thaw();
-                        activity_touch();
-                        boost_begin();
-                        if (boost_on) boost_until = now_ms() + BOOST_MS;
-                        pk_down[is_next].active = 1;
-                        pk_down[is_next].code = ev.code;
-                        pk_down[is_next].t0 = now_ms();
-                        pk_down[is_next].fired = 0;
-                    }
-                } else if (ev.value == 0) {
-                    if (pk_down[is_next].active) {
-                        int was_fired = pk_down[is_next].fired;
-                        pk_down[is_next].active = 0;
-                        if (!was_fired) handle_page_key(ev.code);
-                    }
-                }
-                continue;
+            } else {
+                page_key_event(ev.code, ev.value);
             }
             continue;
         }
-        if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
-        logf_("keydev gone (%s), hardware keys off", n < 0 ? strerror(errno) : "eof");
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && errno == EAGAIN) return;
+        logf_("keydev gone (%s), waiting to reopen", n < 0 ? strerror(errno) : "eof");
         close(keyfd); keyfd = -1;
+        keydev_cancel();
+        key_reopen_at = now_ms() + 1000;
         return;
     }
 }
@@ -2152,19 +2223,22 @@ int main(int argc, char **argv)
         if (tapfd < 0) fprintf(stderr, "tapdev %s: %s\n", TAPDEV, strerror(errno));
         else if (ioctl(tapfd, EVIOCGRAB, 1) < 0) perror("EVIOCGRAB tapdev");
     }
-    if (KEYDEV && KEYDEV[0]) {
-        keyfd = open(KEYDEV, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    int have_keydev = KEYDEV && KEYDEV[0];
+    if (have_keydev) {
+        keydev_open();
         if (keyfd < 0) fprintf(stderr, "keydev %s: %s\n", KEYDEV, strerror(errno));
-        else if (ioctl(keyfd, EVIOCGRAB, 1) < 0) perror("EVIOCGRAB keydev");
     }
     if (state_path) {
         state_fd = open(state_path, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
         if (state_fd < 0) logf_("input state: %s (%s)", state_path, strerror(errno));
     }
     slots_reset();
-    {
+    if (src_proto == PROTO_B) {
         struct input_absinfo ai;
-        if (src_proto == PROTO_B && ioctl(tfd, EVIOCGABS(ABS_MT_SLOT), &ai) == 0 && ai.value >= 0 && ai.value < MAXSLOT) hw_slot = cur_slot = ai.value;
+        if (ioctl(tfd, EVIOCGABS(ABS_MT_SLOT), &ai) == 0) {
+            hw_slots = ai.maximum < 0 ? 1 : ai.maximum >= MAXSLOT ? MAXSLOT : ai.maximum + 1;
+            if (ai.value >= 0 && ai.value < hw_slots) hw_slot = cur_slot = ai.value;
+        }
     }
     if (EDGE_TOP < 0) EDGE_TOP = EDGE;
     EDGE_BASE = EDGE; EDGE_TOP_BASE = EDGE_TOP; EDGE_SWIPE_BASE = EDGE_SWIPE;
@@ -2179,12 +2253,15 @@ int main(int argc, char **argv)
     struct input_event frame[MAXEV];
     int nf = 0, dropping = 0;
     while (!quit) {
+        keydev_sleep_check();
+        if (have_keydev && keyfd < 0 && !paused && now_ms() >= key_reopen_at) keydev_open();
         if (want_release) {
             want_release = 0;
             boost_end();
             idle_cap_end();
             fl_timeout_wake();
             gyro_want = -1;
+            keydev_cancel();
             if (!paused) { release_android(1, "released to the Kindle"); ioctl(tfd, EVIOCGRAB, 0); if (tapfd >= 0) ioctl(tapfd, EVIOCGRAB, 0); if (keyfd >= 0) ioctl(keyfd, EVIOCGRAB, 0); paused = 1; md = IDLE; nheld = 0; nf = 0; slots_reset(); memset(as_, 0, sizeof(as_)); st_btn = 0; logf_("released"); }
         }
         if (want_grab) {
@@ -2192,8 +2269,9 @@ int main(int argc, char **argv)
             gyro_want = -1;
             if (paused) {
                 ioctl(tfd, EVIOCGRAB, 1); if (tapfd >= 0) ioctl(tapfd, EVIOCGRAB, 1); if (keyfd >= 0) ioctl(keyfd, EVIOCGRAB, 1); paused = 0; md = IDLE; nheld = 0; nf = 0; slots_reset(); memset(as_, 0, sizeof(as_)); st_btn = 0;
+                keydev_resync();
                 struct input_absinfo ai;
-                if (src_proto == PROTO_B && ioctl(tfd, EVIOCGABS(ABS_MT_SLOT), &ai) == 0 && ai.value >= 0 && ai.value < MAXSLOT) hw_slot = cur_slot = ai.value;
+                if (src_proto == PROTO_B && ioctl(tfd, EVIOCGABS(ABS_MT_SLOT), &ai) == 0 && ai.value >= 0 && ai.value < hw_slots) hw_slot = cur_slot = ai.value;
                 release_android(1, "grabbed again");
                 logf_("grabbed again");
             }
@@ -2221,7 +2299,6 @@ int main(int argc, char **argv)
             }
         }
         gyro_check();
-        pk_check();
         struct pollfd pf[4] = { { tfd, POLLIN, 0 }, { ifd, POLLIN, 0 }, { tapfd, POLLIN, 0 }, { keyfd, POLLIN, 0 } };
         /* Exact deadline poll timeout: eliminates 100 Hz wakeups during touch hold and removes jitter */
         int pto = -1;
@@ -2257,23 +2334,27 @@ int main(int argc, char **argv)
             if (left < 1) left = 1;
             if (pto < 0 || left < pto) pto = (int)(left > 60000 ? 60000 : left);
         }
-        for (int i = 0; i < 2; i++) {
-            if (pk_down[i].active && !pk_down[i].fired) {
-                long long left = KEY_LONG_MS - (now_t - pk_down[i].t0);
+        for (unsigned int i = 0; i < sizeof(pk_down) / sizeof(pk_down[0]); i++) {
+            if (pk_down[i].deadline) {
+                long long left = pk_down[i].deadline - now_t;
                 if (left < 1) left = 1;
-                if (pto < 0 || left < pto) pto = (int)(left > 60000 ? 60000 : left);
+                if (pto < 0 || left < pto) pto = (int)left;
             }
         }
-        int pr = poll(pf, 4, pto);   /* a negative fd is skipped by poll */
-        if (pr > 0 && keyfd >= 0 && (pf[3].revents & (POLLIN | POLLERR | POLLHUP))) {
-            keydev_read();
-            if (!(pf[0].revents & POLLIN) && !(ifd >= 0 && (pf[1].revents & POLLIN)) && !(tapfd >= 0 && (pf[2].revents & POLLIN))) continue;
+        if (have_keydev && keyfd < 0 && !paused) {
+            long long left = key_reopen_at - now_t;
+            if (left < 1) left = 1;
+            if (pto < 0 || left < pto) pto = (int)left;
         }
+        int pr = poll(pf, 4, pto);   /* a negative fd is skipped by poll */
+        if (pr > 0 && !want_release && keyfd >= 0 && (pf[3].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)))
+            keydev_read();
+        if (pr > 0 && ifd >= 0 && (pf[1].revents & POLLIN)) inject_cmd(ifd);
+        if (pr >= 0 && !want_release) { keydev_sleep_check(); pk_check(); }
         if (pr > 0 && tapfd >= 0 && (pf[2].revents & (POLLIN | POLLERR | POLLHUP))) {
             tap_read();
             if (!(pf[0].revents & POLLIN) && !(ifd >= 0 && (pf[1].revents & POLLIN))) continue;
         }
-        if (pr > 0 && ifd >= 0 && (pf[1].revents & POLLIN)) { inject_cmd(ifd); if (!(pf[0].revents & POLLIN)) continue; }   /* nothing to time while idle: sleep until a touch or a signal */
         if (pr == 0) {
             /* idle tick: lets PENDING expire and long presses fire without new events */
             if (md == PENDING && now_ms() - t_down >= WINDOW_MS) {
@@ -2325,6 +2406,7 @@ int main(int argc, char **argv)
             continue;
         }
         if (pr < 0) { if (errno == EINTR) continue; break; }
+        if (!(pf[0].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) continue;
         /* read everything that is queued in one call: one event per read() kept a starved single-core reader even further
            behind the 64-event evdev buffer of the 3.0 kernels */
         static struct input_event rb[64];

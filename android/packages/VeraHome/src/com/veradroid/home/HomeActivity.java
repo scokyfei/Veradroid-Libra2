@@ -58,6 +58,7 @@ import java.util.Set;
  * Everything that has to reach the Kobo side goes through {@link HostLink}.
  */
 public class HomeActivity extends Activity {
+    private static boolean crashHookInstalled;
     // “恢复默认设置”交给宿主恢复默认的设置项（显示、手势、返回方式）
     static final String[] RESET_KEYS = { "KFB_SETTLE", "KFB_MODE", "KFB_FLASH", "KFB_CONTRAST", "KFB_DITHER", "KFB_INVERT", "KFB_LIGHTF", "KFB_DARKEN", "KFB_GESTURES",
         "KFB_ECLIPSE", "KFB_DARKCRUSH", "KFB_HEAVY_FLASH", "KFB_GCN", "KFB_NEWWIN", "KFB_SKIA_OPT", "KFB_FONT_GAMMA", "KFB_IMG_DITHER", "KFB_SCROLLDU", "KFB_IMG",
@@ -201,20 +202,29 @@ public class HomeActivity extends Activity {
         return i;
     }
 
+    private static void installCrashHook(final Context appCtx) {
+        // If VeraHome itself dies, queue a system diagnostic upload before the
+        // process goes away. The host watchdog catches native crashes separately.
+        synchronized (HomeActivity.class) {
+            if (crashHookInstalled) return;
+            final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+            Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+                @Override public void uncaughtException(Thread th, Throwable e) {
+                    if (!HostLink.isKobo()) DiagConsent.onCrash(appCtx);   // 先问再传（DiagConsent）：仅 Kindle 上游使用
+                    if (prev != null) prev.uncaughtException(th, e);
+                }
+            });
+            crashHookInstalled = true;
+        }
+    }
+
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         builtDpi = getResources().getConfiguration().densityDpi;
         Stats.pruneAsync(this);   // 偏好文件里过期的每日统计和已删书的进度键（一天最多一次，后台）
         standalone = getClass() != HomeActivity.class;
-        // If VeraHome itself dies, queue a system diagnostic upload before the
-        // process goes away. The host watchdog catches native crashes separately.
-        final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
-        Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
-            @Override public void uncaughtException(Thread th, Throwable e) {
-                if (!HostLink.isKobo()) DiagConsent.onCrash(getApplicationContext());   // 先问再传（DiagConsent）：仅 Kindle 上游使用
-                if (prev != null) prev.uncaughtException(th, e);
-            }
-        });
+        final Context appCtx = getApplicationContext();
+        installCrashHook(appCtx);
         pm = getPackageManager();
         prefs = Store.prefs(this, "home");
         Store.purgeLegacyCloud();

@@ -130,6 +130,11 @@ bgnice_fg_watch() {
 }
 
 bgnice_trim_tick() {
+    if [ -n "${_bgtrim_child:-}" ] && ! pid_alive "$_bgtrim_child"; then
+        wait "$_bgtrim_child" 2>/dev/null || true
+        _bgtrim_child=
+        rm -f "$W/bgtrim.pid"
+    fi
     [ -n "${_bgtrim_watch_until:-}${_bgtrim_pending:-}" ] || return 0
     local current previous pending last
     _bgtrim_clock || return 0
@@ -154,7 +159,7 @@ bgnice_trim_tick() {
     if [ "$((_bgtrim_now - _bgtrim_since))" -ge 15000 ]; then _bgtrim_pending=; return 0; fi
     [ -z "${_bgtrim_expected:-}" ] && [ "$((_bgtrim_now - _bgtrim_since))" -ge 2000 ] || return 0
     _bgtrim_quiet || return 0
-    alive "$W/bgtrim.pid" && return 0
+    { [ -n "${_bgtrim_child:-}" ] || alive "$W/bgtrim.pid"; } && return 0
     { read -r last < "$W/bgtrim/$pending"; } 2>/dev/null || last=
     case "$last" in
         ''|*[!0-9]*) ;;
@@ -167,7 +172,8 @@ bgnice_trim_tick() {
     printf '%s\n' "$_bgtrim_now" > "$W/bgtrim/$pending" || return 0
     _bgtrim_pending=
     _bgtrim_worker "$pending" "$current" 3<&- </dev/null >>"$LOG" 2>&1 &
-    printf '%s\n' "$!" > "$W/bgtrim.pid"
+    _bgtrim_child=$!
+    printf '%s\n' "$_bgtrim_child" > "$W/bgtrim.pid"
 }
 
 bgnice_tick() {

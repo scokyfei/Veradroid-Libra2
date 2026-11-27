@@ -180,7 +180,7 @@ public class HostService extends Service {
         }
         if (pkg.equals(lastFg)) return;
         // 微信读书自带完整时间/电量顶栏：自动隐藏 VeraHome 悬浮顶栏，避免双顶栏重叠并消除每分钟重绘唤醒
-        if (pkg.length() > 0 && !pkg.equals(getPackageName())) {
+        if (pkg.length() > 0) {
             StatusBarService.setAppSuppressed(this, "com.tencent.weread.eink".equals(pkg));
         }
         Cleaner.onForeground(this, pkg);   // 后台保留应用：用户应用到了前台，3 秒后按设置清掉多出来的
