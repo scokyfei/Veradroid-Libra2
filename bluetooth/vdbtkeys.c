@@ -49,6 +49,8 @@
 #define BITS_PER_LONG (sizeof(long) * 8)
 #define NLONGS(x) (((x) + BITS_PER_LONG - 1) / BITS_PER_LONG)
 #define TESTBIT(b, a) ((a[(b) / BITS_PER_LONG] >> ((b) % BITS_PER_LONG)) & 1)
+#define SETBIT(b, a) ((a)[(b) / BITS_PER_LONG] |= 1UL << ((b) % BITS_PER_LONG))
+#define CLRBIT(b, a) ((a)[(b) / BITS_PER_LONG] &= ~(1UL << ((b) % BITS_PER_LONG)))
 
 struct dev {
     int fd;            /* source evdev */
@@ -57,11 +59,14 @@ struct dev {
     char path[64], name[128], clone_node[160];
     int grabbed;
     int pending;       /* keyboard clone not yet visible in the container (no container pid yet) */
+    unsigned short mapped[KEY_CNT];  /* emitted key code + 1, or 0 when up */
+    unsigned long down[NLONGS(KEY_CNT)];
 };
 
 static FILE *logf_;
 static struct dev devs[MAXDEV];
 static int btkeys = -1;
+static unsigned char btkeys_ref[KEY_CNT];
 static const char *map = "volume";
 static int swap_dir;
 static const char *pidfile, *action;
@@ -307,7 +312,41 @@ static int make_clone(struct dev *dv) {
     return 0;
 }
 
+/* Release a page-turner source key. The caller emits SYN_REPORT if needed. */
+static int mapped_release(struct dev *dv, int c) {
+    int m = dv->mapped[c] - 1;
+    dv->mapped[c] = 0;
+    if (btkeys_ref[m] > 0) btkeys_ref[m]--;
+    if (btkeys_ref[m] != 0) return 0;
+    emit(btkeys, EV_KEY, m, 0);
+    return 1;
+}
+
+static void dev_release_keys(struct dev *dv) {
+    int sent = 0;
+    if (dv->kbd) {
+        if (dv->ufd < 0) return;
+        for (int k = 0; k < KEY_CNT; k++) {
+            if (!TESTBIT(k, dv->down)) continue;
+            CLRBIT(k, dv->down);
+            emit(dv->ufd, EV_KEY, k, 0);
+            sent = 1;
+        }
+        if (sent) emit(dv->ufd, EV_SYN, SYN_REPORT, 0);
+    } else {
+        for (int c = 0; c < KEY_CNT; c++)
+            if (dv->mapped[c]) sent |= mapped_release(dv, c);
+        if (sent) emit(btkeys, EV_SYN, SYN_REPORT, 0);
+    }
+}
+
+static void release_all_keys(void) {
+    for (int i = 0; i < MAXDEV; i++)
+        if (devs[i].fd >= 0) dev_release_keys(&devs[i]);
+}
+
 static void dev_close(struct dev *dv, const char *why) {
+    dev_release_keys(dv);
     lg("drop %s (%s): %s", dv->path, dv->name, why);
     if (dv->clone_node[0]) { unlink(dv->clone_node); dv->clone_node[0] = 0; }
     if (dv->ufd >= 0) { ioctl(dv->ufd, UI_DEV_DESTROY); close(dv->ufd); }
@@ -376,21 +415,51 @@ static void handle(struct dev *dv) {
         ssize_t r = read(dv->fd, e, sizeof e);
         if (r < 0) { if (errno == EAGAIN) return; dev_close(dv, strerror(errno)); return; }
         if (r == 0) { dev_close(dv, "eof"); return; }
-        if (released || dropping()) continue;     /* Kindle UI in front, or Android frozen: never queue */
+        if (released || dropping()) {            /* Kindle UI in front, or Android frozen: never queue */
+            dev_release_keys(dv);
+            continue;
+        }
         int n = r / sizeof e[0];
         for (int i = 0; i < n; i++) {
+            int c = e[i].code, v = e[i].value;
+            if (e[i].type == EV_SYN && c == SYN_DROPPED) {
+                dev_release_keys(dv);
+                continue;
+            }
             if (dv->kbd) {
-                if (e[i].type == EV_KEY && e[i].value == 1) poke_keepalive();
+                if (e[i].type == EV_KEY) {
+                    if (v == 1) poke_keepalive();
+                    if (c >= 0 && c < KEY_CNT) {
+                        if (v == 1) SETBIT(c, dv->down);
+                        else if (v == 0) CLRBIT(c, dv->down);
+                    }
+                }
                 if (dv->ufd >= 0 && write(dv->ufd, &e[i], sizeof e[i]) < 0) lg("kbd write: %s", strerror(errno));
                 continue;
             }
             if (e[i].type != EV_KEY) continue;
-            int c = e[i].code, v = e[i].value;
             if (v == 1) poke_keepalive();
             if (c == KEY_BRIGHTNESSUP || c == KEY_BRIGHTNESSDOWN) { if (v) run_action("light", c == KEY_BRIGHTNESSUP ? "+" : "-"); continue; }
             if (c == KEY_POWER) continue;               /* Kindle Remote "sleep": Kindle's powerd owns sleep */
-            int m = remap(c);
-            if (v == 1) { int d = direction(c); if (d) epd_dir(swap_dir ? -d : d); }   /* before Android draws the new page */
+            if (c < 0 || c >= KEY_CNT) continue;
+            int m = v != 1 && dv->mapped[c] ? dv->mapped[c] - 1 : remap(c);
+            if (m < 0 || m >= KEY_CNT) continue;
+            if (v == 1) {
+                if (dv->mapped[c] && dv->mapped[c] != m + 1 && mapped_release(dv, c))
+                    emit(btkeys, EV_SYN, SYN_REPORT, 0);
+                if (!dv->mapped[c]) {
+                    dv->mapped[c] = (unsigned short)(m + 1);
+                    if (btkeys_ref[m] < 255) btkeys_ref[m]++;
+                }
+                int d = direction(c);
+                if (d) epd_dir(swap_dir ? -d : d);   /* before Android draws the new page */
+            } else if (v == 0) {
+                if (dv->mapped[c]) {
+                    if (mapped_release(dv, c)) emit(btkeys, EV_SYN, SYN_REPORT, 0);
+                    continue;
+                }
+                if (btkeys_ref[m] != 0) continue;
+            }
             emit(btkeys, EV_KEY, m, v); emit(btkeys, EV_SYN, SYN_REPORT, 0);
             if (v == 1) lg("key %d -> %d", c, m);
         }
@@ -398,6 +467,7 @@ static void handle(struct dev *dv) {
 }
 
 static void set_grab(int on) {
+    if (!on) release_all_keys();
     for (int i = 0; i < MAXDEV; i++) {
         if (devs[i].fd < 0) continue;
         if (ioctl(devs[i].fd, EVIOCGRAB, on ? 1 : 0) == 0) devs[i].grabbed = on;

@@ -168,6 +168,7 @@ public class WifiActivity extends Activity {
             String e = m.get("error");
             boolean fresh = newNet != null && newNet.equals(name);
             String why = "timeout".equals(e) ? (fresh ? "40 秒内没有连上：密码可能不对，或者信号太弱" : "40 秒内没有连上：可能不在信号范围内，或者路由器的密码改过（改过的话请在 Kobo 设置里重新连一次）")
+                : "dhcp".equals(e) ? "已连上 Wi-Fi，但未获取到 IP 地址（DHCP 超时）"
                 : "auth".equals(e) ? "密码不对，路由器拒绝了连接，请重新输入"
                 : "notfound".equals(e) ? "附近没有找到这个网络，靠近路由器后再试"
                 : "needpsk".equals(e) ? "这个网络需要密码"

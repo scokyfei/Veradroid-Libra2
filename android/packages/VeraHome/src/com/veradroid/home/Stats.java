@@ -8,10 +8,13 @@ import android.os.BatteryManager;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Small local usage ledger: battery samples and reading time/pages. */
 final class Stats {
     private static final String P = "usage_stats";
+    private static final Object FG_LOCK = new Object();
+    private static final AtomicBoolean PRUNING = new AtomicBoolean(false);
 
     private Stats() { }
 
@@ -139,32 +142,34 @@ final class Stats {
         return false;
     }
 
-    static synchronized void trackForeground(Context c, String pkg) {
-        long nowUp = android.os.SystemClock.uptimeMillis();
-        long nowWall = System.currentTimeMillis();
-        if (fgReaderPkg != null && fgReaderStartUp > 0 && c != null) {
-            long dur = nowUp - fgReaderStartUp;
-            boolean sleeping = new java.io.File(HostLink.CTL + "sleep").exists();
-            // 结合宿主机 /dev/kfb/lasttouch 触摸时间戳：如果阅读中途放桌上超过 5 分钟无操作，只计到最后一次触摸后 5 分钟
-            long lastTouch = new java.io.File(HostLink.KFB + "lasttouch").lastModified();
-            if (lastTouch > 0 && fgReaderStartWall > 0 && nowWall > lastTouch + 5L * 60000L) {
-                long activeEnd = Math.max(fgReaderStartWall, lastTouch) + 5L * 60000L;
-                long touchDur = Math.max(0L, activeEnd - fgReaderStartWall);
-                if (touchDur < dur) dur = touchDur;
+    static void trackForeground(Context c, String pkg) {
+        synchronized (FG_LOCK) {
+            long nowUp = android.os.SystemClock.uptimeMillis();
+            long nowWall = System.currentTimeMillis();
+            if (fgReaderPkg != null && fgReaderStartUp > 0 && c != null) {
+                long dur = nowUp - fgReaderStartUp;
+                boolean sleeping = new java.io.File(HostLink.CTL + "sleep").exists();
+                // 结合宿主机 /dev/kfb/lasttouch 触摸时间戳：如果阅读中途放桌上超过 5 分钟无操作，只计到最后一次触摸后 5 分钟
+                long lastTouch = new java.io.File(HostLink.KFB + "lasttouch").lastModified();
+                if (lastTouch > 0 && fgReaderStartWall > 0 && nowWall > lastTouch + 5L * 60000L) {
+                    long activeEnd = Math.max(fgReaderStartWall, lastTouch) + 5L * 60000L;
+                    long touchDur = Math.max(0L, activeEnd - fgReaderStartWall);
+                    if (touchDur < dur) dur = touchDur;
+                }
+                if (!sleeping && dur >= 5000L) {
+                    if (dur > 30L * 60000L) dur = 30L * 60000L;   // 单段无切换兜底封顶 30 分钟
+                    addAppReading(c, fgReaderPkg, dur, 0);
+                }
             }
-            if (!sleeping && dur >= 5000L) {
-                if (dur > 30L * 60000L) dur = 30L * 60000L;   // 单段无切换兜底封顶 30 分钟
-                addAppReading(c, fgReaderPkg, dur, 0);
+            if (isReaderApp(pkg)) {
+                fgReaderPkg = pkg;
+                fgReaderStartUp = nowUp;
+                fgReaderStartWall = nowWall;
+            } else {
+                fgReaderPkg = null;
+                fgReaderStartUp = 0L;
+                fgReaderStartWall = 0L;
             }
-        }
-        if (isReaderApp(pkg)) {
-            fgReaderPkg = pkg;
-            fgReaderStartUp = nowUp;
-            fgReaderStartWall = nowWall;
-        } else {
-            fgReaderPkg = null;
-            fgReaderStartUp = 0L;
-            fgReaderStartWall = 0L;
         }
     }
 
@@ -199,15 +204,17 @@ final class Stats {
         return out;
     }
 
-    static synchronized void resetReading(Context c) {
-        SharedPreferences sp = p(c);
-        SharedPreferences.Editor ed = sp.edit();
-        for (String k : new java.util.ArrayList<String>(sp.getAll().keySet())) {
-            if (k.startsWith("read.")) ed.remove(k);
+    static void resetReading(Context c) {
+        synchronized (FG_LOCK) {
+            SharedPreferences sp = p(c);
+            SharedPreferences.Editor ed = sp.edit();
+            for (String k : new java.util.ArrayList<String>(sp.getAll().keySet())) {
+                if (k.startsWith("read.")) ed.remove(k);
+            }
+            ed.apply();
+            READ_MEMO.clear();
+            fgReaderStartUp = fgReaderPkg != null ? android.os.SystemClock.uptimeMillis() : 0L;
         }
-        ed.apply();
-        READ_MEMO.clear();
-        fgReaderStartUp = fgReaderPkg != null ? android.os.SystemClock.uptimeMillis() : 0L;
     }
 
     static String[] readingLines(Context c) {
@@ -320,53 +327,69 @@ final class Stats {
         } }, "prefs-prune").start();
     }
 
-    static synchronized void prune(Context c) {
-        SharedPreferences sp = p(c);
-        String today = day();
-        if (today.equals(sp.getString("__pruned", ""))) return;
-        long t0 = android.os.SystemClock.uptimeMillis();
-        String cut = new SimpleDateFormat("yyyyMMdd", Locale.US).format(new Date(System.currentTimeMillis() - 62L * 86400000L));
-        SharedPreferences.Editor e = sp.edit();
-        int nu = 0;
-        for (String k : new java.util.ArrayList<String>(sp.getAll().keySet())) {
-            if (!(k.startsWith("batt.") || k.startsWith("read."))) continue;
-            int a = k.indexOf('.') + 1, b = k.indexOf('.', a);
-            if (b - a != 8) continue;                               // read.total.* 等不是日期的不动
-            String d = k.substring(a, b);
-            if (d.compareTo(cut) < 0) { e.remove(k); nu++; }
-        }
-        e.putString("__pruned", today).apply();
+    static void prune(Context c) {
+        if (!PRUNING.compareAndSet(false, true)) return;
+        try {
+            SharedPreferences sp = p(c);
+            String today = day();
+            if (today.equals(sp.getString("__pruned", ""))) return;
+            long t0 = android.os.SystemClock.uptimeMillis();
+            String cut = new SimpleDateFormat("yyyyMMdd", Locale.US).format(new Date(System.currentTimeMillis() - 62L * 86400000L));
+            SharedPreferences.Editor e = sp.edit();
+            int nu = 0;
+            for (String k : new java.util.ArrayList<String>(sp.getAll().keySet())) {
+                if (!(k.startsWith("batt.") || k.startsWith("read."))) continue;
+                int a = k.indexOf('.') + 1, b = k.indexOf('.', a);
+                if (b - a != 8) continue;                               // read.total.* 等不是日期的不动
+                String d = k.substring(a, b);
+                if (d.compareTo(cut) < 0) { e.remove(k); nu++; }
+            }
+            e.putString("__pruned", today).apply();
 
-        SharedPreferences rp = Store.prefs(c, "reader");
-        java.util.Map<String, ?> all = rp.getAll();
-        java.util.Map<String, java.util.List<String>> byPath = new java.util.HashMap<String, java.util.List<String>>();
-        for (String k : all.keySet())
-            for (String px : READER_PFX)
-                if (k.startsWith(px)) {
-                    String path = k.substring(px.length());
-                    java.util.List<String> l = byPath.get(path);
-                    if (l == null) { l = new java.util.ArrayList<String>(); byPath.put(path, l); }
-                    l.add(k);
-                    break;
-                }
-        long old = System.currentTimeMillis() - 60L * 86400000L;
-        SharedPreferences.Editor re = rp.edit();
-        int nb = 0, nk = 0;
-        for (java.util.Map.Entry<String, java.util.List<String>> en : byPath.entrySet()) {
-            String path = en.getKey();
-            if (!path.startsWith("/")) continue;
-            java.io.File f = new java.io.File(path);
-            if (f.exists()) continue;
-            java.io.File dir = f.getParentFile();
-            String[] sib = dir == null ? null : dir.list();
-            if (sib == null || sib.length == 0) continue;            // 文件夹不在 / 是空的（书库没挂上）：不能断定书没了
-            Object r = all.get("r:" + path);
-            if (r instanceof Long && (Long) r > old) continue;        // 最近读过：可能只是暂时挪开了
-            for (String k : en.getValue()) { re.remove(k); nk++; }
-            nb++;
+            SharedPreferences rp = Store.prefs(c, "reader");
+            java.util.Map<String, ?> all = rp.getAll();
+            java.util.Map<String, java.util.List<String>> byPath = new java.util.HashMap<String, java.util.List<String>>();
+            for (String k : all.keySet())
+                for (String px : READER_PFX)
+                    if (k.startsWith(px)) {
+                        String path = k.substring(px.length());
+                        java.util.List<String> l = byPath.get(path);
+                        if (l == null) { l = new java.util.ArrayList<String>(); byPath.put(path, l); }
+                        l.add(k);
+                        break;
+                    }
+            long old = System.currentTimeMillis() - 60L * 86400000L;
+            java.util.List<java.util.Map.Entry<String, java.util.List<String>>> stale =
+                new java.util.ArrayList<java.util.Map.Entry<String, java.util.List<String>>>();
+            for (java.util.Map.Entry<String, java.util.List<String>> en : byPath.entrySet()) {
+                String path = en.getKey();
+                if (!path.startsWith("/")) continue;
+                java.io.File f = new java.io.File(path);
+                if (f.exists()) continue;
+                java.io.File dir = f.getParentFile();
+                String[] sib = dir == null ? null : dir.list();
+                if (sib == null || sib.length == 0) continue;            // 文件夹不在 / 是空的（书库没挂上）：不能断定书没了
+                Object r = all.get("r:" + path);
+                if (r instanceof Long && (Long) r > old) continue;        // 最近读过：可能只是暂时挪开了
+                stale.add(en);
+            }
+
+            SharedPreferences.Editor re = rp.edit();
+            int nb = 0, nk = 0;
+            for (java.util.Map.Entry<String, java.util.List<String>> en : stale) {
+                String path = en.getKey();
+                if (new java.io.File(path).exists()) continue;
+                try {
+                    if (rp.getLong("r:" + path, 0L) > old) continue;
+                } catch (ClassCastException ignored) { }
+                for (String k : en.getValue()) { re.remove(k); nk++; }
+                nb++;
+            }
+            if (nk > 0) re.apply();
+            android.util.Log.i("VeraHome", "prefs prune: " + nu + " old daily stats keys, " + nb + " missing books (" + nk + " keys), "
+                + (android.os.SystemClock.uptimeMillis() - t0) + " ms");
+        } finally {
+            PRUNING.set(false);
         }
-        if (nk > 0) re.apply();
-        android.util.Log.i("VeraHome", "prefs prune: " + nu + " old daily stats keys, " + nb + " missing books (" + nk + " keys), "
-            + (android.os.SystemClock.uptimeMillis() - t0) + " ms");
     }
 }

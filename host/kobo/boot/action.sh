@@ -27,8 +27,15 @@ send() { kill -0 "$(cat "$W/cmd.pid" 2>/dev/null)" 2>/dev/null || return 0; ( ec
 power_send() { [ -p "$W/power.fifo" ] && ( echo "$1" > "$W/power.fifo" ) & }
 
 POS=t
-# Non-blocking O_RDWR FIFO write (matches freeze.sh vinput_reset): avoids 2 subshells + 3s sleep per gesture.
-fifo_put() { [ -p "$X/epd.fifo" ] && printf '%s\n' "$1" 1<>"$X/epd.fifo" 2>/dev/null || true; }
+# Skip the optional badge if neither timeout syntax is available.
+fifo_put() {
+    [ -p "$X/epd.fifo" ] || return 0
+    if timeout 1 true 2>/dev/null; then
+        timeout 1 sh -c 'printf "%s\n" "$1" > "$2"' _ "$1" "$X/epd.fifo" 2>/dev/null || true
+    elif timeout -t 1 true 2>/dev/null; then
+        timeout -t 1 sh -c 'printf "%s\n" "$1" > "$2"' _ "$1" "$X/epd.fifo" 2>/dev/null || true
+    fi
+}
 badge() {
     [ -p "$X/epd.fifo" ] && kill -0 "$(cat "$W/epd.pid" 2>/dev/null)" 2>/dev/null || return 0
     fifo_put "BADGE $1 $2 $3 $4"

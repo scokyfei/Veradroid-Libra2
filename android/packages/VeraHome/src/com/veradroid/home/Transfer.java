@@ -30,12 +30,16 @@ import java.net.Socket;
 import java.net.URLDecoder;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 
 /**
  * Wireless file transfer: a small web server inside the system. A phone or computer on the same Wi-Fi opens
@@ -102,7 +106,9 @@ final class Transfer {
     private final ExecutorService pool = Executors.newFixedThreadPool(16);
     private final java.util.concurrent.Semaphore connLimit = new java.util.concurrent.Semaphore(16);
     private final SecureRandom rnd = new SecureRandom();
-    private ServerSocket server;
+    private volatile ServerSocket server;
+    private Thread acceptThread;
+    private Set<Socket> sessionSockets;
     private volatile boolean running;
     private int port = PORT;
     private String lastError = "";
@@ -201,28 +207,33 @@ final class Transfer {
         try { setIdleMinutes(Store.prefs(ctx, "home").getInt("xfer_idle", 30)); } catch (Throwable ignored) { }
         running = true;
         lastUse = System.currentTimeMillis();
-        pool.execute(new Runnable() { @Override public void run() { acceptLoop(); } });
+        final ServerSocket ss = server;
+        final Set<Socket> socks = Collections.synchronizedSet(new HashSet<Socket>());
+        sessionSockets = socks;
+        acceptThread = new Thread(new Runnable() { @Override public void run() { acceptLoop(ss, socks); } }, "transfer-accept-" + port);
+        acceptThread.setDaemon(true);
+        acceptThread.start();
         HostLink.cmd("fwd " + port);
         main.postDelayed(idleCheck, 30000);
         return true;
     }
 
-    /** 监听 port。先按 Android 的默认（"::"，IPv6 双栈）绑；老 Kobo 内核（3.0 / 4.1）没有 IPv6，这样绑一定是
-     * 失败（PW4 模拟器 strace：socket 已经是 AF_INET，bind 在 Java 里转换地址时就抛了异常，根本没发 bind 系统调用），以前 start() 就默默返回 false：传书页一直
-     * “传输已关闭”，点“打开传输”没反应（用户诊断：PW4 / Oasis，0.8.10）。这时改绑 IPv4 的 0.0.0.0。 */
+    /** Kobo 直接绑定 IPv4。其他设备先试 Android 默认的 IPv6 双栈。 */
     static ServerSocket open(int p) throws IOException {
-        IOException first;
-        ServerSocket s = new ServerSocket();
-        try {
-            s.setReuseAddress(true);
-            s.bind(new InetSocketAddress(p));
-            return s;
-        } catch (IOException e) {
-            first = e;
-            try { s.close(); } catch (Exception ignored) { }
+        if (!HostLink.isKobo()) {
+            IOException first;
+            ServerSocket s = new ServerSocket();
+            try {
+                s.setReuseAddress(true);
+                s.bind(new InetSocketAddress(p));
+                return s;
+            } catch (IOException e) {
+                first = e;
+                try { s.close(); } catch (Exception ignored) { }
+            }
+            if (first instanceof java.net.BindException && !afNoSupport(first)) throw first;   // 真被占了：换端口
+            android.util.Log.i("Transfer", "port " + p + ": default bind failed (" + first + "), binding 0.0.0.0");
         }
-        if (first instanceof java.net.BindException && !afNoSupport(first)) throw first;   // 真被占了：换端口
-        android.util.Log.i("Transfer", "port " + p + ": default bind failed (" + first + "), binding 0.0.0.0");
         ServerSocket s4 = new ServerSocket();
         try {
             s4.setReuseAddress(true);
@@ -252,25 +263,59 @@ final class Transfer {
     synchronized void stop() {
         if (!running) return;
         running = false;
-        try { server.close(); } catch (Exception ignored) { }
+        ServerSocket ss = server;
         server = null;
+        Set<Socket> socks = sessionSockets;
+        sessionSockets = null;
+        Thread at = acceptThread;
+        acceptThread = null;
+        if (ss != null) try { ss.close(); } catch (Exception ignored) { }
+        if (at != null) at.interrupt();
+        if (socks != null) for (Socket s : socks.toArray(new Socket[0])) closeSocket(s);
         main.removeCallbacks(idleCheck);
         HostLink.cmd("fwdoff");
     }
 
-    private void acceptLoop() {
-        while (running) {
+    private static void closeSocket(Socket s) {
+        try { s.close(); } catch (Exception ignored) { }
+    }
+
+    private void acceptLoop(final ServerSocket ss, final Set<Socket> socks) {
+        while (running && server == ss && !ss.isClosed()) {
+            final Socket s;
             try {
-                final Socket s = server.accept();
-                if (!connLimit.tryAcquire()) {
-                    try { s.close(); } catch (Exception ignored) { }
-                    continue;
-                }
-                pool.execute(new Runnable() { @Override public void run() {
-                    try { handle(s); } finally { connLimit.release(); }
-                } });
+                s = ss.accept();
             } catch (Exception e) {
-                if (!running) break;
+                if (!running || server != ss || ss.isClosed()) break;
+                continue;
+            }
+            if (!running || server != ss) {
+                closeSocket(s);
+                break;
+            }
+            if (!connLimit.tryAcquire()) {
+                closeSocket(s);
+                continue;
+            }
+            socks.add(s);
+            if (!running || server != ss) {
+                socks.remove(s);
+                closeSocket(s);
+                connLimit.release();
+                break;
+            }
+            try {
+                pool.execute(new Runnable() { @Override public void run() {
+                    try { handle(s); } finally {
+                        socks.remove(s);
+                        closeSocket(s);
+                        connLimit.release();
+                    }
+                } });
+            } catch (RejectedExecutionException e) {
+                socks.remove(s);
+                closeSocket(s);
+                connLimit.release();
             }
         }
     }
@@ -298,8 +343,6 @@ final class Transfer {
             out.flush();
         } catch (Throwable e) {
             android.util.Log.e("Transfer", "request failed", e);
-        } finally {
-            try { s.close(); } catch (Exception ignored) { }
         }
     }
 

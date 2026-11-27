@@ -77,8 +77,18 @@ zram_on() {
     echo "${VM_SWAPPINESS:-100}" > /proc/sys/vm/swappiness
     echo 0 > /proc/sys/vm/page-cluster
     if [ "${SQUEEZE_MB:-0}" -gt 0 ] && [ -x "$VD/bin/vdsqueeze" ]; then
-        sq_out=$("$VD/bin/vdsqueeze" "$SQUEEZE_MB" 2>/dev/null || true)
-        [ -n "$sq_out" ] && t "$sq_out"
+        set -- $(awk -v min="${SQUEEZE_MIN_AVAIL_MB:-180}" '
+            BEGIN { avail = min }
+            /^MemAvailable:/ { avail = int($2 / 1024) }
+            /^SwapFree:/ { swap = int($2 / 1024) }
+            END { print avail, swap + 0 }' /proc/meminfo)
+        avail_mb=${1:-${SQUEEZE_MIN_AVAIL_MB:-180}}; swap_free_mb=${2:-0}
+        if [ "$avail_mb" -lt "${SQUEEZE_MIN_AVAIL_MB:-180}" ] && [ "$swap_free_mb" -ge 32 ]; then
+            sq_out=$("$VD/bin/vdsqueeze" "$SQUEEZE_MB" 2>/dev/null || true)
+            [ -n "$sq_out" ] && t "$sq_out"
+        else
+            t "squeeze: skipped (MemAvailable=${avail_mb}MB, SwapFree=${swap_free_mb}MB, min_avail=${SQUEEZE_MIN_AVAIL_MB:-180}MB)"
+        fi
     fi
 }
 

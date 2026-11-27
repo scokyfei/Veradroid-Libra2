@@ -210,22 +210,64 @@ st_recover() {
         elif [ "$ph" = check ]; then
             rm -f "$ST_STATE"; st_last rolledback "$op" "$from" "$to" interrupted
         elif ! st_fsck; then
-            rm -f "$ST_STATE"; st_last failed "$op" "$from" "$to" fsck
+            st_last failed "$op" "$from" "$to" fsck
+            st_notify_last
+            return 1
         elif [ "$op" = shrink ]; then
             fk=$(st_fs_kb)
-            if [ -n "$fk" ] && [ "$fk" -le $((to * 1024)) ] && st_cut "$to" && st_fsck; then
+            if [ -n "$fk" ] && [ "$fk" -le $((to * 1024)) ] && st_cut "$to"; then
+                if ! st_fsck; then
+                    st_last failed shrink "$from" "$(st_img_mb)" recover
+                    st_notify_last
+                    return 1
+                fi
                 rm -f "$ST_STATE"; st_last ok shrink "$from" "$to" finished-after-interruption
             else
-                st_needs_fill && st_fill
+                if st_needs_fill && ! { st_fill && st_fsck; }; then
+                    st_last failed shrink "$from" "$(st_img_mb)" recover
+                    st_notify_last
+                    return 1
+                fi
                 rm -f "$ST_STATE"; st_last rolledback shrink "$from" "$(st_img_mb)" interrupted
             fi
         else
-            if [ "$(st_img_mb)" -lt "$to" ]; then
+            rec_ok=1; rec_err=; rec_fill_failed=0
+            cur_mb=$(st_img_mb)
+            if [ "${cur_mb:-0}" -lt "$to" ]; then
                 kf=$(df -kP /mnt/onboard 2>/dev/null | awk 'NR == 2 { printf "%d", $4 / 1024 }')
-                if st_isfat && [ $((to - $(st_img_mb) + ST_KEEP)) -gt "${kf:-0}" ]; then :; else st_extend "$to"; fi
+                if [ $((to - cur_mb + ST_KEEP)) -gt "${kf:-0}" ]; then
+                    st_log "grow recovery: only ${kf:-0} MB free, need $((to - cur_mb + ST_KEEP)) MB"
+                    rec_ok=0; rec_err=nospace
+                elif ! st_extend "$to"; then
+                    st_log "grow recovery: could not extend image to $to MB"
+                    rec_ok=0; rec_err=extend
+                fi
             fi
-            if st_needs_fill; then st_fill; st_fsck; fi
-            rm -f "$ST_STATE"; st_last ok grow "$from" "$(( $(st_fs_kb || echo 0) / 1024 ))" finished-after-interruption
+            if st_needs_fill; then
+                if ! st_fill; then
+                    st_log "grow recovery: resize2fs failed"
+                    rec_ok=0; rec_err=${rec_err:-resize}; rec_fill_failed=1
+                fi
+                if ! st_fsck; then
+                    st_log "grow recovery: filesystem check after resize failed"
+                    rec_ok=0; rec_err=fsck
+                fi
+            fi
+            fk=$(st_fs_kb || echo 0)
+            fs_mb=$((fk / 1024))
+            cur_mb=$(st_img_mb || echo 0)
+            if [ "$rec_ok" = 1 ] && [ "$fk" -gt 0 ] && [ "${cur_mb:-0}" -ge "$to" ] &&
+                [ "$fs_mb" -ge $((to - 8)) ] && ! st_needs_fill; then
+                rm -f "$ST_STATE"; st_last ok grow "$from" "$fs_mb" finished-after-interruption
+            else
+                st_last failed grow "$from" "$fs_mb" "${rec_err:-recover}"
+                st_notify_last
+                if [ "$rec_err" = fsck ] || [ "$rec_fill_failed" = 1 ] || [ "$fk" -le 0 ] || st_needs_fill; then
+                    return 1
+                fi
+                # Retry this marker on the next boot before processing another grow.
+                return 0
+            fi
         fi
         st_notify_last
     fi
@@ -240,7 +282,11 @@ st_recover() {
             if st_fsck && st_extend "$to" && st_fill && st_fsck; then
                 st_last ok grow "$from" "$to" auto; st_notify "grown $from $to"
             else
-                st_cut "$from"; st_last failed grow "$from" "$to" offline
+                st_last failed grow "$from" "$to" offline
+                if ! { st_cut "$from" && st_fsck; }; then
+                    st_notify_last
+                    return 1
+                fi
             fi
             rm -f "$ST_STATE"
         fi

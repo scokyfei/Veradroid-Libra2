@@ -84,9 +84,13 @@ wifi_connect() {
             sleep 1; i=$((i + 1))
             [ "$(kobo_wifi_current)" = "$want" ] && [ -n "$(kobo_wifi_ip)" ] && break
         done
-        if [ "$(kobo_wifi_current)" = "$want" ]; then
+        cur=$(kobo_wifi_current)
+        ip=$(kobo_wifi_ip)
+        if [ "$cur" = "$want" ] && [ -n "$ip" ]; then
             hostnet_write 2>/dev/null || true
             wifi_result ok=1 "essid=$hex"
+        elif [ "$cur" = "$want" ]; then
+            wifi_result ok=0 "error=dhcp" "essid=$hex"
         else
             wifi_result ok=0 "error=timeout" "essid=$hex"
         fi

@@ -51,9 +51,11 @@ final class BlocksFiles {
     private TextView pathText, countText, capText;
     private Blocks.Pager pager;
     private Blocks.SegBar segBar;
-    private final Map<String, File[]> dirCache = new HashMap<String, File[]>();
-    private static List<File> images;
-    private static boolean findingImages;
+    private final Map<String, Entry[]> dirCache = new HashMap<String, Entry[]>();
+    private final java.util.Set<String> listing = new java.util.HashSet<String>();
+    private int dirGen = 0;
+    private List<Entry> images;
+    private boolean findingImages;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     BlocksFiles(BlocksHome home) { h = home; a = home.a; }
@@ -166,7 +168,23 @@ final class BlocksFiles {
     }
 
     /** 一行：左边类型（文件夹图标 / 格式角标），中间名字，右边说明；整行可点。 */
-    private interface Item { String name(); String meta(); String type(); void open(); boolean folder(); File file(); }
+    private interface Item { String name(); String meta(); String type(); void open(); boolean folder(); File file(); long mtime(); long length(); }
+
+    private static final class Entry {
+        final File file;
+        final String name;
+        final boolean dir;
+        final long mtime;
+        final long length;
+
+        Entry(File f) {
+            file = f;
+            name = f.getName();
+            dir = f.isDirectory();
+            mtime = f.lastModified();
+            length = f.length();
+        }
+    }
 
     private void render() {
         if (list == null || perPage <= 0) return;
@@ -194,7 +212,11 @@ final class BlocksFiles {
         pager.set(page + 1, pages);
     }
 
-    private boolean loading() { return (seg == 2 && findingImages) || (seg == 1 && !ROOT.equals(path) && (path.startsWith(Transfer.KINDLE) || path.startsWith("/data/media/0/KoboBooks")) && !dirCache.containsKey(path)); }
+    private static boolean isSlowDir(String p) {
+        return p != null && (p.startsWith(Transfer.KINDLE) || p.startsWith("/data/media/0/KoboBooks"));
+    }
+
+    private boolean loading() { return (seg == 2 && findingImages) || (seg == 1 && isSlowDir(path) && !dirCache.containsKey(path)); }
 
     private String empty() {
         if (loading()) return seg == 2 ? "正在查找图片" : "正在读取文件夹";
@@ -228,9 +250,7 @@ final class BlocksFiles {
         if (seg != 0 && seg != 3 && sortBy != 0) {
             java.util.Collections.sort(keep, new Comparator<Item>() { @Override public int compare(Item x, Item y) {
                 if (x.folder() != y.folder()) return x.folder() ? -1 : 1;
-                File fx = x.file(), fy = y.file();
-                if (fx == null || fy == null) return 0;
-                return sortBy == 1 ? Long.compare(fy.lastModified(), fx.lastModified()) : Long.compare(fy.length(), fx.length());
+                return sortBy == 1 ? Long.compare(y.mtime(), x.mtime()) : Long.compare(y.length(), x.length());
             } });
         }
         head.addAll(keep);
@@ -388,8 +408,7 @@ final class BlocksFiles {
 
     /** 文件变了：丢掉文件夹缓存，后台重扫书库，重画这一页。 */
     private void changedOnDisk(File dir) {
-        dirCache.clear();
-        images = null;
+        forget();
         Lib.scan(a, 0);
         render();
         a.changed();
@@ -420,21 +439,20 @@ final class BlocksFiles {
             }
             if (!ROOT.equals(path)) out.add(new Item() {
                 public String name() { return "上一级"; } public String meta() { return ""; } public String type() { return ""; }
-                public boolean folder() { return true; } public void open() { up(); a.changed(); } public File file() { return null; } });
-            File[] fs = list(path);
+                public boolean folder() { return true; } public void open() { up(); a.changed(); } public File file() { return null; }
+                public long mtime() { return 0L; } public long length() { return 0L; } });
+            Entry[] fs = list(path);
             if (fs == null) break;
-            for (File f : fs) {
-                if (f.getName().startsWith(".")) continue;
-                if (f.isDirectory()) out.add(folder(f.getName(), f.getAbsolutePath()));
+            for (Entry e : fs) {
+                if (e.dir && !e.name.startsWith(".")) out.add(fileItem(e));
             }
-            for (File f : fs) {
-                if (f.getName().startsWith(".") || f.isDirectory()) continue;
-                out.add(fileItem(f));
+            for (Entry e : fs) {
+                if (!e.dir && !e.name.startsWith(".")) out.add(fileItem(e));
             }
             break;
         case 2:
             if (images == null) findImages();
-            if (images != null) for (File f : images) out.add(fileItem(f));
+            if (images != null) for (Entry e : images) out.add(fileItem(e));
             break;
         case 3:
             for (Map.Entry<String, ?> e : new java.util.TreeMap<String, Object>(Store.prefs(a, "reader").getAll()).entrySet()) {
@@ -451,6 +469,8 @@ final class BlocksFiles {
                         public String type() { return "书签"; }
                         public boolean folder() { return false; }
                         public File file() { return null; }
+                        public long mtime() { return 0L; }
+                        public long length() { return 0L; }
                         public void open() { if (b.file.isFile()) openAt(b, mark); else VeraToast.show(a, "这本书已经不在了"); }
                     });
                 }
@@ -466,6 +486,8 @@ final class BlocksFiles {
             public boolean folder() { return true; }
             public void open() { path = p; page = 0; render(); a.changed(); }
             public File file() { return null; }
+            public long mtime() { return 0L; }
+            public long length() { return 0L; }
         };
     }
 
@@ -477,21 +499,31 @@ final class BlocksFiles {
             public boolean folder() { return false; }
             public void open() { Lib.open(a, b); }
             public File file() { return b.file; }
+            public long mtime() { return b.mtime; }
+            public long length() { return b.size; }
         };
     }
 
-    private Item fileItem(final File f) {
-        final String ext = Lib.ext(f.getName());
-        final boolean book = Lib.isBook(f.getName());
-        final boolean img = isImage(f.getName());
+    private Item fileItem(final Entry e) {
+        final File f = e.file;
+        final String ext = Lib.ext(e.name);
+        final boolean book = !e.dir && Lib.isBook(e.name);
+        final boolean img = !e.dir && isImage(e.name);
         return new Item() {
-            public String name() { return f.getName(); }
-            public String meta() { Lib.Book b = book ? known(f.getAbsolutePath()) : null; return b != null && b.lastRead > 1 ? b.percent + "%" : BlocksCards.size(f.length()); }
+            public String name() { return e.name; }
+            public String meta() {
+                if (e.dir) return "";
+                Lib.Book b = book ? known(f.getAbsolutePath()) : null;
+                return b != null && b.lastRead > 1 ? b.percent + "%" : BlocksCards.size(e.length);
+            }
             public String type() { return ext.length() > 4 ? ext.substring(0, 4) : ext; }
-            public boolean folder() { return false; }
-            public File file() { return f; }
+            public boolean folder() { return e.dir; }
+            public File file() { return e.dir ? null : f; }
+            public long mtime() { return e.mtime; }
+            public long length() { return e.length; }
             public void open() {
-                if (book) Lib.open(a, book(f.getAbsolutePath()));
+                if (e.dir) { path = f.getAbsolutePath(); page = 0; render(); a.changed(); }
+                else if (book) Lib.open(a, book(f.getAbsolutePath()));
                 else if (img) viewImage(f);
                 else VeraToast.show(a, "这种文件在这里只能看，不能打开");
             }
@@ -531,37 +563,59 @@ final class BlocksFiles {
     private static Lib.Book book(String p) { Lib.Book b = known(p); return b != null ? b : new Lib.Book(p); }
 
     /** 列一个文件夹：内部存储当场列；Kobo 书库（FUSE）后台列，列完再画一次。 */
-    private File[] list(final String p) {
-        File[] c = dirCache.get(p);
+    private Entry[] list(final String p) {
+        Entry[] c = dirCache.get(p);
         if (c != null) return c;
-        if (!p.startsWith(Transfer.KINDLE)) { c = sorted(new File(p).listFiles()); dirCache.put(p, c); return c; }
+        if (!isSlowDir(p)) { c = sorted(new File(p).listFiles()); dirCache.put(p, c); return c; }
+        if (!listing.add(p)) return null;
+        final int gen = dirGen;
         new Thread(new Runnable() { @Override public void run() {
             Ui.lowPriority();
-            final File[] fs = sorted(new File(p).listFiles());
-            ui.post(new Runnable() { @Override public void run() { dirCache.put(p, fs); if (p.equals(path) && seg == 1) { render(); a.changed(); } } });
+            final Entry[] fs = sorted(new File(p).listFiles());
+            ui.post(new Runnable() { @Override public void run() {
+                if (gen != dirGen) return;
+                listing.remove(p);
+                dirCache.put(p, fs);
+                if (p.equals(path) && seg == 1) { render(); a.changed(); }
+            } });
         } }, "files-list").start();
         return null;
     }
 
-    private static File[] sorted(File[] fs) {
-        if (fs == null) return new File[0];
+    private static Entry[] sorted(File[] fs) {
+        if (fs == null) return new Entry[0];
+        Entry[] entries = new Entry[fs.length];
+        for (int i = 0; i < fs.length; i++) entries[i] = new Entry(fs[i]);
         final java.text.Collator zh = java.text.Collator.getInstance(Locale.CHINA);
-        Arrays.sort(fs, new Comparator<File>() { @Override public int compare(File x, File y) { return zh.compare(x.getName(), y.getName()); } });
-        return fs;
+        Arrays.sort(entries, new Comparator<Entry>() { @Override public int compare(Entry x, Entry y) { return zh.compare(x.name, y.name); } });
+        return entries;
     }
 
     private void findImages() {
         if (findingImages) return;
         findingImages = true;
+        final int gen = dirGen;
         new Thread(new Runnable() { @Override public void run() {
             Ui.lowPriority();
-            final List<File> l = Theme.findImages();
-            ui.post(new Runnable() { @Override public void run() { images = l; findingImages = false; if (seg == 2) { render(); a.changed(); } } });
+            final List<Entry> found = new ArrayList<Entry>();
+            for (File f : Theme.findImages()) found.add(new Entry(f));
+            ui.post(new Runnable() { @Override public void run() {
+                if (gen != dirGen) return;
+                images = found;
+                findingImages = false;
+                if (seg == 2) { render(); a.changed(); }
+            } });
         } }, "files-images").start();
     }
 
     /** 新的书 / 图片进来以后，下次进文件页重新列。 */
-    void forget() { dirCache.clear(); images = null; }
+    void forget() {
+        dirGen++;
+        dirCache.clear();
+        listing.clear();
+        images = null;
+        findingImages = false;
+    }
 
     private void viewImage(final File f) {
         final Dialog d = new Dialog(a, android.R.style.Theme_Black_NoTitleBar_Fullscreen);

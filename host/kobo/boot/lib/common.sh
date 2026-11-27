@@ -165,19 +165,25 @@ alive() {
 }
 log_release() { :; }
 
-vd_timeout() {
-    vt_s=$1; shift
+vd_timeout_init() {
     if [ -z "${VD_TMO_STYLE:-}" ]; then
         if timeout 5 true 2>/dev/null; then VD_TMO_STYLE=new
         elif timeout -t 5 true 2>/dev/null; then VD_TMO_STYLE=old
         else VD_TMO_STYLE=none; fi
     fi
+}
+
+vd_timeout() {
+    vt_s=$1; shift
+    vd_timeout_init
     case $VD_TMO_STYLE in new) timeout "$vt_s" "$@" ;; old) timeout -t "$vt_s" "$@" ;; *) "$@" ;; esac
 }
 
 epd_send() {
     [ -p "$X/epd.fifo" ] && alive "$W/epd.pid" || return 1
-    printf '%s\n' "$*" 1<>"$X/epd.fifo" 2>/dev/null
+    vd_timeout_init
+    [ "$VD_TMO_STYLE" != none ] || return 1
+    vd_timeout 2 sh -c 'printf "%s\n" "$1" > "$2"' _ "$*" "$X/epd.fifo" 2>/dev/null
 }
 
 vd_in() {
