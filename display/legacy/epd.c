@@ -996,7 +996,7 @@ static void set_wfm(FBInkConfig *c, int mode, WFM_MODE_INDEX_T auto_wfm)
 #endif
     if (c->wfm_mode == WFM_AUTO) c->dithering_mode = HWD_PASSTHROUGH;
 }
-static void push_region(int x0, int y0, int x1, int y1, int mode);
+static int push_region(int x0, int y0, int x1, int y1, int mode);
 
 static int push(const uint8_t *rgba, int x, int y, int w, int h, int mode)
 {
@@ -1417,7 +1417,7 @@ static int push_y8(const uint8_t *buf, int x, int y, int w, int h, int mode)
 }
 
 /* copy a rectangle of the wanted picture, send it, remember it as what is on the panel */
-static void push_region(int x0, int y0, int x1, int y1, int mode)
+static int push_region(int x0, int y0, int x1, int y1, int mode)
 {
 #ifdef FBINK_FOR_KOBO
     /* Kobo i.MX6 SLL EPDC v2: pad by 8 px and align all 4 edges to 16 px (1264 and 1680 are multiples of 16),
@@ -1437,7 +1437,7 @@ static void push_region(int x0, int y0, int x1, int y1, int mode)
     if (x1 > W) x1 = W;
 #endif
     int w = x1 - x0, h = y1 - y0;
-    if (w <= 0 || h <= 0) return;
+    if (w <= 0 || h <= 0) return 0;
     /* FBInk refuses a region less than one byte tall ("bogus empty region"), and a 1-row diff is not worth a special case */
     if (h < 8) {
         if (y0 + 8 <= H) y1 = y0 + 8;
@@ -1451,18 +1451,18 @@ static void push_region(int x0, int y0, int x1, int y1, int mode)
         size_t need = (size_t)w * h;
         if (need > reg_cap) {
             uint8_t *nb = realloc(reg_buf, need);
-            if (!nb) return;
+            if (!nb) return -1;
             reg_buf = nb; reg_cap = need;
         }
         for (int j = 0; j < h; j++)
             memcpy(reg_buf + (size_t)j * w, cur_y8 + (size_t)(y0 + j) * W + x0, (size_t)w);
         buf = reg_buf;
     }
-    if (push_y8(buf, x0, y0, w, h, mode) >= 0) {
-        for (int j = 0; j < h; j++)
-            memcpy(prev_y8 + (size_t)(y0 + j) * W + x0, buf + (size_t)j * w, (size_t)w);
-        prev_valid = 1;
-    }
+    if (push_y8(buf, x0, y0, w, h, mode) < 0) return -1;
+    for (int j = 0; j < h; j++)
+        memcpy(prev_y8 + (size_t)(y0 + j) * W + x0, buf + (size_t)j * w, (size_t)w);
+    prev_valid = 1;
+    return 0;
 }
 
 #define MAXCL 6
@@ -1502,7 +1502,7 @@ static int row_sig(const uint8_t *a, const uint8_t *b, int x0, int x1, int phase
 /* returns 0 = drawn (or nothing to draw), 1 = small change, hold it a moment, 2 = PACE: the panel is still busy there */
 static int req_y0 = -1, req_y1 = 0;      /* rows the sender says changed (P n y0 y1); -1 = unknown, look at everything */
 static int pend_y0 = -1, pend_y1 = 0;    /* rows converted for a frame that was kept back: still to be compared */
-static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full, int may_hold, int may_pace, int fy0, int fy1);
+static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full, int may_hold, int may_pace, int *row0, int *row1);
 static int show_page(const uint8_t *shm, int page, int mode, int force_full, int may_hold, int may_pace)
 {
     int fy0 = 0, fy1 = H;
@@ -1513,7 +1513,7 @@ static int show_page(const uint8_t *shm, int page, int mode, int force_full, int
         if (fy1 > H) fy1 = H;
         if (fy1 < fy0) fy1 = fy0;
     }
-    int r = show_page_rows(shm, page, mode, force_full, may_hold, may_pace, fy0, fy1);
+    int r = show_page_rows(shm, page, mode, force_full, may_hold, may_pace, &fy0, &fy1);
     g_scroll = 0;
     if (r == -1) {
         /* Skipped empty black transition frame modified cur_y8[fy0..fy1); force full re-convert next frame. */
@@ -1522,23 +1522,24 @@ static int show_page(const uint8_t *shm, int page, int mode, int force_full, int
         return 0;
     }
     need_full = 0;
-    if (r == -2) {
+    if (r == -2 || r == -3) {
         pend_y0 = fy0;
         pend_y1 = fy1;
-        return 0;
+        return r == -3 && may_pace ? 2 : 0;
     }
     if (r) { pend_y0 = fy0; pend_y1 = fy1; } else pend_y0 = -1;
     return r;
 }
-static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full, int may_hold, int may_pace, int fy0, int fy1)
+static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full, int may_hold, int may_pace, int *row0, int *row1)
 {
+    int fy0 = *row0, fy1 = *row1;
     long long tc0 = now_ms();
     last_page = page;
     int fast_scroll = (mode == M_AUTO && scroll_active(tc0) && !force_full && prev_valid && !g_rot);
     if (!fast_scroll && scroll_raw_y8) {
         /* First non-scroll frame after raw scroll: re-convert whole frame with full LUT + lightf_pass */
         scroll_raw_y8 = 0;
-        fy0 = 0; fy1 = H;
+        *row0 = fy0 = 0; *row1 = fy1 = H;
     }
     if (g_rot) {
         rgba_to_y8_rot(page_at(shm, page, (size_t)LW * LH * 4), 0, 0, g_rot == 180 ? VW : LW, LH, cur_y8);
@@ -1572,7 +1573,7 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
         /* Light<->dark mode switch with partial dirty hint: re-convert full frame so dark_lut applies uniformly. */
         rgba_to_y8_opaque(page_at(shm, page, (size_t)W * H * 4), W * 4, 0, 0, W, H, cur_y8);
         lightf_pass(cur_y8, W, W, H, 0, H);
-        fy0 = 0; fy1 = H;
+        *row0 = fy0 = 0; *row1 = fy1 = H;
     }
     if (g_dark_page && g_dark_crush > 0 && fy1 > fy0)
         kobo_polish_dark_y8(cur_y8 + (size_t)fy0 * W, (size_t)(fy1 - fy0) * W);
@@ -1582,8 +1583,7 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
         flip_count = 0; gc_count = 0; prev_has_heavy = cur_has_heavy;
         fprintf(stderr, "[%lld] epd: dark_page=%d (dark=%d%% mid=%d%% vis=%d eclipse=%d) -> full transition flash\n",
                 now_ms(), g_dark_page, dark_pct, mid_pct, body_vis, g_has_eclipse && g_eclipse_en);
-        push_region(0, 0, W, H, M_FULL);
-        return 0;
+        return push_region(0, 0, W, H, M_FULL) < 0 ? -3 : 0;
     }
 #endif
     if (!prev_valid || force_full) {
@@ -1591,8 +1591,7 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
 #ifdef FBINK_FOR_KOBO
         prev_has_heavy = cur_has_heavy;
 #endif
-        push_region(0, 0, W, H, mode);
-        return 0;
+        return push_region(0, 0, W, H, mode) < 0 ? -3 : 0;
     }
     int cy0[MAXCL + 1], cy1[MAXCL + 1], cx0[MAXCL + 1], cx1[MAXCL + 1], nc = 0;
     int sy0[MAXCL + 1], sy1[MAXCL + 1], sx0[MAXCL + 1], sx1[MAXCL + 1], ns = 0;   /* the same, rows with visible changes only */
@@ -1676,8 +1675,7 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
             prev_has_heavy = cur_has_heavy;
 #endif
             if (g_tlog) fprintf(stderr, "[%lld] epd: new window: full flash\n", now_ms());
-            push_region(0, 0, W, H, M_FULL);
-            return 0;
+            return push_region(0, 0, W, H, M_FULL) < 0 ? -3 : 0;
         }
     }
     if (pace && may_pace && mode != M_FULL && !g_scroll) {
@@ -1804,10 +1802,10 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
             int wm = M_AUTO;
             if (mode == M_AUTO && ui_mode != 2 && (frame_big || ((ui_mode == 1 || ui_mode == 3) && flip_total * 100 >= (long)W * H * page_pct)))
                 wm = M_REAGL;
-            push_region(0, wy0, W, wy1, wm);
-            prev_has_heavy = cur_has_heavy;
+            int rc = push_region(0, wy0, W, wy1, wm);
+            if (rc == 0) prev_has_heavy = cur_has_heavy;
             frame_big = 0; g_burst = 0;
-            return 0;
+            return rc < 0 ? -3 : 0;
         }
     }
 #else
@@ -1822,9 +1820,9 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
             if (reader_anim_ok) g_last_dir_ms = 0;
             /* 整页变化交给硬件滑动动画；到 KFB_FLASH 页数时上面已经改成停下来以后整屏闪刷 */
             anim_next = 1;
-            push_region(0, 0, W, H, M_AUTO);
+            int rc = push_region(0, 0, W, H, M_AUTO);
             frame_big = 0; g_burst = 0;
-            return 0;
+            return rc < 0 ? -3 : 0;
         }
     }
 #endif
@@ -1856,6 +1854,7 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
         scroll_frames++; n_scroll_frames++; scroll_last = now_ms(); scroll_dirty = 1;
         if (g_tlog) fprintf(stderr, "[%lld] epd: scroll frame %d%s\n", now_ms(), scroll_frames, scroll_on ? "" : " (fling)");
     }
+    int failed = 0;
     for (int i = 0; i < nc; i++) {
         int rm = mode;
 #ifdef FBINK_FOR_KOBO
@@ -1864,14 +1863,14 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
             rm = M_REAGL;
         }
 #endif
-        push_region(cx0[i], cy0[i], cx1[i], cy1[i], rm);
+        if (push_region(cx0[i], cy0[i], cx1[i], cy1[i], rm) < 0) failed = 1;
     }
 #ifdef FBINK_FOR_KOBO
-    if (!g_scroll && (mode == M_FULL || flip_total * 100 >= (long)W * H * page_pct))
+    if (!failed && !g_scroll && (mode == M_FULL || flip_total * 100 >= (long)W * H * page_pct))
         prev_has_heavy = cur_has_heavy;
 #endif
     frame_big = 0; g_burst = 0; g_scroll = 0;
-    return 0;
+    return failed ? -3 : 0;
 }
 
 /* ---- gesture badge (BADGE command, docs/gesture-hint.md) ------------------------------------------------------------

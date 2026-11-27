@@ -11,16 +11,6 @@ X=$W/kfb
 if [ "$1" = poke ]; then
     touch "$W/lastinput" "$X/lasttouch" 2>/dev/null || true
     chmod 644 "$X/lasttouch" 2>/dev/null || true
-    if [ ! -f "$W/wifi.ps" ] && [ ! -f "$W/sleeping" ] && [ ! -f "$W/saver_frozen" ] && [ -w /sys/module/8723ds/parameters/rtw_power_mgnt ]; then
-        VD=${VD:-$(cd "$(dirname "$0")/.." && pwd)}
-        SYS=${SYS:-$VD/sys}
-        if ! grep -q '^WIFI_PS=on$' "$SYS/settings.conf" 2>/dev/null; then
-            ( echo 0 > /sys/module/8723ds/parameters/rtw_power_mgnt 2>/dev/null || true
-              iwpriv wlan0 pm_set "lps=0" >/dev/null 2>&1 || true
-              iwpriv wlan0 pm_set "ips=0" >/dev/null 2>&1 || true
-              touch "$W/wifi.ps" 2>/dev/null || true ) </dev/null >/dev/null 2>&1 &
-        fi
-    fi
     exit 0
 fi
 
@@ -131,11 +121,5 @@ case "$1" in
     wake)   power_send wake ;;
     hint)   case "$2" in back) POS=b; hint back "BACK|返回" ;; esac ;;
     poke)   touch "$W/lastinput" "$X/lasttouch" 2>/dev/null || true
-            chmod 644 "$X/lasttouch" 2>/dev/null || true
-            if [ "${WIFI_PS:-auto}" = auto ] && [ ! -f "$W/wifi.ps" ] && [ ! -f "$W/sleeping" ] && [ ! -f "$W/saver_frozen" ] && [ -w /sys/module/8723ds/parameters/rtw_power_mgnt ]; then
-                ( echo 0 > /sys/module/8723ds/parameters/rtw_power_mgnt 2>/dev/null || true
-                  iwpriv wlan0 pm_set "lps=0" >/dev/null 2>&1 || true
-                  iwpriv wlan0 pm_set "ips=0" >/dev/null 2>&1 || true
-                  touch "$W/wifi.ps" 2>/dev/null || true ) </dev/null >/dev/null 2>&1 &
-            fi ;;
+            chmod 644 "$X/lasttouch" 2>/dev/null || true ;;
 esac

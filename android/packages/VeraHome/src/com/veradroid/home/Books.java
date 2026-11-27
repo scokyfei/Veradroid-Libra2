@@ -42,15 +42,29 @@ final class Books {
     // ------------------------------------------------------------------ metadata
 
     static Info info(File f) {
+        if (!f.getName().toLowerCase(Locale.US).endsWith(".epub")) return fileInfo(f);
+        ZipFile z = null;
+        try {
+            z = new ZipFile(f);
+            return infoFromZip(z, f);
+        } catch (Throwable ignored) {
+            return fileInfo(f);
+        } finally {
+            try { if (z != null) z.close(); } catch (Throwable ignored) { }
+        }
+    }
+
+    private static Info fileInfo(File f) {
         Info i = new Info();
         String n = f.getName();
         int dot = n.lastIndexOf('.');
         i.title = dot > 0 ? n.substring(0, dot) : n;
-        String ext = dot > 0 ? n.substring(dot + 1).toLowerCase(Locale.US) : "";
-        if (!"epub".equals(ext)) return i;
-        ZipFile z = null;
+        return i;
+    }
+
+    private static Info infoFromZip(ZipFile z, File f) {
+        Info i = fileInfo(f);
         try {
-            z = new ZipFile(f);
             String container = readEntry(z, "META-INF/container.xml");
             String opf = container == null ? null : attr(container, "rootfile", "full-path");
             if (opf == null) {
@@ -108,8 +122,6 @@ final class Books {
                 else if (z.getEntry(coverHref) != null) i.coverEntry = coverHref;
             }
         } catch (Throwable ignored) {
-        } finally {
-            try { if (z != null) z.close(); } catch (Throwable ignored) { }
         }
         return i;
     }
@@ -122,7 +134,7 @@ final class Books {
             if (!n.endsWith(".epub")) return null;
             ZipFile z = new ZipFile(f);
             try {
-                Info info = info(f);
+                Info info = infoFromZip(z, f);
                 if (info.coverEntry == null || info.coverEntry.length() == 0) return null;
                 ZipEntry e = z.getEntry(info.coverEntry);
                 if (e == null) e = z.getEntry(Transfer.pctDecode(info.coverEntry));
@@ -168,6 +180,8 @@ final class Books {
             bm.eraseColor(Color.WHITE);
             p.render(bm, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
             p.close();
+            Bitmap small = bm.copy(Bitmap.Config.RGB_565, false);
+            if (small != null) { bm.recycle(); bm = small; }
             return bm;
         } catch (Throwable ignored) {
             return null;
@@ -180,7 +194,7 @@ final class Books {
     private static Bitmap fit(Bitmap src, int tw, int th) {
         if (src == null) return null;
         try {
-            Bitmap out = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888);
+            Bitmap out = Bitmap.createBitmap(tw, th, Bitmap.Config.RGB_565);
             Canvas c = new Canvas(out);
             c.drawColor(Color.WHITE);
             float s = Math.max(tw / (float) src.getWidth(), th / (float) src.getHeight());

@@ -79,25 +79,21 @@ wifi_ps_tick() {
     esac
     [ -f "$W/sleeping" ] || [ -f "$W/saver_frozen" ] && return 0
     # Adaptive Wi-Fi power saving on RTL8723DS:
-    # Keep LPS=0 while charging, during an active SSH session, active interaction (<15s), or downloads (>64 KB/tick);
-    # drop to LPS=2 (saves ~70-80 mA) during battery idle reading pauses (>=15s since last input).
+    # Keep LPS=0 while charging, using SSH or forwarding, installing, or receiving >64 KB/tick.
+    # Use LPS=2 (saves ~70-80 mA) during normal reading on battery.
     d=$(wifi_dev)
     rx=0; [ -r "/sys/class/net/$d/statistics/rx_bytes" ] && read -r rx < "/sys/class/net/$d/statistics/rx_bytes" 2>/dev/null || true
     prev=$rx; [ -r "$W/wifi.rx" ] && read -r prev < "$W/wifi.rx" 2>/dev/null || true
     echo "$rx" > "$W/wifi.rx"
     delta=$((rx - prev))
-    now_s=$(date +%s 2>/dev/null || echo 0)
-    last_s=$(stat -c %Y "$W/lastinput" 2>/dev/null || echo 0)
-    idle_s=$((now_s - last_s))
     if { type kobo_is_charging >/dev/null 2>&1 && kobo_is_charging; } || wifi_ssh_active \
-        || [ -f "$W/fwd.id" ] || alive "$W/installing" || [ "$delta" -gt 65536 ] \
-        || { [ "$last_s" -gt 0 ] && [ "$idle_s" -lt 15 ]; }; then
+        || [ -f "$W/fwd.id" ] || alive "$W/installing" || [ "$delta" -gt 65536 ]; then
         wifi_ps_off
     else
         if [ -f "$W/wifi.ps" ] || [ "$(wifi_ps_state)" = off ]; then
             rm -f "$W/wifi.ps"
             wifi_ps_set lps
-            t "wifi: idle (${idle_s}s) -> LPS=2 (ips=0)"
+            t "wifi: power saving -> LPS=2 (ips=0)"
         fi
     fi
     return 0

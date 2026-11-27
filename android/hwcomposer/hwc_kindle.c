@@ -49,6 +49,7 @@
 #define LOG_TAG "hwc_kindle"
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -250,8 +251,11 @@ static int layer_ok2(const struct ctx *c, const hwc_layer_1_t *l, int *stride, i
     int st, bh, b;
     if (s->left == 0 && s->top == 0) {
         st = (s->right + 1) & ~1; bh = (s->bottom + 1) & ~1;
-        if (page_round((size_t)bh * st * 4 + 4) == (size_t)h->size) b = 4;
-        else if (page_round((size_t)bh * st * 2 + 4) == (size_t)h->size && l->blending == HWC_BLENDING_NONE) b = 2;   /* 565: opaque */
+        size_t sz4 = page_round((size_t)bh * st * 4 + 4);
+        size_t sz2 = page_round((size_t)bh * st * 2 + 4);
+        if (sz4 == (size_t)h->size && sz2 == (size_t)h->size) return 0;   /* ambiguous: use GLES */
+        if (sz4 == (size_t)h->size) b = 4;
+        else if (sz2 == (size_t)h->size && l->blending == HWC_BLENDING_NONE) b = 2;   /* 565: opaque */
         else return 0;
     } else {
         /* a window with surface insets (a dialog with an elevation shadow: 欧路词典 / 起点读书 dialogs have 60 px): the
@@ -492,7 +496,12 @@ static int hwc_set(hwc_composer_device_1_t *dev, size_t n, hwc_display_contents_
     size_t nl = list->numHwLayers ? list->numHwLayers - 1 : 0;
     for (size_t i = 0; i < list->numHwLayers; i++) {
         hwc_layer_1_t *l = &list->hwLayers[i];
-        if (l->acquireFenceFd >= 0) { close(l->acquireFenceFd); l->acquireFenceFd = -1; }
+        if (l->acquireFenceFd >= 0) {
+            struct pollfd pfd = { l->acquireFenceFd, POLLIN, 0 };
+            while (poll(&pfd, 1, 50) < 0 && errno == EINTR) { }
+            close(l->acquireFenceFd);
+            l->acquireFenceFd = -1;
+        }
         l->releaseFenceFd = -1;
     }
     list->retireFenceFd = -1;

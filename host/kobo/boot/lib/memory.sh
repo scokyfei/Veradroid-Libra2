@@ -224,6 +224,7 @@ proc_limit_apply() {
 # Drop duplicate vfat backing page cache for veradroid-sys.img on 4.1 kernel.
 # Runs inline inside watchdog() every CACHE_DEDUP_S (default 60s) with zero-fork uptime check.
 dedup_tick() {
+    [ -f "$W/dedup.off" ] && return 0
     [ "${CACHE_DEDUP:-1}" = 1 ] && [ -x "$VD/bin/vdloopdio" ] && [ -f "$SYSTEM_IMG" ] || return 0
     read -r _dt_now _ < /proc/uptime 2>/dev/null || _dt_now=0
     _dt_now=${_dt_now%%.*}
@@ -233,9 +234,14 @@ dedup_tick() {
 }
 
 dedup_start() {
+    rm -f "$W/dedup.off"
     [ "${CACHE_DEDUP:-1}" = 1 ] && [ -x "$VD/bin/vdloopdio" ] && [ -f "$SYSTEM_IMG" ] || return 0
-    "$VD/bin/vdloopdio" --drop "$SYSTEM_IMG" 2>/dev/null || true
-    t "cache dedup: active inside watchdog (interval ${CACHE_DEDUP_S:-60}s)"
+    if "$VD/bin/vdloopdio" --drop "$SYSTEM_IMG" >/dev/null 2>&1; then
+        t "cache dedup: active inside watchdog (interval ${CACHE_DEDUP_S:-60}s)"
+    else
+        touch "$W/dedup.off"
+        t "cache dedup: skipped (kernel lacks posix_fadvise)"
+    fi
 }
 
 dedup_stop() {

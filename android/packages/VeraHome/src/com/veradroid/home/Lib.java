@@ -32,7 +32,7 @@ import java.util.concurrent.Executors;
  *
  * 为什么不放在页面里：页面切换必须一帧画完，不能先画空页、几百毫秒后再把书和封面补上（墨水屏上就是刷两次）。
  * 所以书单、书名、作者都存一份索引（偏好文件 libidx），进程一起来就同步读进来；扫目录（/mnt/us 是 FUSE，会卡）
- * 永远在后台做，扫完和手里的一样就什么都不动。封面只在内存里留最近用到的几十张，磁盘上有缩好的 PNG，
+ * 永远在后台做，扫完和手里的一样就什么都不动。封面只在内存里留最近用到的几十张，磁盘上有缩好的 JPEG，
  * 翻到新一页时同步解码（每张几毫秒），没生成过的才后台生成、生成完合并成一次重画。
  *
  * 除了标明“后台”的方法，其余都只在主线程调用。
@@ -356,7 +356,7 @@ final class Lib {
     private static File coverFile(Context c, Book b) {
         File dir = Store.cache("covers");
         String key = Integer.toHexString((b.path + ":" + b.mtime + ":" + b.size + ":" + coverW(c) + "x" + coverH(c)).hashCode());
-        return new File(dir, key + ".png");
+        return new File(dir, key + ".jpg");
     }
 
     /** 同步拿封面：内存里有就用，否则解码磁盘上缩好的那张。都没有返回 null（需要的话调 generate）。 */
@@ -396,30 +396,45 @@ final class Lib {
             @Override public void run() {
                 final Map<Book, Bitmap> made = new HashMap<Book, Bitmap>();
                 for (Book b : todo) {
-                    Bitmap bm = null;
                     try {
-                        bm = Books.cover(b.file, cw, ch);
-                        if (bm != null) {
-                            File out = coverFile(app, b);
-                            out.getParentFile().mkdirs();
-                            FileOutputStream fo = new FileOutputStream(out);
-                            bm.compress(Bitmap.CompressFormat.PNG, 100, fo);
-                            fo.close();
-                            if (bm.getConfig() != Bitmap.Config.RGB_565) {
-                                Bitmap small = bm.copy(Bitmap.Config.RGB_565, false);
-                                if (small != null) { bm.recycle(); bm = small; }
+                        Bitmap bm = Books.cover(b.file, cw, ch);
+                        if (bm == null) {
+                            made.put(b, null);
+                            continue;
+                        }
+                        if (bm.getConfig() != Bitmap.Config.RGB_565) {
+                            Bitmap small;
+                            try { small = bm.copy(Bitmap.Config.RGB_565, false); }
+                            finally { bm.recycle(); }
+                            if (small == null) continue;
+                            bm = small;
+                        }
+                        made.put(b, bm);
+                        File out = coverFile(app, b);
+                        out.getParentFile().mkdirs();
+                        File tmp = new File(out.getPath() + ".tmp");
+                        boolean published = false;
+                        try {
+                            FileOutputStream fo = new FileOutputStream(tmp);
+                            boolean compressed;
+                            try {
+                                compressed = bm.compress(Bitmap.CompressFormat.JPEG, 85, fo);
+                            } finally {
+                                fo.close();
                             }
+                            if (compressed) published = tmp.renameTo(out);
+                        } finally {
+                            if (!published) tmp.delete();
                         }
                     } catch (Throwable ignored) { }
-                    made.put(b, bm);
                 }
                 prune(app);
                 ui.post(new Runnable() {
                     @Override public void run() {
                         boolean any = false;
+                        for (Book b : todo) generating.remove(b.path);
                         for (Map.Entry<Book, Bitmap> e : made.entrySet()) {
                             Book b = e.getKey();
-                            generating.remove(b.path);
                             if (e.getValue() == null) b.noCover = true;
                             else { covers.put(b.path, e.getValue()); any = true; }
                         }
@@ -434,12 +449,20 @@ final class Lib {
     private static void prune(Context c) {
         try {
             File[] fs = Store.cache("covers").listFiles();
+            if (fs == null) return;
+            List<File> jpgs = new ArrayList<File>();
+            for (File f : fs) {
+                if (!f.isFile()) continue;
+                String name = f.getName();
+                if (name.endsWith(".png")) f.delete();
+                else if (name.endsWith(".jpg")) jpgs.add(f);
+            }
             int keep = lowRam(c) ? 120 : 300;
-            if (fs == null || fs.length <= keep) return;
-            java.util.Arrays.sort(fs, new Comparator<File>() {
+            if (jpgs.size() <= keep) return;
+            Collections.sort(jpgs, new Comparator<File>() {
                 @Override public int compare(File a, File b) { return Long.compare(a.lastModified(), b.lastModified()); }
             });
-            for (int i = 0; i < fs.length - keep; i++) fs[i].delete();
+            for (int i = 0; i < jpgs.size() - keep; i++) jpgs.get(i).delete();
         } catch (Throwable ignored) { }
     }
 

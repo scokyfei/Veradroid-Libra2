@@ -2208,7 +2208,8 @@ int main(int argc, char **argv)
                 if (pto < 0 || left < pto) pto = (int)(left > 60000 ? 60000 : left);
             }
         }
-        if (G_AUTO_ROTATE && gyro_want >= 0 && gyro_want != ROT) {
+        if (G_AUTO_ROTATE && gyro_want >= 0 && gyro_want != ROT && !paused && !is_sleeping() &&
+            md == IDLE && count_active() == 0 && !out_any()) {
             long long left = GYRO_SETTLE_MS - (now_t - gyro_since);
             if (left < 1) left = 1;
             if (pto < 0 || left < pto) pto = (int)(left > 60000 ? 60000 : left);
