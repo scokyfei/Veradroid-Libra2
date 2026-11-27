@@ -311,6 +311,7 @@ public class HomeActivity extends Activity {
         if (standalone) return;
         if (level >= TRIM_MEMORY_UI_HIDDEN) {
             if (blocks != null) blocks.trimHidden();
+            trimClassicHidden();
             Lib.trimCovers(4);
             SwitcherActivity.ICONS.clear();
         }
@@ -423,6 +424,8 @@ public class HomeActivity extends Activity {
     @Override protected void onPause() {
         super.onPause();
         resumed = false;
+        handler.removeCallbacks(prebuild);
+        dropWarm();
         if (Blocks.on(this) && !ownStart && !standalone) { leftForApp = true; BlocksCards.onLeaveHome(this); }
         ownStart = false;
         handler.removeCallbacks(tick);
@@ -837,7 +840,11 @@ public class HomeActivity extends Activity {
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setPadding(dp(8), dp(2), dp(8), dp(6));
         bar.addView(Icons.bar(this, Icons.Kind.EXIT, 28, new View.OnClickListener() {
-            @Override public void onClick(View v) { HostLink.cmd("exit"); }
+            @Override public void onClick(View v) {
+                confirm("返回 Kobo？", "将退出 Android 并回到 Kobo 系统。", new Runnable() {
+                    @Override public void run() { HostLink.cmd("exit"); }
+                });
+            }
         }));
         // 搜索框在这里只是个按钮（不是输入框，没有焦点和光标）；点了才换成真正的输入框
         LinearLayout pill = new LinearLayout(this);
@@ -1957,11 +1964,21 @@ public class HomeActivity extends Activity {
 
     /**
      * 设置每一页的控件树缓存起来（下标 = tab + 1）：内容取决于宿主设置 / 状态文件和本应用的偏好，这些没变就直接换上去，
-     * 变了（或者是“关于”页：显示可用内存）才重搭。主页闲下来时会把分类列表和各子页面先搭好（prebuild），
+     * 变了（或者是“关于”页：显示可用内存）才重搭。多核机型的主页闲下来时会把分类列表和各子页面先搭好（prebuild），
      * 所以点进任何一页都只是“换一棵树 + 画一次”。
      */
     private final View[] settingsViews = new View[CATS.length + 1];
     private final String[] settingsSigs = new String[CATS.length + 1];
+
+    private void trimClassicHidden() {
+        if (inSettings) return;
+        for (int i = 0; i < settingsViews.length; i++) {
+            View v = settingsViews[i];
+            if (v != null && v.getParent() == page) page.removeView(v);
+            settingsViews[i] = null;
+            settingsSigs[i] = null;
+        }
+    }
 
     private View settingsView(int t) {
         String sig = settingsSig();
@@ -1997,7 +2014,7 @@ public class HomeActivity extends Activity {
     private int prebuildNext = -1;
     private final Runnable prebuild = new Runnable() {
         @Override public void run() {
-            if (inSettings || isFinishing()) { dropWarm(); return; }
+            if (!resumed || inSettings || isFinishing()) { dropWarm(); return; }
             if (page.getWidth() == 0) { prebuildSettingsSoon(); return; }   // 开机时主页还没排版：等一会儿再搭
             // 预搭一页要在主线程上占几百毫秒（单核机型上更久）：手指按着或刚点过就先不搭，免得点按要排在它后面等
             if (touching() || android.os.SystemClock.uptimeMillis() - Perf.start < 2000) { handler.postDelayed(this, 1000); return; }
@@ -2010,6 +2027,7 @@ public class HomeActivity extends Activity {
                 if (libPage == null) { ensureLib(); libPage = new LibraryPage(HomeActivity.this); }
                 if (libPage.root().getParent() == null) { warm(libPage.root()); handler.postDelayed(this, 300); return; }
             }
+            if (Ui.ONE_CORE) { dropWarm(); return; }
             String sig = settingsSig();
             for (int t = -1; t < CATS.length; t++) {
                 if (t == CAT_ABOUT) continue;

@@ -190,7 +190,7 @@ after_boot() {
     sleep 1
     # 下面这些都是写进 Android 数据库后就一直有效的设置（settings / pm disable）。
     # 每个版本只做一次；恢复出厂会清掉 data，标记跟着没了，自然重做。
-    ABV="$(cat $SYS/version 2>/dev/null)-kobo5"; ABM=$SYS/data/.vd-afterboot
+    ABV="$(cat $SYS/version 2>/dev/null)-kobo6"; ABM=$SYS/data/.vd-afterboot
     AB_ONCE=
     [ -n "$ABV" ] && [ "$(cat $ABM 2>/dev/null)" = "$ABV" ] || AB_ONCE=1
     if [ -n "$AB_ONCE" ]; then

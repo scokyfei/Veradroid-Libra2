@@ -66,12 +66,14 @@ if [ -n "${BIONIC_LIBC:-}" ] && [ -f "$BIONIC_LIBC" ]; then
         rm -f "$OUT/.audio_kobo.o"
     fi
     BIONIC_LIBLOG=${BIONIC_LIBLOG:-$(dirname "$BIONIC_LIBC")/liblog.so}
-    HWC_HDR=${HWC_HDR:-$TOP/tests/hwc/include}
-    if [ -f "$BIONIC_LIBLOG" ] && [ -f "$HWC_HDR/hardware/hwcomposer.h" ]; then
+    HWC_HDR=${HWC_HDR:-}
+    if [ -n "${AOSP_HDR:-}" ] && [ -f "$AOSP_HDR/hardware/hardware.h" ] && \
+       [ -n "$HWC_HDR" ] && [ -f "$HWC_HDR/hardware/hwcomposer.h" ] && \
+       [ -f "$BIONIC_LIBLOG" ]; then
         echo "[3d/5] hwcomposer.kindle.so (NEON RGB565 + premult blend)"
         "$ZIG" cc -target arm-linux-gnueabi -mcpu=cortex_a9 -mfloat-abi=softfp -mfpu=neon -O2 \
             -D__VD_BIONIC_ZIG__ -fPIC -fno-builtin -fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables \
-            -I"$HWC_HDR" ${AOSP_HDR:+-I"$AOSP_HDR"} \
+            -I"$AOSP_HDR" -I"$HWC_HDR" \
             -c "$TOP/android/hwcomposer/hwc_kindle.c" -o "$OUT/.hwc_kindle.o"
         "$ZIG" cc -target arm-linux-gnueabi -mcpu=cortex_a9 -mfloat-abi=softfp -mfpu=neon \
             -shared -nostdlib -nodefaultlibs -Wl,-s -Wl,-soname,hwcomposer.kindle.so -Wl,--no-undefined \

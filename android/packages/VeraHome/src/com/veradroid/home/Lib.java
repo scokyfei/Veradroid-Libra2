@@ -162,6 +162,11 @@ final class Lib {
 
     // ------------------------------------------------------------------ scan (background)
 
+    private static String canonical(File f) {
+        try { return f.getCanonicalPath(); }
+        catch (Throwable t) { return f.getAbsolutePath(); }
+    }
+
     /** 后台重新扫一遍书的目录；和手里的一样就不通知任何人。minAgeMs：离上次扫描不到这么久就不扫。 */
     static void scan(Context c, long minAgeMs) {
         final Context app = c.getApplicationContext();
@@ -176,19 +181,24 @@ final class Lib {
                 final List<Object[]> updates = new ArrayList<Object[]>();   // 旧书文件变了：{book, mtime, size, info}
                 final boolean[] differs = { false };
                 final java.util.HashSet<String> seen = new java.util.HashSet<String>();
+                final java.util.HashSet<String> seenCanon = new java.util.HashSet<String>();
                 try {
                     File[] dirs = { new File(Transfer.BOOKS), new File("/data/media/0/Download"),
                                     new File(Transfer.KINDLE), new File(Transfer.KINDLE + "/Downloads"),
                                     new File("/data/media/0/KoboBooks") };
                     List<File[]> lists = new ArrayList<File[]>();
-                    for (File dir : dirs) lists.add(dir.listFiles());
+                    java.util.HashSet<String> seenDirs = new java.util.HashSet<String>();
+                    for (File dir : dirs) {
+                        if (!dir.exists() || !seenDirs.add(canonical(dir))) continue;
+                        lists.add(dir.listFiles());
+                    }
                     lists.add(history(app));   // 在“文件”里从别的文件夹打开读过的书也算书库里的书（不然“最近阅读”永远没有它）
                     for (File[] fs : lists) {
                         if (fs == null) continue;
                         for (File f : fs) {
                             if (!isBook(f.getName()) || !f.isFile()) continue;
                             String key = f.getAbsolutePath();
-                            if (!seen.add(key)) continue;
+                            if (!seen.add(key) || !seenCanon.add(canonical(f))) continue;
                             long mt = f.lastModified(), sz = f.length();
                             Book b = snapshot.get(key);
                             if (b == null) {
@@ -252,6 +262,8 @@ final class Lib {
     /** 打开了一本书库里还没有的书（“文件”里别的文件夹）：马上加进书库，回到主页“最近阅读”里就有它（不等下一次扫描）。 */
     static void adopt(Context c, Book b) {
         if (!loaded || known.containsKey(b.path) || !isBook(b.file.getName())) return;
+        String path = canonical(b.file);
+        for (Book existing : books) if (canonical(existing.file).equals(path)) return;
         try {
             b.mtime = b.file.lastModified(); b.size = b.file.length();
             Books.Info info = Books.info(b.file);

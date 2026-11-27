@@ -1515,13 +1515,18 @@ static int show_page(const uint8_t *shm, int page, int mode, int force_full, int
     }
     int r = show_page_rows(shm, page, mode, force_full, may_hold, may_pace, fy0, fy1);
     g_scroll = 0;
-    if (r < 0) {
+    if (r == -1) {
         /* Skipped empty black transition frame modified cur_y8[fy0..fy1); force full re-convert next frame. */
         need_full = 1;
         pend_y0 = -1;
         return 0;
     }
     need_full = 0;
+    if (r == -2) {
+        pend_y0 = fy0;
+        pend_y1 = fy1;
+        return 0;
+    }
     if (r) { pend_y0 = fy0; pend_y1 = fy1; } else pend_y0 = -1;
     return r;
 }
@@ -1691,7 +1696,7 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
     if (mode == M_AUTO && !force_full && !g_scroll && nc == 1 &&
         (cy1[0] <= 56 || cy0[0] >= H - 56) && (cx1[0] - cx0[0]) <= 360 &&
         last_big_ms > 0 && now_ms() - last_big_ms < 180000) {
-        return 0;
+        return -2;
     }
     /* Loading-spinner throttle: repeated small-box redraws (<=180x180 px overlapping the same spot within 500 ms)
        are throttled to once per 600 ms so single-core CPU stays free for TypeSetting and center ghosting is avoided. */
@@ -1707,7 +1712,7 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
                 if (sp_hits >= 2 && now_sp - sp_drawn_ms < 600) {
                     sp_last_ms = now_sp;
                     n_spinner_skip++;
-                    return 0;
+                    return -2;
                 }
                 sp_drawn_ms = now_sp;
             } else {

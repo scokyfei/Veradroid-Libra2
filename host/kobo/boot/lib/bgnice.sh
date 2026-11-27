@@ -74,7 +74,9 @@ bgnice_tick() {
         [ "$bpp" = "$zy" ] || continue
         # Reclaim idle cached helper processes (zygote children only, zero forks on fast path).
         # BusyBox ash `read` stops at first NUL in /proc/<pid>/cmdline -> exact argv[0] with zero forks!
-        if { read -r cm < "$d/cmdline"; } 2>/dev/null; then
+        cm=
+        { read -r cm < "$d/cmdline"; } 2>/dev/null || true
+        if [ -n "$cm" ]; then
             cm=${cm%% *}
             case "$cm" in
                 android.process.media)

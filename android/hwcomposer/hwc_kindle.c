@@ -153,6 +153,9 @@ struct ctx {
     int onepage;              /* /dev/kfb/onepage: both framebuffer pages are page 0 (see the header) */
     unsigned long n_ovl, n_gles, n_sync, n_same;
     uint32_t *rowbuf;         /* one composed row */
+    uint64_t *row_sig_a, *row_sig_b;
+    uint8_t *row_sig_ok;
+    int row_sig_page;
     long last_us, max_us;
     unsigned long long sum_us;     /* all overlay frames: average cost in the dump */
     unsigned long n_rows_direct, n_rows_blend;
@@ -269,6 +272,38 @@ static int layer_ok2(const struct ctx *c, const hwc_layer_1_t *l, int *stride, i
     return 1;
 }
 static int layer_ok(const struct ctx *c, const hwc_layer_1_t *l, int *stride) { int b; return layer_ok2(c, l, stride, &b); }
+
+static inline void hash565_row(const uint16_t *s, int w, uint64_t *out_a, uint64_t *out_b)
+{
+    uint64_t a = 0xcbf29ce484222325ULL, b = 0x9e3779b97f4a7c15ULL;
+    int x = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    const uint32x4_t prime0 = vdupq_n_u32(0x01000193u), prime1 = vdupq_n_u32(0x27d4eb2du);
+    uint32x4_t h0 = vdupq_n_u32(0x811c9dc5u), h1 = vdupq_n_u32(0x9e3779b9u);
+    const int aligned = ((uintptr_t)s & 3u) == 0;
+    for (; x + 16 <= w; x += 16) {
+        /* An odd horizontal offset can leave the row aligned to just two bytes. */
+        uint32x4_t p = aligned ? vld1q_u32((const uint32_t *)(s + x))
+                               : vreinterpretq_u32_u16(vld1q_u16(s + x));
+        uint32x4_t q = aligned ? vld1q_u32((const uint32_t *)(s + x + 8))
+                               : vreinterpretq_u32_u16(vld1q_u16(s + x + 8));
+        h0 = vmlaq_u32(p, h0, prime0);
+        h1 = vmlaq_u32(q, h1, prime1);
+        h0 = veorq_u32(h0, h1);
+        h1 = veorq_u32(h1, vextq_u32(h0, h0, 1));
+    }
+    uint32x2_t fold0 = vmla_u32(vget_low_u32(h0), vget_high_u32(h0), vget_low_u32(prime0));
+    uint32x2_t fold1 = vmla_u32(vget_low_u32(h1), vget_high_u32(h1), vget_low_u32(prime1));
+    a = vget_lane_u64(vreinterpret_u64_u32(fold0), 0);
+    b = vget_lane_u64(vreinterpret_u64_u32(fold1), 0);
+#endif
+    for (; x < w; x++) {
+        a = (a ^ s[x]) * 0x100000001b3ULL;
+        b = b * 0x9e3779b185ebca87ULL + s[x];
+    }
+    *out_a = a;
+    *out_b = b;
+}
 
 static inline void row565(uint32_t *d, const uint16_t *s, int w)
 {
@@ -434,6 +469,7 @@ static int hwc_prepare(hwc_composer_device_1_t *dev, size_t n, hwc_display_conte
         if (ok && is_dim(c, l)) continue;
         l->compositionType = ok ? HWC_OVERLAY : HWC_FRAMEBUFFER;
     }
+    if (!ok) c->row_sig_page = -1;
     if (!ok && c->ovl_since_gles && c->fb && !c->onepage) {
         /* GLES draws only what changed and takes the rest of the frame from its previous buffer: both pages must hold
            the picture that is on screen now (both of them when that is page 2) */
@@ -504,7 +540,12 @@ static int hwc_set(hwc_composer_device_1_t *dev, size_t n, hwc_display_contents_
         }
         int y0 = -1, y1 = 0;
         const size_t rb = (size_t)c->w * 4;
+        if (whole || page != c->row_sig_page) {
+            memset(c->row_sig_ok, 0, (size_t)c->h);
+            c->row_sig_page = page;
+        }
         for (int y = 0; y < c->h; y++) {
+            uint8_t *d = dst + (size_t)y * rb;
             const uint8_t *src;
             /* which layers really show on this row, top down: a premultiplied layer whose row is all alpha 0 shows nothing
                (apps keep full-screen translucent windows over the page: 多看 has one over its reader, mostly empty), and a
@@ -533,15 +574,34 @@ static int hwc_set(hwc_composer_device_1_t *dev, size_t n, hwc_display_contents_
                       (size_t)(l->sourceCropi.left - l->displayFrame.left)) * 4;
                 c->n_rows_direct++;
             } else if (base >= 0 && nvis == 0 && bp[base] == 2 && list->hwLayers[base].displayFrame.left <= 0) {
-                /* single opaque RGB565 layer covering full width: expand directly with NEON into L1-hot rowbuf */
+                /* Once a signature describes the destination row, only expand when it changes. */
                 const hwc_layer_1_t *l = &list->hwLayers[base];
                 const struct vd_handle *h = (const struct vd_handle *)l->handle;
                 const uint16_t *s16 = (const uint16_t *)((const uint8_t *)(uintptr_t)h->base +
                       ((size_t)(y - l->displayFrame.top + l->sourceCropi.top) * st[base] +
                        (size_t)(l->sourceCropi.left - l->displayFrame.left)) * 2);
-                row565(c->rowbuf, s16, c->w);
-                src = (const uint8_t *)c->rowbuf;
                 c->n_rows_direct++;
+                uint64_t ha, hb;
+                hash565_row(s16, c->w, &ha, &hb);
+                if (c->row_sig_ok[y]) {
+                    if (c->row_sig_a[y] == ha && c->row_sig_b[y] == hb) continue;
+                    c->row_sig_a[y] = ha;
+                    c->row_sig_b[y] = hb;
+                    row565((uint32_t *)d, s16, c->w);
+                    if (y0 < 0) y0 = y;
+                    y1 = y + 1;
+                    continue;
+                }
+                row565(c->rowbuf, s16, c->w);
+                if (memcmp(d, c->rowbuf, rb)) {
+                    memcpy(d, c->rowbuf, rb);
+                    if (y0 < 0) y0 = y;
+                    y1 = y + 1;
+                }
+                c->row_sig_a[y] = ha;
+                c->row_sig_b[y] = hb;
+                c->row_sig_ok[y] = 1;
+                continue;
             } else {
                 if (base >= 0) row_layer(c, c->rowbuf, &list->hwLayers[base], st[base], bp[base], y);
                 else memset(c->rowbuf, 0, rb);
@@ -550,7 +610,7 @@ static int hwc_set(hwc_composer_device_1_t *dev, size_t n, hwc_display_contents_
                 src = (const uint8_t *)c->rowbuf;
                 c->n_rows_blend++;
             }
-            uint8_t *d = dst + (size_t)y * rb;
+            c->row_sig_ok[y] = 0;
             if (memcmp(d, src, rb)) {
                 memcpy(d, src, rb);
                 if (y0 < 0) y0 = y;
@@ -564,6 +624,7 @@ static int hwc_set(hwc_composer_device_1_t *dev, size_t n, hwc_display_contents_
         c->sum_us += (unsigned long long)c->last_us;
         if (c->last_us > c->max_us) c->max_us = c->last_us;
     } else if (list->numHwLayers) {
+        c->row_sig_page = -1;
         const hwc_layer_1_t *t = &list->hwLayers[list->numHwLayers - 1];
         const struct vd_handle *h = (const struct vd_handle *)t->handle;
         if (t->compositionType == HWC_FRAMEBUFFER_TARGET && h && h->magic == VD_MAGIC && (h->flags & VD_FLAG_FB)) {
@@ -699,7 +760,19 @@ static int hwc_open(const struct hw_module_t *module, const char *name, struct h
     c->onepage = access(KFB_ONEPAGE, F_OK) == 0;
     c->dim_cap = DIM_DEFAULT;
     c->rowbuf = malloc((size_t)c->w * 4);
-    if (!c->rowbuf) { free(c); return -ENOMEM; }
+    c->row_sig_a = calloc((size_t)c->h, sizeof(uint64_t));
+    c->row_sig_b = calloc((size_t)c->h, sizeof(uint64_t));
+    c->row_sig_ok = calloc((size_t)c->h, 1);
+    c->row_sig_page = -1;
+    if (!c->rowbuf || !c->row_sig_a || !c->row_sig_b || !c->row_sig_ok) {
+        free(c->rowbuf);
+        free(c->row_sig_a);
+        free(c->row_sig_b);
+        free(c->row_sig_ok);
+        munmap(c->fb, c->page_bytes * 2);
+        free(c);
+        return -ENOMEM;
+    }
     pthread_mutex_init(&c->lock, NULL);
     pthread_cond_init(&c->cond, NULL);
     c->dev.common.tag = HARDWARE_DEVICE_TAG;
