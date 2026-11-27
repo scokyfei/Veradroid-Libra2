@@ -266,6 +266,50 @@ onepage_mount() {
     return 0
 }
 
+# 16-bit RGB_565 opaque window surfaces (/dev/kfb/rgb565): changes PIXEL_FORMAT_OPAQUE (-1) default
+# in SurfaceFlinger::createNormalLayer() from RGBX_8888 (2, 4 Bpp) to RGB_565 (4, 2 Bpp).
+# On 16-gray e-ink RGB_565 (5-6-5 bits = 64 green levels) is visually lossless while cutting every
+# opaque app's BufferQueue RAM (2-3 buffers) and software Skia/HWC pixel bandwidth in half (~20-24 MB saved).
+# Supports native /dev/kfb/rgb565 or exact-byte-verified Thumb-2 patch. Controlled by KFB_RGB565=1 (0 disables).
+RGB565_LIB=system/lib/libsurfaceflinger.so
+RGB565_OFF=157898; RGB565_OLD=b0f1ff3f02d10220cbf80000; RGB565_NEW=b0f1ff3f02d10420cbf80000
+rgb565_prepare() {
+    rm -rf "$W/rgb565" "$X/rgb565"
+    [ "${KFB_RGB565:-1}" = 0 ] && return 0
+    [ "${KFB_HWC:-1}" = 1 ] && [ ! -f "$X/hwc.off" ] || return 0
+    sf_src=$R/$RGB565_LIB; [ -f "$sf_src" ] || return 0
+    if grep -q '/dev/kfb/rgb565' "$sf_src" 2>/dev/null; then
+        touch "$X/rgb565" 2>/dev/null && chmod 644 "$X/rgb565" 2>/dev/null || true
+        t "rgb565: native SurfaceFlinger RGB_565 support enabled"
+        return 0
+    fi
+    [ "$(alarmfix_hex "$sf_src" $RGB565_OFF 12)" = $RGB565_OLD ] || return 0
+    mkdir -p "$W/rgb565" && cp "$sf_src" "$W/rgb565/libsf.so" || { rm -rf "$W/rgb565"; return 0; }
+    alarmfix_put "$W/rgb565/libsf.so" $RGB565_OFF $RGB565_NEW
+    if [ "$(alarmfix_hex "$W/rgb565/libsf.so" $RGB565_OFF 12)" = $RGB565_NEW ] &&
+       [ "$(wc -c < "$W/rgb565/libsf.so")" = "$(wc -c < "$sf_src")" ]; then
+        chmod 644 "$W/rgb565/libsf.so"
+        touch "$X/rgb565" 2>/dev/null && chmod 644 "$X/rgb565" 2>/dev/null || true
+        t "rgb565: libsurfaceflinger.so patched for 16-bit RGB_565 opaque surfaces (halves app surface RAM)"
+    else
+        rm -rf "$W/rgb565" "$X/rgb565"
+        t "rgb565: patching copy failed, falling back to RGBX_8888"
+    fi
+    return 0
+}
+rgb565_mount() {
+    [ -s "$W/rgb565/libsf.so" ] || return 0
+    mkdir -p "$R/dev/vdlib" && cp "$W/rgb565/libsf.so" "$R/dev/vdlib/libsurfaceflinger.so" && chmod 644 "$R/dev/vdlib/libsurfaceflinger.so" &&
+        mount --bind "$R/dev/vdlib/libsurfaceflinger.so" "$R/$RGB565_LIB"
+    if [ "$(alarmfix_hex "$R/$RGB565_LIB" $RGB565_OFF 12)" = $RGB565_NEW ]; then
+        return 0
+    fi
+    umount "$R/$RGB565_LIB" 2>/dev/null || true
+    rm -f "$R/dev/vdlib/libsurfaceflinger.so" "$X/rgb565"
+    echo "veradroid: rgb565 SurfaceFlinger patch not mounted, reverting to RGBX_8888" >&2
+    return 0
+}
+
 # Drop CAP_BLOCK_SUSPEND and CAP_WAKE_ALARM from healthd so it cannot arm 10-min CLOCK_BOOTTIME_ALARM
 # wakeups or hold EPOLLWAKEUP wakeup sources while frozen. NOCAP_FIX=0 disables.
 nocap_mount() {
@@ -363,6 +407,7 @@ container_start() {
     fi
     alarmfix_prepare
     onepage_prepare
+    rgb565_prepare
     sysfont_prepare
     type skia_opt_sync >/dev/null 2>&1 && skia_opt_sync
     fstrim_defuse
@@ -527,6 +572,7 @@ run_in_ns() {
     sysfont_mount
     alarmfix_mount
     onepage_mount
+    rgb565_mount
     nocap_mount
 
     # Switch WeRead WRBook & WRReader SQLite DBs to WAL mode and run periodic offline checkpoint

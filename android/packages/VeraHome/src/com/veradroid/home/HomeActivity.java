@@ -306,6 +306,19 @@ public class HomeActivity extends Activity {
         } catch (Throwable ignored) { }
     }
 
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (standalone) return;
+        if (level >= TRIM_MEMORY_UI_HIDDEN) {
+            if (blocks != null) blocks.trimHidden();
+            Lib.trimCovers(4);
+            SwitcherActivity.ICONS.clear();
+        }
+        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+            iconCache.clear();
+        }
+    }
+
     @Override protected void onDestroy() {
         try { unregisterReceiver(pkgReceiver); } catch (Exception ignored) { }
         Lib.removeListener(libListener);

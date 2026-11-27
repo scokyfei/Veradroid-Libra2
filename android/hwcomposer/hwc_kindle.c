@@ -59,7 +59,37 @@
 #include <time.h>
 #include <unistd.h>
 
-#ifdef __ARM_NEON__
+#ifdef __VD_BIONIC_ZIG__
+/* Standalone Zig cross-build against Android 7.1 ARM32 Bionic libc.so + liblog.so:
+   avoid glibc-specific __errno_location / __isoc99_fscanf / struct stat ABI mismatches. */
+_Static_assert(sizeof(struct timespec) == 8, "Bionic ARM32 timespec must be 8 bytes");
+extern int *__errno(void);
+#undef errno
+#define errno (*__errno())
+static int vd_read_ints(const char *path, int *a, int *b)
+{
+    char buf[64];
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    char *end = NULL;
+    long v1 = strtol(buf, &end, 10);
+    if (end == buf) return 0;
+    *a = (int)v1;
+    if (!b) return 1;
+    char *end2 = NULL;
+    long v2 = strtol(end, &end2, 10);
+    if (end2 == end) return 1;
+    *b = (int)v2;
+    return 2;
+}
+static off_t vd_fd_size(int fd) { return lseek(fd, 0, SEEK_END); }
+#endif
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
 #endif
 #include <cutils/log.h>
@@ -168,9 +198,15 @@ static int fb2_map(struct ctx *c)
     if (c->fb2) return 1;
     if (c->fb2_failed) return 0;
     int fd = open(KFB_FB2, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+#ifdef __VD_BIONIC_ZIG__
+    off_t fsz = (fd >= 0) ? vd_fd_size(fd) : -1;
+    if (fd >= 0 && fchmod(fd, 0666) == 0 && fsz >= 0 &&
+        ((size_t)fsz >= c->page_bytes || ftruncate(fd, (off_t)c->page_bytes) == 0)) {
+#else
     struct stat sb;
     if (fd >= 0 && fchmod(fd, 0666) == 0 && fstat(fd, &sb) == 0 &&
         ((size_t)sb.st_size >= c->page_bytes || ftruncate(fd, (off_t)c->page_bytes) == 0)) {
+#endif
         void *m = mmap(NULL, c->page_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (m != MAP_FAILED) c->fb2 = m;
     }
@@ -236,7 +272,24 @@ static int layer_ok(const struct ctx *c, const hwc_layer_1_t *l, int *stride) { 
 
 static inline void row565(uint32_t *d, const uint16_t *s, int w)
 {
-    for (int x = 0; x < w; x++) {
+    int x = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    const uint16x8_t m6 = vdupq_n_u16(63), m5 = vdupq_n_u16(31);
+    const uint8x8_t va = vdup_n_u8(0xff);
+    for (; x + 8 <= w; x += 8) {
+        uint16x8_t p = vld1q_u16(s + x);
+        uint8x8_t r5 = vmovn_u16(vshrq_n_u16(p, 11));
+        uint8x8_t g6 = vmovn_u16(vandq_u16(vshrq_n_u16(p, 5), m6));
+        uint8x8_t b5 = vmovn_u16(vandq_u16(p, m5));
+        uint8x8x4_t out;
+        out.val[0] = vorr_u8(vshl_n_u8(r5, 3), vshr_n_u8(r5, 2));
+        out.val[1] = vorr_u8(vshl_n_u8(g6, 2), vshr_n_u8(g6, 4));
+        out.val[2] = vorr_u8(vshl_n_u8(b5, 3), vshr_n_u8(b5, 2));
+        out.val[3] = va;
+        vst4_u8((uint8_t *)(d + x), out);
+    }
+#endif
+    for (; x < w; x++) {
         uint32_t p = s[x];
         uint32_t r = (p >> 11) & 31, g = (p >> 5) & 63, b = p & 31;
         r = (r << 3) | (r >> 2); g = (g << 2) | (g >> 4); b = (b << 3) | (b >> 2);
@@ -283,7 +336,24 @@ static void row_layer(const struct ctx *c, uint32_t *row, const hwc_layer_1_t *l
     if (bpp == 2) { row565(d, (const uint16_t *)((const uint8_t *)(uintptr_t)h->base + (sy * stride + sx) * 2), w); return; }
     const uint32_t *s = (const uint32_t *)((const uint8_t *)(uintptr_t)h->base + (sy * stride + sx) * 4);
     if (l->blending == HWC_BLENDING_NONE) { memcpy(d, s, (size_t)w * 4); return; }
-    for (int x = 0; x < w; x++) {
+    int x = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    const uint8x8_t v255 = vdup_n_u8(255);
+    const uint16x8_t v128 = vdupq_n_u16(128);
+    for (; x + 8 <= w; x += 8) {
+        uint8x8x4_t sv = vld4_u8((const uint8_t *)(s + x));
+        uint8x8x4_t dv = vld4_u8((const uint8_t *)(d + x));
+        uint8x8_t ia = vsub_u8(v255, sv.val[3]);
+        uint8x8x4_t ov;
+        for (int k = 0; k < 4; k++) {
+            uint16x8_t t = vaddq_u16(vmull_u8(dv.val[k], ia), v128);
+            uint8x8_t sc = vshrn_n_u16(vaddq_u16(t, vshrq_n_u16(t, 8)), 8);
+            ov.val[k] = vqadd_u8(sv.val[k], sc);
+        }
+        vst4_u8((uint8_t *)(d + x), ov);
+    }
+#endif
+    for (; x < w; x++) {
         uint32_t p = s[x];
         uint32_t a = p >> 24;
         if (a == 255) d[x] = p;
@@ -304,7 +374,7 @@ static int row_class(const struct ctx *c, const hwc_layer_1_t *l, int stride, in
                         ((size_t)(y - l->displayFrame.top + l->sourceCropi.top) * stride + sx + l->sourceCropi.left) * 4);
     uint32_t an = 0xffffffffu, o = 0;
     int x = 0;
-#ifdef __ARM_NEON__
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
     uint32x4_t va = vdupq_n_u32(0xffffffffu), vo = vdupq_n_u32(0);
     for (; x + 16 <= w; x += 16) {
         uint32x4_t a0 = vld1q_u32(s + x), a1 = vld1q_u32(s + x + 4), a2 = vld1q_u32(s + x + 8), a3 = vld1q_u32(s + x + 12);
@@ -343,8 +413,12 @@ static int hwc_prepare(hwc_composer_device_1_t *dev, size_t n, hwc_display_conte
     if (t != c->force_checked) {
         c->force_checked = t; c->force_gles = access(KFB_GLES, F_OK) == 0;
         int v = DIM_DEFAULT;
+#ifdef __VD_BIONIC_ZIG__
+        if (vd_read_ints(KFB_DIM, &v, NULL) != 1) v = DIM_DEFAULT;
+#else
         FILE *f = fopen(KFB_DIM, "re");
         if (f) { if (fscanf(f, "%d", &v) != 1) v = DIM_DEFAULT; fclose(f); }
+#endif
         c->dim_cap = v < 0 ? -1 : v > 255 ? 255 : v;
         c->fb2_ok = access(KFB_FB2OK, F_OK) == 0;
     }
@@ -457,6 +531,16 @@ static int hwc_set(hwc_composer_device_1_t *dev, size_t n, hwc_display_contents_
                 const struct vd_handle *h = (const struct vd_handle *)l->handle;
                 src = (const uint8_t *)(uintptr_t)h->base + ((size_t)(y - l->displayFrame.top + l->sourceCropi.top) * st[base] +
                       (size_t)(l->sourceCropi.left - l->displayFrame.left)) * 4;
+                c->n_rows_direct++;
+            } else if (base >= 0 && nvis == 0 && bp[base] == 2 && list->hwLayers[base].displayFrame.left <= 0) {
+                /* single opaque RGB565 layer covering full width: expand directly with NEON into L1-hot rowbuf */
+                const hwc_layer_1_t *l = &list->hwLayers[base];
+                const struct vd_handle *h = (const struct vd_handle *)l->handle;
+                const uint16_t *s16 = (const uint16_t *)((const uint8_t *)(uintptr_t)h->base +
+                      ((size_t)(y - l->displayFrame.top + l->sourceCropi.top) * st[base] +
+                       (size_t)(l->sourceCropi.left - l->displayFrame.left)) * 2);
+                row565(c->rowbuf, s16, c->w);
+                src = (const uint8_t *)c->rowbuf;
                 c->n_rows_direct++;
             } else {
                 if (base >= 0) row_layer(c, c->rowbuf, &list->hwLayers[base], st[base], bp[base], y);
@@ -584,18 +668,29 @@ static int hwc_open(const struct hw_module_t *module, const char *name, struct h
     struct ctx *c = calloc(1, sizeof(*c));
     if (!c) return -ENOMEM;
     c->w = 1272; c->h = 1696;
+#ifdef __VD_BIONIC_ZIG__
+    if (vd_read_ints(KFB_INFO, &c->w, &c->h) != 2) { c->w = 1272; c->h = 1696; }
+    int hz = 30;
+    if (vd_read_ints(KFB_HZ, &hz, NULL) != 1) hz = 30;
+#else
     FILE *f = fopen(KFB_INFO, "r");
     if (f) { if (fscanf(f, "%d %d", &c->w, &c->h) != 2) { c->w = 1272; c->h = 1696; } fclose(f); }
     int hz = 30;
     f = fopen(KFB_HZ, "r");
     if (f) { if (fscanf(f, "%d", &hz) != 1) hz = 30; fclose(f); }
+#endif
     if (hz < 10 || hz > 60) hz = 30;
     c->period_ns = 1000000000L / hz;
     c->page_bytes = (size_t)c->w * c->h * 4;
     int fd = open(KFB_FILE, O_RDWR | O_CLOEXEC);
     if (fd < 0) { free(c); return -errno; }
+#ifdef __VD_BIONIC_ZIG__
+    off_t fsz = vd_fd_size(fd);
+    if (fsz < 0 || (size_t)fsz < c->page_bytes * 2) { close(fd); free(c); return -ENODEV; }
+#else
     struct stat sb;
     if (fstat(fd, &sb) < 0 || (size_t)sb.st_size < c->page_bytes * 2) { close(fd); free(c); return -ENODEV; }
+#endif
     c->fb = mmap(NULL, c->page_bytes * 2, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     if (c->fb == MAP_FAILED) { free(c); return -ENOMEM; }

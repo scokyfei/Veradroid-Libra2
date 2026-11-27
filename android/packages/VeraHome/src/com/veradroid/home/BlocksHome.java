@@ -157,6 +157,19 @@ final class BlocksHome {
         }
     }
 
+    /** Release hidden off-screen tabs/settings pages when VeraHome enters background (512 MB RAM). */
+    void trimHidden() {
+        dropCats();
+        for (int i = pages.size() - 1; i >= 0; i--) {
+            int k = pages.keyAt(i);
+            if (k == cur) continue;
+            View v = pages.valueAt(i);
+            if (v != null) body.removeView(v);
+            pages.removeAt(i);
+            sigs.remove(k);
+        }
+    }
+
     /** 当前页的数据可能变了（书库扫完、封面做好、应用装卸）：签名变了就重搭当前页（一次刷新）；别的页等显示时再说。 */
     private final Runnable dataChangedLater = new Runnable() { @Override public void run() { dataChanged(); } };
     void dataChanged() {

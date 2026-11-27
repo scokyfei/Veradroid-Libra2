@@ -178,7 +178,8 @@ final class Lib {
                 final java.util.HashSet<String> seen = new java.util.HashSet<String>();
                 try {
                     File[] dirs = { new File(Transfer.BOOKS), new File("/data/media/0/Download"),
-                                    new File(Transfer.KINDLE), new File(Transfer.KINDLE + "/Downloads") };
+                                    new File(Transfer.KINDLE), new File(Transfer.KINDLE + "/Downloads"),
+                                    new File("/data/media/0/KoboBooks") };
                     List<File[]> lists = new ArrayList<File[]>();
                     for (File dir : dirs) lists.add(dir.listFiles());
                     lists.add(history(app));   // 在“文件”里从别的文件夹打开读过的书也算书库里的书（不然“最近阅读”永远没有它）
@@ -329,6 +330,16 @@ final class Lib {
         @Override protected boolean removeEldestEntry(Map.Entry<String, Bitmap> e) { return size() > capCovers; }
         // 挤出去的不 recycle：可能还挂在某个不可见的格子上，等它被换掉后由 GC 回收
     };
+
+    /** Trim in-memory cover cache when VeraHome moves to background (512 MB RAM budget). */
+    static void trimCovers(int maxKeep) {
+        if (maxKeep < 0) maxKeep = 0;
+        java.util.Iterator<Map.Entry<String, Bitmap>> it = covers.entrySet().iterator();
+        while (covers.size() > maxKeep && it.hasNext()) {
+            it.next();
+            it.remove();
+        }
+    }
 
     private static File coverFile(Context c, Book b) {
         File dir = Store.cache("covers");
