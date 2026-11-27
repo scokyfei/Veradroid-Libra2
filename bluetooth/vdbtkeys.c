@@ -22,7 +22,7 @@
  *   --state FILE   : rewritten on every connect / disconnect, one "kind<TAB>name" line per bridged device (status.sh reads it)
  *   --no-kindle-pt : leave kindle-input-pt alone (only real Bluetooth devices are bridged)
  *   A keyboard that connects before the container exists is published into the container as soon as its init appears
- *   (poll wakes every 2 s only while such a keyboard is pending; otherwise poll blocks forever).
+ *   (poll wakes every 2 s while such a keyboard is pending, or sooner for a queued brightness step).
  * Build: arm-linux-gnueabihf-gcc -O2 -static -o vdbtkeys vdbtkeys.c
  */
 #define _GNU_SOURCE
@@ -46,6 +46,7 @@
 #include <unistd.h>
 
 #define MAXDEV 16
+#define LIGHT_REPEAT_MS 220
 #define BITS_PER_LONG (sizeof(long) * 8)
 #define NLONGS(x) (((x) + BITS_PER_LONG - 1) / BITS_PER_LONG)
 #define TESTBIT(b, a) ((a[(b) / BITS_PER_LONG] >> ((b) % BITS_PER_LONG)) & 1)
@@ -77,6 +78,9 @@ static volatile sig_atomic_t want_release, want_grab, want_quit, want_conf;
 static const char *conf;
 static char mapbuf[16];
 static int released;
+static long long light_last_ms;
+static int light_pend_dir;
+static int light_pend_press;
 
 static void lg(const char *fmt, ...) {
     if (!logf_) return;
@@ -203,6 +207,46 @@ static void run_action(const char *a, const char *arg) {
     if (!action) return;
     pid_t p = fork();
     if (p == 0) { setsid(); execl("/bin/sh", "sh", action, a, arg, (char *)NULL); _exit(127); }
+}
+
+static void light_clear(void) {
+    light_pend_dir = 0;
+    light_pend_press = 0;
+}
+
+static void light_flush(long long now) {
+    if (light_pend_dir != 0 && now - light_last_ms >= LIGHT_REPEAT_MS && !released && !dropping()) {
+        run_action("light", light_pend_dir > 0 ? "+" : "-");
+        light_last_ms = now;
+        light_clear();
+    }
+}
+
+static void light_event(int dir, int v) {
+    long long now = mono_ms();
+    if (v == 0) {
+        if (!light_pend_press && light_pend_dir == dir) light_clear();
+        return;
+    }
+    if (v < 0) return;
+    if (now - light_last_ms >= LIGHT_REPEAT_MS || (v == 1 && light_pend_dir != 0 && light_pend_dir != dir)) {
+        run_action("light", dir > 0 ? "+" : "-");
+        light_last_ms = now;
+        light_clear();
+    } else {
+        if (v == 1 || light_pend_dir != dir) light_pend_press = v == 1;
+        light_pend_dir = dir;
+    }
+}
+
+static void light_clear_if_unheld(void) {
+    if (!light_pend_dir) return;
+    for (int i = 0; i < MAXDEV; i++) {
+        const struct dev *dv = &devs[i];
+        if (dv->fd >= 0 && !dv->kbd &&
+            (TESTBIT(KEY_BRIGHTNESSUP, dv->down) || TESTBIT(KEY_BRIGHTNESSDOWN, dv->down))) return;
+    }
+    light_clear();
 }
 
 static int container_pid(void) {
@@ -334,6 +378,8 @@ static void dev_release_keys(struct dev *dv) {
         }
         if (sent) emit(dv->ufd, EV_SYN, SYN_REPORT, 0);
     } else {
+        CLRBIT(KEY_BRIGHTNESSUP, dv->down);
+        CLRBIT(KEY_BRIGHTNESSDOWN, dv->down);
         for (int c = 0; c < KEY_CNT; c++)
             if (dv->mapped[c]) sent |= mapped_release(dv, c);
         if (sent) emit(btkeys, EV_SYN, SYN_REPORT, 0);
@@ -341,12 +387,14 @@ static void dev_release_keys(struct dev *dv) {
 }
 
 static void release_all_keys(void) {
+    light_clear();
     for (int i = 0; i < MAXDEV; i++)
         if (devs[i].fd >= 0) dev_release_keys(&devs[i]);
 }
 
 static void dev_close(struct dev *dv, const char *why) {
     dev_release_keys(dv);
+    light_clear_if_unheld();
     lg("drop %s (%s): %s", dv->path, dv->name, why);
     if (dv->clone_node[0]) { unlink(dv->clone_node); dv->clone_node[0] = 0; }
     if (dv->ufd >= 0) { ioctl(dv->ufd, UI_DEV_DESTROY); close(dv->ufd); }
@@ -416,6 +464,7 @@ static void handle(struct dev *dv) {
         if (r < 0) { if (errno == EAGAIN) return; dev_close(dv, strerror(errno)); return; }
         if (r == 0) { dev_close(dv, "eof"); return; }
         if (released || dropping()) {            /* Kindle UI in front, or Android frozen: never queue */
+            light_clear();
             dev_release_keys(dv);
             continue;
         }
@@ -424,6 +473,7 @@ static void handle(struct dev *dv) {
             int c = e[i].code, v = e[i].value;
             if (e[i].type == EV_SYN && c == SYN_DROPPED) {
                 dev_release_keys(dv);
+                light_clear_if_unheld();
                 continue;
             }
             if (dv->kbd) {
@@ -439,7 +489,12 @@ static void handle(struct dev *dv) {
             }
             if (e[i].type != EV_KEY) continue;
             if (v == 1) poke_keepalive();
-            if (c == KEY_BRIGHTNESSUP || c == KEY_BRIGHTNESSDOWN) { if (v) run_action("light", c == KEY_BRIGHTNESSUP ? "+" : "-"); continue; }
+            if (c == KEY_BRIGHTNESSUP || c == KEY_BRIGHTNESSDOWN) {
+                if (v > 0) SETBIT(c, dv->down);
+                else if (v == 0) CLRBIT(c, dv->down);
+                light_event(c == KEY_BRIGHTNESSUP ? 1 : -1, v);
+                continue;
+            }
             if (c == KEY_POWER) continue;               /* Kindle Remote "sleep": Kindle's powerd owns sleep */
             if (c < 0 || c >= KEY_CNT) continue;
             int m = v != 1 && dv->mapped[c] ? dv->mapped[c] - 1 : remap(c);
@@ -511,9 +566,18 @@ int main(int argc, char **argv) {
         for (int i = 0; i < MAXDEV; i++) if (devs[i].fd >= 0) { p[n].fd = devs[i].fd; p[n].events = POLLIN; idx[n++] = i; }
         int pend = 0;
         for (int i = 0; i < MAXDEV; i++) if (devs[i].fd >= 0 && devs[i].pending) pend = 1;
-        int r = poll(p, n, pend ? 2000 : -1);         /* block forever unless a keyboard waits for the container */
-        if (pend) for (int i = 0; i < MAXDEV; i++) if (devs[i].fd >= 0 && devs[i].pending && devs[i].ufd >= 0) clone_publish(&devs[i]);
+        int timeout = pend ? 2000 : -1;
+        if (light_pend_dir != 0) {
+            light_flush(mono_ms());
+            if (light_pend_dir != 0) {
+                int rem = (int)(light_last_ms + LIGHT_REPEAT_MS - mono_ms());
+                if (rem < 1) rem = 1;
+                if (timeout < 0 || rem < timeout) timeout = rem;
+            }
+        }
+        int r = poll(p, n, timeout);
         if (r < 0) { if (errno == EINTR) continue; break; }
+        if (pend) for (int i = 0; i < MAXDEV; i++) if (devs[i].fd >= 0 && devs[i].pending && devs[i].ufd >= 0) clone_publish(&devs[i]);
         for (int j = 0; j < n; j++) {
             if (!p[j].revents) continue;
             if (idx[j] < 0) {
@@ -527,6 +591,10 @@ int main(int argc, char **argv) {
                 }
             } else if (p[j].revents & (POLLERR | POLLHUP | POLLNVAL)) dev_close(&devs[idx[j]], "hangup");
             else handle(&devs[idx[j]]);
+        }
+        if (light_pend_dir != 0) {
+            if (released || want_release || dropping()) light_clear();
+            else light_flush(mono_ms());
         }
     }
     for (int i = 0; i < MAXDEV; i++) if (devs[i].fd >= 0) dev_close(&devs[i], "quit");

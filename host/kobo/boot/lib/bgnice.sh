@@ -27,6 +27,8 @@ _bgnice_tid_nice() {
 }
 
 bgnice_tick() {
+    { read -r _bn_now _ < /proc/uptime; } 2>/dev/null || _bn_now=0
+    _bn_now=${_bn_now%%.*}
     bn=${BG_NICE:-10}; ba=${BG_NICE_ADJ:-500}
     case "$bn" in ''|*[!0-9]*) bn=0 ;; esac
     case "$ba" in ''|*[!0-9]*) ba=500 ;; esac
@@ -66,7 +68,6 @@ bgnice_tick() {
     [ -n "$zy" ] || return 0
     fg_now=
     [ -r "$X/fg" ] && read -r fg_now < "$X/fg" 2>/dev/null || true
-    [ "$fg_now" = "com.tencent.weread.eink" ] || [ ! -f "$W/ime.trimmed" ] || rm -f "$W/ime.trimmed" 2>/dev/null || true
     for d in /proc/[0-9]*; do
         bp=${d#/proc/}
         { read -r bs < "$d/stat"; } 2>/dev/null || continue
@@ -89,12 +90,23 @@ bgnice_tick() {
                         fi
                     fi ;;
                 com.veradroid.ime)
-                    if [ "$fg_now" = "com.tencent.weread.eink" ]; then
-                        _ime_tr=
-                        [ -r "$W/ime.trimmed" ] && read -r _ime_tr < "$W/ime.trimmed" 2>/dev/null || true
+                    { read -r iadj < "$d/oom_score_adj"; } 2>/dev/null || iadj=0
+                    if [ "${iadj:-0}" -lt 200 ] 2>/dev/null; then
+                        rm -f "$W/ime.trimmed" "$W/ime.idle" 2>/dev/null || true
+                    else
+                        { read -r _ime_tr < "$W/ime.trimmed"; } 2>/dev/null || _ime_tr=
                         if [ "$_ime_tr" != "$bp" ]; then
-                            { read -r iadj < "$d/oom_score_adj"; } 2>/dev/null || iadj=0
-                            if [ "${iadj:-0}" -ge 200 ] 2>/dev/null; then
+                            _ime_eligible=0
+                            if [ "$fg_now" = "com.tencent.weread.eink" ]; then
+                                _ime_eligible=1
+                            else
+                                { read -r _ime_since < "$W/ime.idle"; } 2>/dev/null || _ime_since=
+                                case "$_ime_since" in
+                                    ''|*[!0-9]*) echo "$_bn_now" > "$W/ime.idle" ;;
+                                    *) [ $((_bn_now - _ime_since)) -ge "${IME_TRIM_IDLE_S:-30}" ] 2>/dev/null && _ime_eligible=1 ;;
+                                esac
+                            fi
+                            if [ "$_ime_eligible" = 1 ]; then
                                 _bgnice_rss_kb "$d"
                                 if [ "${_bn_rss:-0}" -gt 8192 ] 2>/dev/null; then
                                     echo "$bp" > "$W/ime.trimmed"
@@ -128,4 +140,8 @@ bgnice_tick() {
     return 0
 }
 # 停止 / 冻结前：全部放回（BG_NICE=0 的那一次 tick）
-bgnice_restore() { BG_NICE=0 bgnice_tick; rm -rf $W/bgnice; }
+bgnice_restore() {
+    BG_NICE=0 bgnice_tick
+    rm -rf $W/bgnice
+    rm -f "$W/ime.trimmed" "$W/ime.idle" 2>/dev/null || true
+}

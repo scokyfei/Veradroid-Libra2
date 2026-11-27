@@ -1501,17 +1501,26 @@ static int row_sig(const uint8_t *a, const uint8_t *b, int x0, int x1, int phase
    apart (clock in the header + something at the bottom), not as one big one that would make the panel redraw the middle too */
 /* returns 0 = drawn (or nothing to draw), 1 = small change, hold it a moment, 2 = PACE: the panel is still busy there */
 static int req_y0 = -1, req_y1 = 0;      /* rows the sender says changed (P n y0 y1); -1 = unknown, look at everything */
-static int pend_y0 = -1, pend_y1 = 0;    /* rows converted for a frame that was kept back: still to be compared */
+static int pend_y0 = -1, pend_y1 = 0;    /* panel rows converted for a frame that was kept back: still to be compared */
 static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full, int may_hold, int may_pace, int *row0, int *row1);
 static int show_page(const uint8_t *shm, int page, int mode, int force_full, int may_hold, int may_pace)
 {
     int fy0 = 0, fy1 = H;
-    if (!g_rot && req_y0 >= 0 && prev_valid && !force_full && !need_full) {
-        fy0 = req_y0; fy1 = req_y1;
-        if (pend_y0 >= 0) { if (pend_y0 < fy0) fy0 = pend_y0; if (pend_y1 > fy1) fy1 = pend_y1; }
-        if (fy0 < 0) fy0 = 0;
-        if (fy1 > H) fy1 = H;
+    if ((!g_rot || (g_rot == 180 && LH == H)) && req_y0 >= 0 && prev_valid && !force_full && !need_full) {
+        if (g_rot == 180) {
+            fy0 = H - req_y1; fy1 = H - req_y0;
+        } else {
+            fy0 = req_y0; fy1 = req_y1;
+        }
+        fy0 = fy0 < 0 ? 0 : fy0 > H ? H : fy0;
+        fy1 = fy1 < 0 ? 0 : fy1 > H ? H : fy1;
         if (fy1 < fy0) fy1 = fy0;
+        if (pend_y0 >= 0) {
+            if (pend_y0 < fy0) fy0 = pend_y0;
+            if (pend_y1 > fy1) fy1 = pend_y1;
+            if (fy1 > H) fy1 = H;
+            if (fy1 < fy0) fy1 = fy0;
+        }
     }
     int r = show_page_rows(shm, page, mode, force_full, may_hold, may_pace, &fy0, &fy1);
     g_scroll = 0;
@@ -1541,7 +1550,12 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
         scroll_raw_y8 = 0;
         *row0 = fy0 = 0; *row1 = fy1 = H;
     }
-    if (g_rot) {
+    if (g_rot == 180 && LH == H) {
+        if (fy1 > fy0) {
+            rgba_to_y8_rot(page_at(shm, page, (size_t)LW * LH * 4), 0, H - fy1, VW, fy1 - fy0, cur_y8);
+            lightf_pass(cur_y8, W, W, H, fy0, fy1);
+        }
+    } else if (g_rot) {
         rgba_to_y8_rot(page_at(shm, page, (size_t)LW * LH * 4), 0, 0, g_rot == 180 ? VW : LW, LH, cur_y8);
         lightf_pass(cur_y8, W, W, H, 0, H);
     } else if (fy1 > fy0) {
@@ -1569,9 +1583,12 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
     if (g_dark_known && next_dark != g_dark_page) dark_trans = 1;
     g_dark_page = next_dark;
     g_dark_known = 1;
-    if (dark_trans && !g_rot && (fy0 > 0 || fy1 < H)) {
+    if (dark_trans && (!g_rot || (g_rot == 180 && LH == H)) && (fy0 > 0 || fy1 < H)) {
         /* Light<->dark mode switch with partial dirty hint: re-convert full frame so dark_lut applies uniformly. */
-        rgba_to_y8_opaque(page_at(shm, page, (size_t)W * H * 4), W * 4, 0, 0, W, H, cur_y8);
+        if (g_rot == 180)
+            rgba_to_y8_rot(page_at(shm, page, (size_t)LW * LH * 4), 0, 0, VW, LH, cur_y8);
+        else
+            rgba_to_y8_opaque(page_at(shm, page, (size_t)W * H * 4), W * 4, 0, 0, W, H, cur_y8);
         lightf_pass(cur_y8, W, W, H, 0, H);
         *row0 = fy0 = 0; *row1 = fy1 = H;
     }
@@ -2147,11 +2164,19 @@ static void qp_run(long long now)
    was missed shows up as differing rows) */
 static void verify_page(const uint8_t *shm)
 {
-    if (g_rot || !prev_valid) { fprintf(stderr, "epd: verify: n/a\n"); return; }
+    if ((g_rot != 0 && !(g_rot == 180 && LH == H)) || !prev_valid) { fprintf(stderr, "epd: verify: n/a\n"); return; }
     uint8_t *t = malloc((size_t)W * H);
     if (!t) return;
-    rgba_to_y8_opaque(page_at(shm, last_page, (size_t)W * H * 4), W * 4, 0, 0, W, H, t);
+    if (g_rot == 180) {
+        memset(t, 0xff, (size_t)W * H);
+        rgba_to_y8_rot(page_at(shm, last_page, (size_t)LW * LH * 4), 0, 0, VW, LH, t);
+    } else {
+        rgba_to_y8_opaque(page_at(shm, last_page, (size_t)W * H * 4), W * 4, 0, 0, W, H, t);
+    }
     lightf_pass(t, W, W, H, 0, H);
+#ifdef FBINK_FOR_KOBO
+    if (g_dark_page && g_dark_crush > 0) kobo_polish_dark_y8(t, (size_t)W * H);
+#endif
     long px = 0; int r0 = -1, r1 = -1, x0 = W, x1 = 0;
     for (int y = 0; y < H; y++) {
         const uint8_t *a = t + (size_t)y * W, *b = prev_y8 + (size_t)y * W;
@@ -2325,7 +2350,9 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                 }
                 /* held small change: nothing followed, draw it. Paced frame: the panel reported a refresh done, try again
                    (it stays back if another refresh still covers it); after the safety deadline draw it anyway. */
-                if (pend_y0 >= 0) { req_y0 = pend_y0; req_y1 = pend_y1; } else req_y0 = -1;
+                if (pend_y0 < 0) req_y0 = -1;
+                else if (g_rot == 180 && LH == H) { req_y0 = H - pend_y1; req_y1 = H - pend_y0; }
+                else { req_y0 = pend_y0; req_y1 = pend_y1; }
                 if (show_page(fbmem, hp, hm, 0, 0, held_why == 2 && !expired) == 2) {
                     held_page = hp; held_mode = hm; held_why = 2;   /* keep the first deadline */
                 }
@@ -2456,6 +2483,8 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                 if ((r == 0 || r == 90 || r == 180 || r == 270) && r % 180 == g_rot % 180 && r != g_rot) {
                     fprintf(stderr, "epd: rotate %d -> %d\n", g_rot, r);
                     g_rot = r;
+                    pend_y0 = -1;
+                    if (r == 180 && VW < W) memset(cur_y8, 0xff, (size_t)W * H);
                     full = 1;
                 }
             }
