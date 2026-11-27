@@ -246,6 +246,12 @@ audit_stage() {
     label=$2
     vd="$root/.adds/${PKG_NAME}"
     echo "=== Auditing $label for personal data & forbidden files ==="
+    world_writable=$(find "$vd" \( -type f -o -type d \) -perm -0002) || exit 14
+    if [ -n "$world_writable" ]; then
+        echo "AUDIT FAILED ($label): world-writable files or directories:" >&2
+        echo "$world_writable" >&2
+        exit 14
+    fi
     bad_files=$(find "$root" \( \
         -name 'veradroid-sys.img' -o -name 'battery.log' -o -name 'settings.conf' -o \
         -name 'settings.apps' -o -name 'kobo-screen.raw' -o -name '*.log' -o \

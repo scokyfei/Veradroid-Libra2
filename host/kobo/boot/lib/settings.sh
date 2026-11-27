@@ -106,26 +106,15 @@ smooth_apply() {
 }
 
 settings_conf_lock() {
-    _scl_dir=$W/settings.conf.lock
-    _scl_i=0
-    while ! mkdir "$_scl_dir" 2>/dev/null; do
-        _scl_op=$(cat "$_scl_dir/pid" 2>/dev/null || true)
-        if [ -n "$_scl_op" ] && ! kill -0 "$_scl_op" 2>/dev/null; then
-            rm -rf "$_scl_dir" 2>/dev/null || true
-            continue
-        fi
-        _scl_i=$((_scl_i + 1))
-        [ $_scl_i -ge 50 ] && { rm -rf "$_scl_dir" 2>/dev/null || true; mkdir "$_scl_dir" 2>/dev/null || return 1; break; }
-        usleep 100000 2>/dev/null || sleep 1
-    done
     _scl_me=
-    [ -r /proc/self/stat ] && read -r _scl_me _ < /proc/self/stat 2>/dev/null || true
-    echo "${_scl_me:-$$}" > "$_scl_dir/pid" 2>/dev/null || true
-    return 0
+    pid_lock_acquire "$W/settings.conf.lock" 100 20 || return 1
+    _scl_me=$_pl_me
 }
 
 settings_conf_unlock() {
-    rm -rf "$W/settings.conf.lock" 2>/dev/null || true
+    [ -n "${_scl_me:-}" ] || return 0
+    pid_lock_release "$W/settings.conf.lock" "$_scl_me" allow-empty 2>/dev/null || true
+    _scl_me=
 }
 
 settings_conf_set() {

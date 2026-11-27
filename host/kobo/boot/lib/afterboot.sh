@@ -180,6 +180,8 @@ after_boot() {
         sleep $w
     done
     t "after_boot: boot completed"
+    chmod 1777 "$X" "$X/ctl" 2>/dev/null || true
+    rm -f "$VD/state/boot.dexopt.grace"
     rm -f $SYS/sysfont.try       # 带着系统字体开机完成了（container.sh 的 sysfont_prepare）
     type lock_reset_check >/dev/null 2>&1 && lock_reset_check   # USB 上的锁屏密码重置文件（lock.sh）
     boot_data_check

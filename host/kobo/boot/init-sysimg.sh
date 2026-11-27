@@ -9,6 +9,9 @@
 set -eu
 
 VD=${VD:-$(cd "$(dirname "$0")/.." && pwd)}
+VD_COMMON_HELPERS_ONLY=1
+. "$VD/boot/lib/common.sh"
+unset VD_COMMON_HELPERS_ONLY
 UPGRADE_ONLY=0
 if [ "${1:-}" = "--upgrade-rootfs" ]; then
     UPGRADE_ONLY=1
@@ -57,13 +60,36 @@ echo "[init-sysimg] mounting $IMG -> $MP ..."
 mount -t ext4 -o loop,rw,noatime "$IMG" "$MP"
 trap 'sync; umount "$MP" 2>/dev/null || umount -l "$MP" 2>/dev/null || true' EXIT
 
+for rel in media/0/Books local/tmp cache; do
+    safe_path_no_symlink "$MP/data" "$rel" || {
+        echo "init-sysimg: unsafe data path $rel" >&2
+        exit 3
+    }
+done
+
+# Recover an interrupted swap before extracting again.
+if [ -e "$MP/rootfs.old" ] && [ ! -e "$MP/rootfs" ]; then
+    mv "$MP/rootfs.old" "$MP/rootfs"
+fi
+
 echo "[init-sysimg] extracting $ROOTFS_TAR ..."
 rm -rf "$MP/rootfs.new"
 mkdir -p "$MP/rootfs.new"
 tar -xzf "$ROOTFS_TAR" -C "$MP/rootfs.new"
-[ -e "$MP/rootfs.new/init" ] || { echo "init-sysimg: invalid rootfs (missing /init)" >&2; rm -rf "$MP/rootfs.new"; exit 3; }
-rm -rf "$MP/rootfs"
-mv "$MP/rootfs.new" "$MP/rootfs"
+for required in init system/build.prop system/bin/sh; do
+    if [ ! -e "$MP/rootfs.new/$required" ]; then
+        echo "init-sysimg: invalid rootfs (missing /$required)" >&2
+        rm -rf "$MP/rootfs.new"
+        exit 3
+    fi
+done
+rm -rf "$MP/rootfs.old"
+if [ -e "$MP/rootfs" ]; then mv "$MP/rootfs" "$MP/rootfs.old"; fi
+if ! mv "$MP/rootfs.new" "$MP/rootfs"; then
+    if [ -e "$MP/rootfs.old" ]; then mv "$MP/rootfs.old" "$MP/rootfs"; fi
+    exit 3
+fi
+rm -rf "$MP/rootfs.old"
 
 # Prepare /data skeleton and seed user0 ONLY if fresh (never clobber existing user data)
 mkdir -p "$MP/data/system/users/0" "$MP/data/media/0/Books" "$MP/data/local/tmp" "$MP/data/cache"
@@ -91,6 +117,9 @@ fi
 if [ "$UPGRADE_ONLY" = 1 ] || [ "$FRESH_IMG" = 0 ]; then
     rm -rf "$MP/data/dalvik-cache/arm/"* "$MP/data/dalvik-cache/profiles/"* 2>/dev/null || true
     echo "[init-sysimg] cleared stale dalvik-cache for rootfs upgrade"
+fi
+if [ "$FRESH_IMG" = 1 ] || [ "$UPGRADE_ONLY" = 1 ]; then
+    touch "$VD/state/boot.dexopt.grace"
 fi
 
 # Disable `mount rootfs rootfs / ro remount` so Android init does not flip the shared ext4 loop superblock read-only

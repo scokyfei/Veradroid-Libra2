@@ -16,6 +16,7 @@
 PATH=/usr/bin:/bin:/usr/sbin:/sbin:$PATH; export PATH
 VD=${VD:-$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)}
 W=/tmp/veradroid
+LOCK=$W/localupdate.lock
 UPD=$VD/update
 STAGE=$VD/state/update.stage
 BAK=$VD/state/upgrade.bak
@@ -34,8 +35,7 @@ for arg in "$@"; do
     esac
 done
 
-mkdir -p "$VD/logs" "$VD/state" "$UPD" "$W" 2>/dev/null || true
-lg() { echo "[$(date '+%F %T')] $*" >> "$LOG" 2>/dev/null || true; }
+lg() { echo "[$(date '+%F %T')] $*" 2>/dev/null >> "$LOG" || true; }
 say() { [ "$QUIET" = 1 ] || echo "$*"; lg "$*"; }
 
 cur_ver() {
@@ -101,6 +101,24 @@ fi
 
 [ "$MODE" = install ] || { echo "usage: localupdate.sh check | install [--force] [--quiet]"; exit 2; }
 
+VD_COMMON_HELPERS_ONLY=1
+. "$VD/boot/lib/common.sh" || exit 1
+unset VD_COMMON_HELPERS_ONLY
+mkdir -p "$W" || exit 1
+if ! pid_lock_acquire "$LOCK" 20 10; then
+    say "另一个更新任务正在进行中。"
+    exit 1
+fi
+lock_pid=$_pl_me
+cleanup() {
+    if [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$lock_pid" ]; then
+        rm -rf "$STAGE"
+        pid_lock_release "$LOCK" "$lock_pid" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
 # Refuse live overwrite while Android container is running
 pid=$(cat "$W/pid" 2>/dev/null || true)
 if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
@@ -119,39 +137,31 @@ NEWVER=${found#*	}
 CURVER=$(cur_ver)
 BN=${ZIP##*/}
 
-if [ "$FORCE" = 0 ] && [ -n "$CURVER" ] && ! ver_gt "$NEWVER" "$CURVER"; then
-    if [ "$NEWVER" = "$CURVER" ]; then
-        say "已是当前版本 $CURVER，跳过 $BN（如需覆盖请使用 --force）。"
-    else
-        say "升级包版本 $NEWVER 不高于当前版本 $CURVER，已跳过 $BN。"
+move_update_aside() {
+    if mv -f "$ZIP" "$ZIP.$1" 2>/dev/null && [ -f "$ZIP.sha256" ]; then
+        mv -f "$ZIP.sha256" "$ZIP.$1.sha256" 2>/dev/null || true
     fi
-    mv -f "$ZIP" "$ZIP.skipped" 2>/dev/null || true
-    write_result "result=skipped" "file=$BN" "from=$CURVER" "to=$NEWVER" "reason=not-newer"
-    exit 3
-fi
-
-# Prevent concurrent updater runs
-if ! mkdir "$W/localupdate.lock" 2>/dev/null; then
-    op=$(cat "$W/localupdate.lock/pid" 2>/dev/null || true)
-    if [ -n "$op" ] && kill -0 "$op" 2>/dev/null; then
-        say "另一个更新任务正在进行中。"
-        exit 1
-    fi
-    rm -rf "$W/localupdate.lock"
-    mkdir "$W/localupdate.lock" || exit 1
-fi
-echo $$ > "$W/localupdate.lock/pid"
-trap 'rm -rf "$W/localupdate.lock" "$STAGE"' EXIT
+}
 
 fail() {
     say "升级失败：$1"
     write_result "result=failed" "file=$BN" "from=$CURVER" "to=$NEWVER" "reason=$1"
-    mv -f "$ZIP" "$ZIP.failed" 2>/dev/null || true
+    move_update_aside failed
     exit 1
 }
 
+mkdir -p "$VD/logs" 2>/dev/null || true
 lg "starting offline update: $BN ($CURVER -> $NEWVER)"
 command -v unzip >/dev/null 2>&1 || fail "系统缺少 unzip 命令"
+have_sha256=0
+if command -v sha256sum >/dev/null 2>&1; then
+    have_sha256=1
+    if [ -f "$ZIP.sha256" ]; then
+        want=$(awk 'NF {print $1; exit}' "$ZIP.sha256")
+        got=$(sha256sum "$ZIP") || fail "无法读取压缩包以校验 SHA-256"
+        [ "${got%% *}" = "$want" ] || fail "压缩包 SHA-256 校验失败"
+    fi
+fi
 # Kobo BusyBox unzip does not support -t; verify central directory via -lq (extraction checks CRC32 + SHA256SUMS below)
 unzip -lq "$ZIP" >/dev/null 2>&1 || fail "压缩包损坏或下载不完整"
 
@@ -164,81 +174,161 @@ for cand in "$STAGE/.adds/Veradroid-Libra2" "$STAGE/.adds/veradroid-libra2"; do
     [ -d "$cand" ] && { SRC=$cand; break; }
 done
 [ -n "$SRC" ] || fail "升级包目录结构无效（缺少 .adds/Veradroid-Libra2）"
+links=$(find "$SRC" -type l) || fail "无法检查升级包目录"
+[ -z "$links" ] || fail "升级包中包含符号链接"
 [ -f "$SRC/manifest.json" ] || fail "升级包缺少 manifest.json"
 grep -q '"product"[[:space:]]*:[[:space:]]*"veradroid-kobo-libra2"' "$SRC/manifest.json" || fail "非 Kobo Libra 2 专用安装包"
-[ -f "$SRC/boot/veradroid.sh" ] && sh -n "$SRC/boot/veradroid.sh" 2>/dev/null || fail "升级包启动脚本校验失败"
+mver=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$SRC/manifest.json" | head -n 1)
+mver=${mver%%-*}
+[ -n "$mver" ] && [ "$mver" = "$NEWVER" ] || fail "manifest.json 版本与文件名不匹配"
 
-# Verify SHA256SUMS when present and sha256sum is available
-if [ -f "$SRC/SHA256SUMS" ] && command -v sha256sum >/dev/null 2>&1; then
-    bad=
-    while read -r want rel; do
-        [ -n "$want" ] && [ -n "$rel" ] || continue
-        case "$rel" in /*|*..*) bad="非法路径 $rel"; break ;; esac
-        if [ ! -f "$SRC/$rel" ]; then
-            bad="缺少文件 $rel"; break
-        fi
-        got=$(sha256sum "$SRC/$rel" | awk '{print $1}')
-        if [ "$got" != "$want" ]; then
-            bad="SHA-256 校验失败: $rel"; break
-        fi
+if [ "$FORCE" = 0 ] && [ -n "$CURVER" ] && ! ver_gt "$mver" "$CURVER"; then
+    if [ "$NEWVER" = "$CURVER" ]; then
+        say "已是当前版本 $CURVER，跳过 $BN（如需覆盖请使用 --force）。"
+    else
+        say "升级包版本 $NEWVER 不高于当前版本 $CURVER，已跳过 $BN。"
+    fi
+    move_update_aside skipped
+    write_result "result=skipped" "file=$BN" "from=$CURVER" "to=$NEWVER" "reason=not-newer"
+    exit 3
+fi
+
+if [ "$have_sha256" = 1 ]; then
+    [ -f "$SRC/SHA256SUMS" ] || fail "升级包缺少 SHA256SUMS"
+    verified=0
+    while read -r want rel || [ -n "$want$rel" ]; do
+        [ -n "$want$rel" ] || continue
+        rel=${rel#\*}
+        case "$rel" in ''|/*|*..*) fail "非法路径 $rel" ;; esac
+        [ -f "$SRC/$rel" ] || fail "缺少文件 $rel"
+        got=$(sha256sum "$SRC/$rel") || fail "无法读取 $rel"
+        [ "${got%% *}" = "$want" ] || fail "SHA-256 校验失败: $rel"
+        verified=1
     done < "$SRC/SHA256SUMS"
-    [ -z "$bad" ] || fail "$bad"
+    [ "$verified" = 1 ] || fail "SHA256SUMS 无校验记录"
     lg "SHA256SUMS verified ok"
 fi
 
-# Backup current runtime code for rollback (never touches veradroid-sys.img or user data)
-rm -rf "$BAK"
-mkdir -p "$BAK" || fail "无法创建回滚备份目录"
-for item in VERSION boot bin models; do
-    [ -e "$VD/$item" ] && cp -a "$VD/$item" "$BAK/" 2>/dev/null || true
+[ -f "$SRC/boot/veradroid.sh" ] || fail "升级包缺少启动脚本"
+for script in "$SRC"/boot/*.sh "$SRC"/boot/lib/*.sh; do
+    [ -f "$script" ] || continue
+    sh -n "$script" || fail "启动脚本语法检查失败: ${script#"$SRC/"}"
 done
 
+vfat_copy_dir() {
+    mkdir -p "$2" && cp -rf "$1/." "$2/"
+}
+
+vfat_copy_item() {
+    if [ -d "$1" ]; then
+        vfat_copy_dir "$1" "$2"
+    else
+        [ ! -d "$2" ] && cp -f "$1" "$2"
+    fi
+}
+
+# Include a staged rootfs from a full bundle in the same backup.
+items='VERSION manifest.json install.sh LICENSE NOTICE THIRD_PARTY.md boot bin models kmod koplugin nm seed rootfs.tar.gz'
+rm -rf "$BAK" && mkdir -p "$BAK" || fail "无法创建回滚备份目录"
+for item in $items; do
+    if [ -e "$VD/$item" ]; then
+        vfat_copy_item "$VD/$item" "$BAK/$item" || fail "备份 $item 失败"
+    fi
+done
+sync || fail "无法同步回滚备份"
+
 rollback() {
+    trap '' HUP INT TERM
     lg "rolling back from $BAK ($1)"
-    for item in VERSION boot bin models; do
-        if [ -e "$BAK/$item" ]; then
-            rm -rf "$VD/$item"
-            cp -a "$BAK/$item" "$VD/" 2>/dev/null || true
+    restore_failed=
+    for item in $items; do
+        if ! rm -rf "$VD/$item" ||
+            { [ -e "$BAK/$item" ] && ! vfat_copy_item "$BAK/$item" "$VD/$item"; }; then
+            lg "rollback failed for $item (backup: $BAK)"
+            restore_failed="$restore_failed $item"
         fi
     done
+    sync
+    [ -z "$restore_failed" ] || fail "$1；回滚失败:$restore_failed"
     fail "$1"
 }
 
-# Apply payload selectively — NEVER overwrite veradroid-sys.img, settings.conf, logs/, apps/, screensaver/, state/
-for d in boot bin models kmod koplugin nm seed; do
-    if [ -d "$SRC/$d" ]; then
-        mkdir -p "$VD/$d"
-        cp -a "$SRC/$d/." "$VD/$d/" || rollback "复制 $d 目录失败"
-    fi
+# Apply only release payload files and directories.
+trap 'rollback "升级已中断"' HUP INT TERM
+for item in $items; do
+    [ -e "$SRC/$item" ] || continue
+    case "$item" in
+        boot)
+            # The launcher and updater may still be reading scripts from the old directory.
+            if [ -d "$BAK/boot" ]; then
+                vfat_copy_dir "$BAK/boot" "$STAGE/boot.new" || rollback "复制 boot 备份失败"
+            fi
+            vfat_copy_dir "$SRC/boot" "$STAGE/boot.new" || rollback "复制 boot 目录失败"
+            if [ -e "$VD/boot" ]; then
+                mv "$VD/boot" "$STAGE/boot.old" || rollback "暂存旧 boot 目录失败"
+            fi
+            mv "$STAGE/boot.new" "$VD/boot" || rollback "替换 boot 目录失败"
+            ;;
+        rootfs.tar.gz)
+            mv -f "$SRC/$item" "$VD/$item" || rollback "暂存 $item 失败"
+            ;;
+        *)
+            vfat_copy_item "$SRC/$item" "$VD/$item" || rollback "复制 $item 失败"
+            ;;
+    esac
 done
-# Only copy bundled font if not already present (preserves user's fonts/ folder)
-if [ -d "$SRC/fonts" ]; then
-    mkdir -p "$VD/fonts"
+trap 'exit 1' HUP INT TERM
+
+# Install bundled fonts only where there is no user file.
+if [ -d "$SRC/fonts" ] && mkdir -p "$VD/fonts"; then
     for ff in "$SRC/fonts"/*; do
         [ -f "$ff" ] || continue
-        [ -f "$VD/fonts/${ff##*/}" ] || cp "$ff" "$VD/fonts/" || true
+        dest="$VD/fonts/${ff##*/}"
+        [ -e "$dest" ] || [ -L "$dest" ] || cp -f "$ff" "$dest" || {
+            rm -f "$dest"
+            lg "could not install bundled font ${ff##*/}"
+        }
     done
-fi
-for f in VERSION manifest.json install.sh LICENSE NOTICE THIRD_PARTY.md; do
-    [ -f "$SRC/$f" ] && { cp -f "$SRC/$f" "$VD/$f" || rollback "复制 $f 失败"; }
-done
-# Stage rootfs.tar.gz if included in a full bundle (veradroid.sh will compare SHA-256 and upgrade only if changed)
-if [ -f "$SRC/rootfs.tar.gz" ]; then
-    mv -f "$SRC/rootfs.tar.gz" "$VD/rootfs.tar.gz" || rollback "暂存 rootfs.tar.gz 失败"
 fi
 
 chmod 755 "$VD/bin/"* "$VD/boot/"*.sh 2>/dev/null || true
 [ -f "$VD/install.sh" ] && chmod 755 "$VD/install.sh" 2>/dev/null || true
 
-# Sync both NickelMenu and KOReader entry points when present
+install_koreader_entry() {
+    plugin=$KO_PLUGINS/Veradroid-Libra2.koplugin
+    # Recover the prior entry if an earlier swap stopped after moving it aside.
+    if [ -e "$plugin.old" ] && [ ! -e "$plugin" ]; then
+        mv -f "$plugin.old" "$plugin" || return 1
+    fi
+    rm -rf "$plugin.new" || return 1
+    vfat_copy_dir "$VD/koplugin/Veradroid-Libra2.koplugin" "$plugin.new" || return 1
+    rm -rf "$plugin.old" || return 1
+    if [ -e "$plugin" ]; then
+        mv -f "$plugin" "$plugin.old" || return 1
+    fi
+    if ! mv -f "$plugin.new" "$plugin"; then
+        [ ! -e "$plugin.old" ] || mv -f "$plugin.old" "$plugin"
+        return 1
+    fi
+    rm -rf "$plugin.old"
+}
+
+# Sync both launcher entries when present.
 updated_entries=
 if [ -d "$NM_DIR" ] && [ -f "$VD/nm/Veradroid-Libra2" ]; then
-    cp -f "$VD/nm/Veradroid-Libra2" "$NM_DIR/Veradroid-Libra2" 2>/dev/null && updated_entries="${updated_entries}NickelMenu "
+    if cp -f "$VD/nm/Veradroid-Libra2" "$NM_DIR/Veradroid-Libra2.tmp" &&
+        mv -f "$NM_DIR/Veradroid-Libra2.tmp" "$NM_DIR/Veradroid-Libra2"; then
+        updated_entries="${updated_entries}NickelMenu "
+    else
+        lg "could not replace NickelMenu entry"
+    fi
 fi
 if [ -d "/mnt/onboard/.adds/koreader" ] && [ -d "$VD/koplugin/Veradroid-Libra2.koplugin" ]; then
-    mkdir -p "$KO_PLUGINS" 2>/dev/null || true
-    rm -rf "$KO_PLUGINS/Veradroid-Libra2.koplugin" 2>/dev/null || true
-    cp -a "$VD/koplugin/Veradroid-Libra2.koplugin" "$KO_PLUGINS/" 2>/dev/null && updated_entries="${updated_entries}KOReader "
+    if install_koreader_entry; then
+        updated_entries="${updated_entries}KOReader "
+    else
+        lg "could not replace KOReader entry"
+    fi
 fi
 
 sync

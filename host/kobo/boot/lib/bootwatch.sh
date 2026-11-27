@@ -28,64 +28,101 @@ boot_tick() {
     fi
     splash_tick
 }
+bw_now() {
+    read -r bw_uptime bw_idle < /proc/uptime
+    printf '%s\n' "${bw_uptime%%.*}"
+}
+
 boot_watch() {
     rm -f "$W/splash.dexopt" "$W/boot_completed"
-    last=0; n=0; lastev=; forced=; es=0
-    # TCG/older-PW5 boots are much slower than PW6 hardware; do not abort at 45 s.
-    stall=${KFB_BOOT_TIMEOUT:-150}
-    while [ $n -lt 180 ]; do
-        n=$((n + 1))
-        kill -0 "$P" 2>/dev/null || break
+    last=0; last_txt=; forced=; screen_since=
+    base_stall=${KFB_BOOT_TIMEOUT:-300}
+    case "$base_stall" in *[!0-9]*) base_stall=300 ;; esac
+    grace_cap=900
+    grace_mode=0
+    if [ -f "$VD/state/boot.dexopt.grace" ] ||
+        [ ! -e "$SYS/data/dalvik-cache/arm/system@framework@boot-framework.art" ]; then
+        grace_mode=1
+    fi
+    started=$(bw_now)
+    elapsed=0
+    while kill -0 "$P" 2>/dev/null; do
         # Single chroot call per poll with LD_PRELOAD so Bionic jemalloc avoids madvise ENOSYS.
         # During PMS scan (PCT 57..85), fetch DexOptimizer progress in the same chroot instead of a second fork.
         _bw_cmd='export PATH=/system/bin LD_PRELOAD=/system/lib/libvdshim.so:/system/lib/libkobo_madvise.so; logcat -b events -d 2>/dev/null | grep boot_progress; echo "BC=$(getprop sys.boot_completed)"'
-        if [ "${PCT:-0}" -ge 57 ] 2>/dev/null && [ "${PCT:-0}" -lt 86 ] 2>/dev/null; then
+        if [ "${PCT:-0}" -ge 57 ] && [ "${PCT:-0}" -lt 86 ]; then
             _bw_cmd="$_bw_cmd; logcat -d -s PackageManager.DexOptimizer 2>/dev/null | grep 'Running dexopt' | sed 's/^/DX=/'"
         fi
         out=$($(vd_in) /system/bin/sh -c "$_bw_cmd" 2>/dev/null)
+        elapsed=$(( $(bw_now) - started ))
         done_flag=$(printf '%s\n' "$out" | sed -n 's/^BC=//p' | tail -1)
         ev=$(printf '%s\n' "$out" | grep 'boot_progress' | tail -1 | sed 's/.* I \(boot_progress[a-z_]*\).*/\1/')
         _BW_DX=$(printf '%s\n' "$out" | sed -n 's/^DX=//p')
         case "$ev" in boot_progress*) ;; *) ev= ;; esac
-        if [ "$done_flag" = 1 ]; then touch "$W/boot_completed"; splash_update 100 "启动完成"; rm -f "$W/boot.retry"; break; fi
-        # 桌面已经亮了（enable_screen），sys.boot_completed 却一直没有（没有 SELinux 的 3.0 内核 + 没打 property_service
-        # 补丁的旧系统镜像：setprop 全被 init 拒绝）。亮屏后再等 60 轮还没完成就放开显示，不再干等。
-        if [ "$ev" = boot_progress_enable_screen ] && [ -z "$forced" ]; then
-            es=$((${es:-0} + 1))
-            [ $es -ge 60 ] && { t "boot watch: screen enabled but sys.boot_completed never set: releasing the display"; rm -f $W/boot.retry; break; }
+        if [ "$done_flag" = 1 ]; then
+            touch "$W/boot_completed"
+            splash_update 100 "启动完成"
+            rm -f "$W/boot.retry"
+            break
         fi
+        # Older images can enable the screen without setting sys.boot_completed.
+        if [ "$ev" = boot_progress_enable_screen ] && [ -z "$forced" ]; then
+            screen_since=${screen_since:-$elapsed}
+            if [ $((elapsed - screen_since)) -ge 120 ]; then
+                t "boot watch: screen enabled but sys.boot_completed never set: releasing the display"
+                rm -f "$W/boot.retry"
+                break
+            fi
+        fi
+
         boot_stage "$ev"
-        # No boot_progress event yet: keep crawling, but never park at 27%
-        # forever (the old clamp made a slow/quiet boot look frozen).
-        [ -z "$ev" ] && { PCT=$((20 + n / 2)); [ $PCT -gt 45 ] && PCT=45; }
-        [ "$PCT" -gt "$last" ] && { [ -n "$forced" ] || splash_update $PCT "$TXT"; last=$PCT; }
-        # A quiet/slow boot must not leave the splash stuck forever. If we
-        # still have no boot_completed and no late events after 120s, release
-        # the display bridge so the user can see Android or the error screen.
-        # 放开画面后继续盯着：以前这里直接 break，下面“卡住就重试 / 回 Kindle”的分支永远走不到，
-        # 开机失败的设备会停在暂停了 Kindle 界面的空白画面上，只能强制重启。
-        if [ -z "$forced" ] && [ $n -ge 60 ] && [ $last -lt 60 ]; then
+        if [ -z "$ev" ]; then
+            PCT=$((20 + elapsed / 4))
+            [ "$PCT" -le 45 ] || PCT=45
+        fi
+        if [ "$PCT" -lt 60 ] && [ "$last" -lt 60 ] && pidof dex2oat >/dev/null 2>&1; then
+            # The container shares the host PID namespace. Keep grace across gaps between dex2oat processes.
+            grace_mode=1
+            [ "$PCT" -ge "$last" ] || PCT=$last
+            TXT="正在首次优化系统，请稍候"
+        fi
+        if [ "$PCT" -ge "$last" ]; then
+            if [ -z "$forced" ] && { [ "$PCT" -gt "$last" ] || [ "$TXT" != "$last_txt" ]; }; then
+                splash_update "$PCT" "$TXT"
+            fi
+            last=$PCT
+            last_txt=$TXT
+        fi
+
+        stall=$base_stall
+        watch_limit=360
+        [ "$stall" -le "$watch_limit" ] || watch_limit=$stall
+        if [ "$grace_mode" = 1 ]; then
+            stall=$grace_cap
+            watch_limit=$grace_cap
+        elif [ -z "$forced" ] && [ "$elapsed" -ge 120 ] && [ "$last" -lt 60 ]; then
             splash_update 90 "正在显示桌面"
             splash_end
             forced=1
-            t "boot watch: forced splash end after ${n}s (last=$last%)"
+            t "boot watch: forced splash end after ${elapsed}s (last=$last%)"
         fi
-        # 卡在 early boot（27% 左右）时自动回 Kindle 并重试一次；第二次仍失败就停在 Kindle，不再循环
-        if [ $n -ge "$stall" ] && [ $last -lt 60 ]; then
-            if [ -f $W/boot.retry ]; then
-                t "boot stalled again at ${last}%: return to kindle"
+
+        if [ "$elapsed" -ge "$stall" ] && [ "$last" -lt 60 ]; then
+            if [ -f "$W/boot.retry" ]; then
+                t "boot stalled again at ${last}% after ${elapsed}s: return to Nickel"
                 log_release
-                sh $VD/boot/stop.sh >/dev/null 2>&1
+                sh "$VD/boot/stop.sh" >/dev/null 2>&1
             else
-                touch $W/boot.retry
-                t "boot stalled at ${last}% after ${n}s: retry"
-                ( log_release; sh $VD/boot/stop.sh >/dev/null 2>&1; setsid sh $VD/boot/veradroid.sh home </dev/null >/tmp/vdretry.out 2>&1 & ) &
+                touch "$W/boot.retry"
+                t "boot stalled at ${last}% after ${elapsed}s: retry"
+                ( log_release; sh "$VD/boot/stop.sh" >/dev/null 2>&1; setsid sh "$VD/boot/veradroid.sh" home </dev/null >/tmp/vdretry.out 2>&1 & ) &
             fi
             return
         fi
+        [ "$elapsed" -lt "$watch_limit" ] || break
         [ -n "$forced" ] || boot_tick
         sleep 2
     done
     [ -n "$forced" ] || splash_end
-    t "boot watch: done after ${n}s (last=$last%)"
+    t "boot watch: done after ${elapsed}s (last=$last%)"
 }

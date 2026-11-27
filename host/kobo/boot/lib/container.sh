@@ -40,7 +40,10 @@ display_prepare() {
     hwc_prepare
     rm -f "$X/audio.fifo" "$X/audio.active"
     mkfifo -m 666 "$X/audio.fifo" 2>/dev/null || true
-    chmod -R 777 "$X"
+    # VeraHome creates settings.tmp and renames it to settings.new in ctl.
+    chmod 1777 "$X" "$X/ctl"
+    chmod 0644 "$X/info" "$X/model" "$X/hz" "$X/hwc.dim"
+    chmod 0666 "$X/audio.fifo"
     t "display: prepared ${viewWidth}x${viewHeight} (${deviceName}), rot=$(rot_deg)"
 }
 
@@ -56,7 +59,7 @@ hwc_prepare() {
     if [ "${KFB_HWC:-1}" = 1 ] && [ -f "$R/system/lib/hw/hwcomposer.kindle.so" ]; then
         rm -f "$X/hwc.off"
     else
-        touch "$X/hwc.off"
+        touch "$X/hwc.off" && chmod 0644 "$X/hwc.off"
     fi
     case "$KFB_HZ" in 60|20|15) echo "$KFB_HZ" > "$X/hz" ;; *) echo 30 > "$X/hz" ;; esac
     case "${KFB_DIM:-20}" in
@@ -445,6 +448,10 @@ container_start() {
         sed -i 's|^[[:space:]]*mount rootfs rootfs / ro remount|# disabled for kobo shared loop: &|' "$R/init.rc" \
             && t "container: patched init.rc (disabled ro remount of shared loop superblock)"
     fi
+    if grep -q '^[[:space:]]*chmod 0777 /dev/kfb$' "$R/init.kindle.rc" 2>/dev/null; then
+        sed -i 's|^\([[:space:]]*chmod \)0777 /dev/kfb$|\11777 /dev/kfb|' "$R/init.kindle.rc" \
+            && t "container: preserved sticky bit on /dev/kfb in init.kindle.rc"
+    fi
     # Install Bionic madvise shim and wire into init.kindle.rc LD_PRELOAD alongside libvdshim.so
     if [ -f "$VD/bin/libkobo_madvise.so" ] && [ -d "$R/system/lib" ]; then
         if ! cmp -s "$VD/bin/libkobo_madvise.so" "$R/system/lib/libkobo_madvise.so"; then
@@ -531,7 +538,8 @@ container_start() {
     # Koboweread: extract WeRead's bundled 11.3 MB SourceHanSerifCN-Medium OTF once for mmap Typeface caching
     # (avoids inflating 11 MB into un-reclaimable anonymous RAM on first book open).
     wr_font="$SYS/data/local/tmp/kobo-fonts/SourceHanSerifCN-Medium_FDK_motify_strip.otf"
-    if [ ! -f "$wr_font" ] || [ "$(wc -c < "$wr_font" 2>/dev/null || echo 0)" != 11373656 ]; then
+    if safe_path_no_symlink "$SYS/data" local/tmp/kobo-fonts &&
+        { [ ! -f "$wr_font" ] || [ "$(wc -c < "$wr_font" 2>/dev/null || echo 0)" != 11373656 ]; }; then
         for wr_apk in "$SYS"/data/app/com.tencent.weread.eink-*/base.apk; do
             [ -f "$wr_apk" ] || continue
             mkdir -p "$SYS/data/local/tmp/kobo-fonts" 2>/dev/null || true
@@ -566,6 +574,15 @@ binder_repair() {
     [ -c /dev/binder ] && chmod 666 /dev/binder 2>/dev/null
     return 0
 }
+
+weread_sqlite() (
+    ulimit -s 8192 2>/dev/null
+    chroot "$R" /system/bin/sh -c '
+        export PATH=/system/bin:/system/xbin ANDROID_DATA=/data ANDROID_ROOT=/system
+        export LD_PRELOAD=/system/lib/libvdshim.so:/system/lib/libkobo_madvise.so
+        exec /system/xbin/sqlite3 -batch -bail -cmd ".timeout 5000" "$1" "$2"
+    ' sh "$1" "$2"
+) 2>/dev/null
 
 run_in_ns() {
     TOUCH=$1 KEYS=$2 PTKEYS=$3 BTKEYS=$4
@@ -635,8 +652,15 @@ run_in_ns() {
         fi
     fi
 
-    mkdir -p "$SYS/data" && mount --bind "$SYS/data" "$R/data" && mount -o remount,bind,nosuid,nodev,noatime "$R/data" 2>/dev/null || true
-    mkdir -p "$R/data/cache" "$R/data/media/0/Books" "$R/data/local/tmp"
+    for rel in data/cache data/media/0/Books data/local/tmp storage/emulated/0; do
+        safe_path_no_symlink "$R" "$rel" || { t "container: unsafe rootfs path $rel"; return 1; }
+    done
+    for rel in cache media/0/Books local/tmp; do
+        safe_path_no_symlink "$SYS/data" "$rel" || { t "container: unsafe data path $rel"; return 1; }
+    done
+    mkdir -p "$SYS/data" && mount --bind "$SYS/data" "$R/data" || return 1
+    mount -o remount,bind,nosuid,nodev,noatime "$R/data" 2>/dev/null || true
+    mkdir -p "$R/data/cache" "$R/data/media/0/Books" "$R/data/local/tmp" || return 1
     chmod 777 "$R/data/media" "$R/data/media/0" "$R/data/media/0/Books" "$R/data/local/tmp" 2>/dev/null || true
     upload_dir_fix 2>/dev/null || true
 
@@ -663,16 +687,19 @@ run_in_ns() {
     fi
 
     # Bind Kobo fonts & user fonts into Android
-    mkdir -p "$R/data/media/0/KindleFonts" "$R/data/media/0/Fonts"
-    if [ -d /usr/local/Trolltech/QtEmbedded-4.6.2-arm/lib/fonts ]; then
+    if safe_path_no_symlink "$R/data" media/0/KindleFonts &&
+        mkdir -p "$R/data/media/0/KindleFonts" &&
+        [ -d /usr/local/Trolltech/QtEmbedded-4.6.2-arm/lib/fonts ]; then
         mount --bind /usr/local/Trolltech/QtEmbedded-4.6.2-arm/lib/fonts "$R/data/media/0/KindleFonts" 2>/dev/null || true
     fi
-    if [ -d "$VD/fonts" ]; then
-        mount --bind "$VD/fonts" "$R/data/media/0/Fonts" 2>/dev/null || true
-    elif [ -d /mnt/onboard/fonts ]; then
-        mount --bind /mnt/onboard/fonts "$R/data/media/0/Fonts" 2>/dev/null || true
+    if safe_path_no_symlink "$R/data" media/0/Fonts && mkdir -p "$R/data/media/0/Fonts"; then
+        if [ -d "$VD/fonts" ]; then
+            mount --bind "$VD/fonts" "$R/data/media/0/Fonts" 2>/dev/null || true
+        elif [ -d /mnt/onboard/fonts ]; then
+            mount --bind /mnt/onboard/fonts "$R/data/media/0/Fonts" 2>/dev/null || true
+        fi
+        chmod 777 "$R/data/media/0/Fonts" 2>/dev/null || true
     fi
-    chmod 777 "$R/data/media/0/Fonts" 2>/dev/null || true
 
     sysfont_mount
     alarmfix_mount
@@ -689,6 +716,11 @@ run_in_ns() {
                      "$R"/data/data/com.tencent.weread.eink/databases/[0-9]*/WRReader; do
             [ -f "$wr_db" ] || continue
             wr_rel=${wr_db#$R}
+            if ! safe_path_no_symlink "$R" "${wr_rel#/}" ||
+                [ -L "${wr_db}-wal" ] || [ -L "${wr_db}-shm" ] || [ -L "${wr_db}-journal" ]; then
+                t "container: SQLite maintenance $wr_rel skipped (unsafe path)"
+                continue
+            fi
             wr_name=${wr_db##*/}
             wr_jm=$(dd if="$wr_db" bs=1 skip=18 count=1 2>/dev/null | od -An -tu1 | tr -d ' \n')
             if [ "$wr_jm" = 2 ]; then
@@ -697,35 +729,55 @@ run_in_ns() {
                 wr_stamp="$R/data/local/tmp/kobo-db-maint.$wr_name.stamp"
                 wr_now=$(date +%s 2>/dev/null || echo 0)
                 wr_last=$(stat -c %Y "$wr_stamp" 2>/dev/null || echo 0)
-                if [ "${wr_wal_sz:-0}" -ge 2097152 ] 2>/dev/null || [ $((wr_now - wr_last)) -ge 604800 ] 2>/dev/null; then
-                    wr_own=$(stat -c '%u:%g' "$wr_db" 2>/dev/null || echo "10010:10010")
-                    wr_mod=$(stat -c '%a' "$wr_db" 2>/dev/null || echo "600")
-                    if chroot "$R" /system/bin/sh -c "LD_PRELOAD=/system/lib/libvdshim.so:/system/lib/libkobo_madvise.so /system/xbin/sqlite3 -cmd '.timeout 5000' \"$wr_rel\" 'PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;'" >/dev/null 2>&1; then
-                        chown "$wr_own" "$wr_db" "${wr_db}-wal" "${wr_db}-shm" 2>/dev/null || true
-                        chmod "$wr_mod" "$wr_db" 2>/dev/null || true
-                        mkdir -p "$R/data/local/tmp" 2>/dev/null || true
-                        touch "$wr_stamp" 2>/dev/null || true
-                        t "container: SQLite maint $wr_name (wal=${wr_wal_sz}B -> truncated + optimize)"
-                    fi
+                if [ "${wr_wal_sz:-0}" -lt 2097152 ] && [ $((wr_now - wr_last)) -lt 604800 ]; then
+                    continue
                 fi
-                continue
+                wr_sql='PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;'
+                wr_expected='0|'
+            else
+                # Defer to WeRead if SQLite may need to recover a rollback journal.
+                if [ -s "${wr_db}-journal" ]; then
+                    t "container: SQLite WAL $wr_rel deferred (rollback journal present)"
+                    continue
+                fi
+                if ! wr_qc=$(weread_sqlite "$wr_rel" 'PRAGMA quick_check;') || [ "$wr_qc" != ok ]; then
+                    t "container: SQLite WAL $wr_rel skipped (quick_check failed: ${wr_qc:-no result})"
+                    continue
+                fi
+                wr_bk="$R/data/local/tmp/wal-backup/$wr_name"
+                if safe_path_no_symlink "$R/data" "local/tmp/wal-backup/$wr_name" && [ ! -e "$wr_bk" ]; then
+                    mkdir -p "$R/data/local/tmp/wal-backup" 2>/dev/null &&
+                        wr_tmp=$(mktemp "$wr_bk.XXXXXX") &&
+                        { cp "$wr_db" "$wr_tmp" && mv -f "$wr_tmp" "$wr_bk" || rm -f "$wr_tmp"; }
+                fi
+                wr_sql='PRAGMA journal_mode=wal;'
+                wr_expected=wal
             fi
-            wr_own=$(stat -c '%u:%g' "$wr_db" 2>/dev/null || echo "10010:10010")
-            wr_mod=$(stat -c '%a' "$wr_db" 2>/dev/null || echo "600")
-            wr_bk="$R/data/local/tmp/wal-backup/$wr_name"
-            if [ ! -f "$wr_bk" ]; then
-                mkdir -p "$R/data/local/tmp/wal-backup" 2>/dev/null || true
-                cp "$wr_db" "$wr_bk.tmp" 2>/dev/null && mv -f "$wr_bk.tmp" "$wr_bk" || true
+            wr_new_sidecars=
+            for wr_suffix in -wal -shm; do
+                [ -e "$wr_db$wr_suffix" ] || [ -L "$wr_db$wr_suffix" ] ||
+                    wr_new_sidecars="$wr_new_sidecars $wr_suffix"
+            done
+            if ! wr_res=$(weread_sqlite "$wr_rel" "$wr_sql"); then wr_res=; fi
+            case "$wr_expected:$wr_res" in
+                wal:wal|'0|:0|'*) ;;
+                *)
+                    t "container: SQLite maintenance $wr_rel failed (${wr_res:-no result})"
+                    continue ;;
+            esac
+            wr_own=$(stat -c '%u:%g' "$wr_db" 2>/dev/null) || continue
+            wr_mod=$(stat -c '%a' "$wr_db" 2>/dev/null) || continue
+            for wr_suffix in $wr_new_sidecars; do
+                wr_sidecar=$wr_db$wr_suffix
+                if [ -f "$wr_sidecar" ] && [ ! -L "$wr_sidecar" ]; then
+                    chown "$wr_own" "$wr_sidecar" 2>/dev/null || true
+                    chmod "$wr_mod" "$wr_sidecar" 2>/dev/null || true
+                fi
+            done
+            if [ "$wr_jm" = 2 ] && safe_path_no_symlink "$R/data" "local/tmp/${wr_stamp##*/}"; then
+                touch "$wr_stamp" 2>/dev/null || true
             fi
-            wr_qc=$(chroot "$R" /system/bin/sh -c "LD_PRELOAD=/system/lib/libvdshim.so:/system/lib/libkobo_madvise.so /system/xbin/sqlite3 -cmd '.timeout 5000' \"$wr_rel\" 'PRAGMA quick_check;'" 2>/dev/null | tr -d '\r\n')
-            wr_res=failed
-            if [ "$wr_qc" = ok ]; then
-                wr_res=$(chroot "$R" /system/bin/sh -c "LD_PRELOAD=/system/lib/libvdshim.so:/system/lib/libkobo_madvise.so /system/xbin/sqlite3 -cmd '.timeout 5000' \"$wr_rel\" 'PRAGMA journal_mode=wal;'" 2>/dev/null | tr -d '\r\n')
-            fi
-            chown "$wr_own" "$wr_db" 2>/dev/null || true
-            chmod "$wr_mod" "$wr_db" 2>/dev/null || true
-            rm -f "${wr_db}-wal" "${wr_db}-shm" 2>/dev/null || true
-            t "container: SQLite WAL $wr_name -> ${wr_res:-failed}"
+            t "container: SQLite maintenance $wr_rel succeeded ($wr_res)"
         done
     fi
 
@@ -754,6 +806,7 @@ run_in_ns() {
 
     umount -l "$R/storage/emulated" 2>/dev/null || true
     mkdir -p "$R/storage/emulated/0"
+    safe_path_no_symlink "$R/data" media/0 || return 1
     mount --bind "$R/data/media/0" "$R/storage/emulated/0"
 
     vd_art_stack "$R/system/build.prop"

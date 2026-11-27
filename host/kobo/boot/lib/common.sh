@@ -1,5 +1,81 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Common definitions for VeraDroid on Kobo Libra 2.
+
+pid_lock_acquire() {
+    # $1 = absolute lock path, $2 = retry limit, $3 = retries before reaping an empty lock.
+    _pl_me=
+    read -r _pl_me _pl_rest 2>/dev/null < /proc/self/stat || _pl_me=$$
+    _pl_me=${_pl_me:-$$}
+    _pl_tries=0
+    _pl_empty=0
+    while [ "$_pl_tries" -lt "$2" ]; do
+        if mkdir "$1" 2>/dev/null; then
+            if (
+                cd "$1" || exit 1
+                # Publish a complete PID atomically so readers never see a partial write.
+                _pl_tmp=$(mktemp "$1.pid.XXXXXX") || exit 1
+                printf '%s\n' "$_pl_me" > "$_pl_tmp" &&
+                    [ ! -e pid ] && ln "$_pl_tmp" pid
+                _pl_rc=$?
+                rm -f "$_pl_tmp"
+                exit "$_pl_rc"
+            ) 2>/dev/null; then
+                return 0
+            fi
+            rmdir "$1" 2>/dev/null || true
+        fi
+        if [ -s "$1/pid" ]; then _pl_empty=0; else _pl_empty=$((_pl_empty + 1)); fi
+        _pl_tries=$((_pl_tries + 1))
+        if (
+            # Pin the directory while reading/removing its PID. rmdir can only
+            # remove an empty directory, even if another caller reclaimed it.
+            cd "$1" || exit 0
+            _pl_owner=$(cat pid 2>/dev/null) || _pl_owner=
+            case "$_pl_owner" in
+                '') [ "$_pl_empty" -ge "$3" ] || exit 1 ;;
+                *[!0-9]*|0) ;;
+                *) kill -0 "$_pl_owner" 2>/dev/null && exit 1 ;;
+            esac
+            rm -f pid && rmdir "$1"
+        ) 2>/dev/null; then
+            _pl_empty=0
+            continue
+        fi
+        usleep 100000 2>/dev/null || sleep 0.1 2>/dev/null || sleep 1
+    done
+    return 1
+}
+
+pid_lock_release() (
+    cd "$1" 2>/dev/null || exit 0
+    _pl_owner=$(cat pid 2>/dev/null) || _pl_owner=
+    if [ "$_pl_owner" = "$2" ] || { [ -z "$_pl_owner" ] && [ "${3:-}" = allow-empty ]; }; then
+        rm -f pid && rmdir "$1"
+    fi
+)
+
+safe_path_no_symlink() {
+    case "$2" in /*) return 1 ;; esac
+    # Walk the absolute base as well, so a symlink in its parents is rejected.
+    case "$1" in
+        /*) sp_rest=${1#/}/$2 ;;
+        *)  sp_rest=${PWD#/}/$1/$2 ;;
+    esac
+    sp_path=
+    while [ -n "$sp_rest" ]; do
+        sp_part=${sp_rest%%/*}
+        case "$sp_rest" in */*) sp_rest=${sp_rest#*/} ;; *) sp_rest= ;; esac
+        case "$sp_part" in
+            ''|.) continue ;;
+            ..) return 1 ;;
+        esac
+        sp_path=$sp_path/$sp_part
+        [ ! -L "$sp_path" ] || return 1
+    done
+}
+
+[ "${VD_COMMON_HELPERS_ONLY:-0}" = 1 ] && return 0
+
 PATH=/usr/bin:/bin:/usr/sbin:/sbin:$PATH; export PATH
 
 VD=${VD:-/mnt/onboard/.adds/Veradroid-Libra2}
@@ -202,8 +278,9 @@ splash() {
 
 upload_dir_fix() {
     ud=$SYS/data/media/0/.upload
+    safe_path_no_symlink "$SYS/data" media/0/.upload || return 1
     [ -d "$SYS/data" ] || return 0
-    if [ -L "$ud" ] || { [ -e "$ud" ] && [ ! -d "$ud" ]; }; then rm -f "$ud"; fi
+    if [ -e "$ud" ] && [ ! -d "$ud" ]; then rm -f "$ud"; fi
     mkdir -p "$ud" 2>/dev/null
     chmod 777 "$SYS/data/media" "$SYS/data/media/0" "$ud" 2>/dev/null
     [ -d "$ud" ]

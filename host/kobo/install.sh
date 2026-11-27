@@ -16,6 +16,8 @@
 set -eu
 
 VD=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+W=/tmp/veradroid
+LOCK=$W/localupdate.lock
 NM_DIR=/mnt/onboard/.adds/nm
 KO_DIR=/mnt/onboard/.adds/koreader
 KO_PLUGINS=$KO_DIR/plugins
@@ -38,6 +40,18 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
+
+VD_COMMON_HELPERS_ONLY=1
+. "$VD/boot/lib/common.sh"
+unset VD_COMMON_HELPERS_ONLY
+mkdir -p "$W"
+if ! pid_lock_acquire "$LOCK" 20 10; then
+    echo "ERROR: Another VeraDroid update is already running." >&2
+    exit 1
+fi
+lock_pid=$_pl_me
+trap 'pid_lock_release "$LOCK" "$lock_pid" 2>/dev/null || true' EXIT
+trap 'exit 1' HUP INT TERM
 
 echo "=== VeraDroid for Kobo Libra 2 Installer ==="
 echo "Install dir: $VD"
@@ -83,15 +97,29 @@ esac
 
 if [ "$inst_nm" = 1 ] && [ -f "$VD/nm/Veradroid-Libra2" ]; then
     mkdir -p "$NM_DIR"
-    cp -f "$VD/nm/Veradroid-Libra2" "$NM_DIR/Veradroid-Libra2"
+    cp -f "$VD/nm/Veradroid-Libra2" "$NM_DIR/Veradroid-Libra2.tmp"
+    mv -f "$NM_DIR/Veradroid-Libra2.tmp" "$NM_DIR/Veradroid-Libra2"
     echo "Entry OK:    NickelMenu -> $NM_DIR/Veradroid-Libra2"
 fi
 
 if [ "$inst_ko" = 1 ] && [ -d "$VD/koplugin/Veradroid-Libra2.koplugin" ]; then
-    mkdir -p "$KO_PLUGINS"
-    rm -rf "$KO_PLUGINS/Veradroid-Libra2.koplugin"
-    cp -a "$VD/koplugin/Veradroid-Libra2.koplugin" "$KO_PLUGINS/"
-    echo "Entry OK:    KOReader   -> $KO_PLUGINS/Veradroid-Libra2.koplugin"
+    plugin=$KO_PLUGINS/Veradroid-Libra2.koplugin
+    if [ -e "$plugin.old" ] && [ ! -e "$plugin" ]; then
+        mv -f "$plugin.old" "$plugin"
+    fi
+    rm -rf "$plugin.new"
+    mkdir -p "$plugin.new"
+    cp -rf "$VD/koplugin/Veradroid-Libra2.koplugin/." "$plugin.new/"
+    rm -rf "$plugin.old"
+    if [ -e "$plugin" ]; then
+        mv -f "$plugin" "$plugin.old"
+    fi
+    if ! mv -f "$plugin.new" "$plugin"; then
+        if [ -e "$plugin.old" ]; then mv -f "$plugin.old" "$plugin"; fi
+        exit 1
+    fi
+    rm -rf "$plugin.old"
+    echo "Entry OK:    KOReader   -> $plugin"
 fi
 
 # 5. Fresh install vs Incremental upgrade
