@@ -97,6 +97,7 @@ public class ReaderActivity extends Activity {
     /** 分页还没做完时先显示的那一页（从上次的位置直接排出来）：章、起止字符位置。 */
     private Chapter provChapter;
     private int provIndex = -1, provStart, provEnd;
+    private int pendingJumpCh = -1, pendingJumpOff;
     private boolean firstShown;
     private int availH;
     private String leftBase = "";
@@ -484,7 +485,10 @@ public class ReaderActivity extends Activity {
         isPdf = false;
         mapToc();
         if (pages.isEmpty()) { firstShown = true; return; }
-        if (provIndex >= 0) page = pageAt(provIndex, provStart);
+        if (pendingJumpCh >= 0) {
+            page = pageAt(pendingJumpCh, pendingJumpOff);
+            pendingJumpCh = -1;
+        } else if (provIndex >= 0) page = pageAt(provIndex, provStart);
         else page = savedTextPage();
         boolean sameText = provIndex >= 0 && pages.get(page).chapter == provIndex && pages.get(page).start == provStart
             && pageText(pages.get(page)).equals(String.valueOf(content.getText()));
@@ -572,9 +576,9 @@ public class ReaderActivity extends Activity {
         if (chromeVisible) { toggleChrome(); return; }
         if (v == content && lastX >= 0 && followLinkAt()) return;
         if (lastX < 0 || w <= 0) { next(); return; }
+        if (tapMode == 1 && lastY >= h * 0.14f) { next(); return; }
         // 方块风格：点屏幕中间一块叫出工具栏（顶上一条也算）
         if (blk && lastX > w / 3f && lastX < w * 2 / 3f && lastY > h / 4f && lastY < h * 3 / 4f) { toggleChrome(); return; }
-        if (tapMode == 1 && lastY >= h * 0.14f) { next(); return; }
         // 三栏：左三分之一上一页、中间一栏叫出 / 收起工具栏、右三分之一下一页
         if (tapMode == 2) { if (lastX < w / 3f) prev(); else if (lastX > w * 2 / 3f) next(); else toggleChrome(); return; }
         if (lastY < h * 0.14f) toggleChrome();
@@ -679,12 +683,50 @@ public class ReaderActivity extends Activity {
         return p.chapter + ":" + p.start;
     }
 
-    private int bookmarkPage(String key) {
+    private int[] bookmarkPosition(String key) {
+        int sep = key.indexOf(':');
+        if (sep < 0) return null;
         try {
-            if (isPdf) return Math.max(0, Math.min(pdfPages - 1, Integer.parseInt(key)));
-            String[] f = key.split(":");
-            return pageAt(Integer.parseInt(f[0]), Integer.parseInt(f[1]));
-        } catch (Throwable t) { return -1; }
+            int ch = Integer.parseInt(key.substring(0, sep));
+            int off = Integer.parseInt(key.substring(sep + 1));
+            return ch >= 0 && off >= 0 ? new int[] { ch, off } : null;
+        } catch (NumberFormatException e) { return null; }
+    }
+
+    private int bookmarkPage(String key) {
+        if (isPdf) {
+            try { return Math.max(0, Math.min(pdfPages - 1, Integer.parseInt(key))); }
+            catch (NumberFormatException e) { return -1; }
+        }
+        if (pages.isEmpty()) return -1;
+        int[] pos = bookmarkPosition(key);
+        return pos == null ? -1 : pageAt(pos[0], pos[1]);
+    }
+
+    private void gotoBookmark(String key) {
+        if (isPdf) {
+            int pg = bookmarkPage(key);
+            if (pg >= 0) jump(pg);
+        } else {
+            int[] pos = bookmarkPosition(key);
+            if (pos != null) gotoPosition(pos[0], pos[1]);
+        }
+    }
+
+    private String bookmarkLabel(String key, boolean preview) {
+        if (!isPdf && pages.isEmpty()) {
+            int[] pos = bookmarkPosition(key);
+            return pos == null ? null : "第 " + (pos[0] + 1) + " 章 · 分页中";
+        }
+        int pg = bookmarkPage(key);
+        if (pg < 0) return null;
+        int total = isPdf ? pdfPages : pages.size();
+        String label = "第 " + (pg + 1) + " 页 · " + ((pg + 1) * 100 / Math.max(1, total)) + "%";
+        if (preview && !isPdf) {
+            String t = pageText(pages.get(pg)).replace('\n', ' ').trim();
+            label += "  " + (t.length() > 18 ? t.substring(0, 18) + "…" : t);
+        }
+        return label;
     }
 
     private boolean bookmarkedHere() {
@@ -759,6 +801,7 @@ public class ReaderActivity extends Activity {
 
     /** 每翻一页调一次（dir 1 下一页 / -1 上一页）：跳转后读了 BACK_KEEP_TURNS 页，“返回”就收起。 */
     private void turned(int dir) {
+        pendingJumpCh = -1;
         flipCount(true);
         slideTurn(dir);
         if (backStack.isEmpty()) return;
@@ -784,23 +827,16 @@ public class ReaderActivity extends Activity {
     }
 
     private void bookmarkDialog() {
-        final List<String> bms = bookmarks();
-        final List<Integer> at = new ArrayList<Integer>();
+        final List<String> keys = new ArrayList<String>();
         List<String> names = new ArrayList<String>();
-        int total = isPdf ? pdfPages : pages.size();
-        for (String k : bms) {
-            int pg = bookmarkPage(k);
-            if (pg < 0) continue;
-            String label = "第 " + (pg + 1) + " 页 · " + ((pg + 1) * 100 / Math.max(1, total)) + "%";
-            if (!isPdf && pg < pages.size()) {
-                String t = pageText(pages.get(pg)).replace('\n', ' ').trim();
-                label += "  " + (t.length() > 18 ? t.substring(0, 18) + "…" : t);
-            }
+        for (String k : bookmarks()) {
+            String label = bookmarkLabel(k, true);
+            if (label == null) continue;
             names.add(label);
-            at.add(pg);
+            keys.add(k);
         }
         new VeraDialog.Builder(this).title("书签").items(names.toArray(new String[0]), new VeraDialog.OnPick() {
-            @Override public void onPick(int which) { jump(at.get(which)); }
+            @Override public void onPick(int which) { gotoBookmark(keys.get(which)); }
         }).negative("取消", null).show();
     }
 
@@ -1236,21 +1272,42 @@ public class ReaderActivity extends Activity {
      */
     private void gotoToc(int i) {
         if (i < 0 || i >= toc.size()) return;
-        final Epub.TocItem t = toc.get(i);
-        if (!pages.isEmpty()) { jump(pageAt(t.chapter, t.offset)); return; }
+        Epub.TocItem t = toc.get(i);
+        gotoPosition(t.chapter, t.offset);
+    }
+
+    private void gotoPosition(final int ch, final int off) {
+        if (ch < 0) return;
+        if (!pages.isEmpty()) {
+            pendingJumpCh = -1;
+            jump(pageAt(ch, off));
+            return;
+        }
+        pendingJumpCh = ch;
+        pendingJumpOff = off;
+        provPending = 0;
         if (chromeVisible) toggleChrome();
-        if (preChapters != null && t.chapter < preChapters.size()) { showProv(preChapters.get(t.chapter), t.chapter, t.offset); return; }
-        if (tocEntries == null || t.chapter >= tocEntries.size() || !"epub".equals(ext)) { VeraToast.show(this, "还在读这本书，稍等一下再点"); return; }
-        final String entry = tocEntries.get(t.chapter);
+        if (preChapters != null && ch < preChapters.size()) {
+            provHist.clear();
+            showProv(preChapters.get(ch), ch, off);
+            return;
+        }
+        if (!"epub".equals(ext) || tocEntries == null || ch >= tocEntries.size()) {
+            VeraToast.show(this, "分页中，完成后自动跳转");
+            return;
+        }
+        final String entry = tocEntries.get(ch);
         final File f = new File(path);
         new Thread(new Runnable() { @Override public void run() {
             Chapter c = null;
             try { c = Epub.loadChapter(f, entry); } catch (Throwable ignored) { }
             final Chapter fc = c;
             ui.post(new Runnable() { @Override public void run() {
-                if (isDestroyed()) return;
-                if (fc == null) { VeraToast.show(ReaderActivity.this, "这一章读不出来"); return; }
-                showProv(fc, t.chapter, t.offset);
+                if (destroyed || isDestroyed() || !pages.isEmpty() || pendingJumpCh != ch || pendingJumpOff != off) return;
+                Chapter target = preChapters != null && ch < preChapters.size() ? preChapters.get(ch) : fc;
+                if (target == null) { VeraToast.show(ReaderActivity.this, "分页中，完成后自动跳转"); return; }
+                provHist.clear();
+                showProv(target, ch, off);
             } });
         } }, "reader-tocjump").start();
     }
@@ -2182,14 +2239,19 @@ public class ReaderActivity extends Activity {
         if (hasToc && !bms.isEmpty()) sheetBox.addView(new Blocks.SegBar(this, new String[] { "目录（" + toc.size() + "）", "书签（" + bms.size() + "）" }, tocSeg,
             new Blocks.SegBar.Listener() { @Override public void onPick(int k) { tocSeg = k; sheetToc(-1); } }), Blocks.match());
         final List<String> names = new ArrayList<String>();
-        final List<Integer> targets = new ArrayList<Integer>();
+        final List<String> keys = new ArrayList<String>();
+        final boolean showContents = tocSeg == 0 && hasToc;
         int highlight = -1;
-        if (tocSeg == 0 && hasToc) {
+        if (showContents) {
             highlight = curToc();
-            for (int c = 0; c < toc.size(); c++) { names.add(tocLabel(c)); targets.add(-1 - c); }   // 负数 = 目录第几条（还没分完页也能跳）
+            for (int c = 0; c < toc.size(); c++) names.add(tocLabel(c));
         } else {
-            int total = isPdf ? pdfPages : pages.size();
-            for (String k : bms) { int p = bookmarkPage(k); if (p < 0) continue; names.add("第 " + (p + 1) + " 页 · " + ((p + 1) * 100 / Math.max(1, total)) + "%"); targets.add(p); }
+            for (String k : bms) {
+                String label = bookmarkLabel(k, false);
+                if (label == null) continue;
+                names.add(label);
+                keys.add(k);
+            }
         }
         final int per = 6, pages0 = Math.max(1, (names.size() + per - 1) / per);
         if (pg < 0) tocPage = highlight >= 0 ? highlight / per : 0;   // 打开时翻到现在读的这一章（以前翻回第 1 页也会被拉回这里）
@@ -2198,7 +2260,7 @@ public class ReaderActivity extends Activity {
         list.setOrientation(LinearLayout.VERTICAL);
         list.setBackground(Blocks.plain(this));
         for (int n = tocPage * per; n < Math.min(names.size(), tocPage * per + per); n++) {
-            final int to = targets.get(n);
+            final int to = n;
             TextView t = Ui.text(this, names.get(n), 15, n == highlight);
             t.setSingleLine(true);
             t.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -2206,7 +2268,7 @@ public class ReaderActivity extends Activity {
             t.setGravity(Gravity.CENTER_VERTICAL);
             if (n == highlight) { t.setBackgroundColor(Color.BLACK); t.setTextColor(Color.WHITE); }
             t.setClickable(true);
-            t.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { if (to < 0) gotoToc(-1 - to); else jump(to); } });
+            t.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) { if (showContents) gotoToc(to); else gotoBookmark(keys.get(to)); } });
             Blocks.fast(t);
             if (list.getChildCount() > 0) list.addView(Blocks.hair(this));
             list.addView(t, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46)));

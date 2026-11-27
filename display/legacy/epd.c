@@ -996,6 +996,15 @@ static void set_wfm(FBInkConfig *c, int mode, WFM_MODE_INDEX_T auto_wfm)
 #endif
     if (c->wfm_mode == WFM_AUTO) c->dithering_mode = HWD_PASSTHROUGH;
 }
+static int bg_px0, bg_py0, bg_px1, bg_py1, bg_drawn = 0;   /* panel rectangle last drawn */
+static int bg_restore_pending = 0;
+
+static void bg_cover(int x0, int y0, int x1, int y1)
+{
+    if (bg_restore_pending && x0 <= bg_px0 && y0 <= bg_py0 && x1 >= bg_px1 && y1 >= bg_py1)
+        bg_restore_pending = bg_drawn = 0;
+}
+
 static int push_region(int x0, int y0, int x1, int y1, int mode);
 
 static int push(const uint8_t *rgba, int x, int y, int w, int h, int mode)
@@ -1044,6 +1053,7 @@ static int push(const uint8_t *rgba, int x, int y, int w, int h, int mode)
     if (g_cfa || g_rawmtk) c.no_refresh = true;
     int rc = fbink_print_raw_data(fbfd, buf, w, h, (size_t)w * h, (short)x, (short)y, &c);
     if ((g_cfa || g_rawmtk) && rc >= 0) rc = refresh_cfa(x, y, w, h, &c);
+    if (rc >= 0) bg_cover(x, y, x + w, y + h);
     fprintf(stderr, "epd: %dx%d+%d+%d mode=%d wfm=%d full=%d anim=%d -> %d (%lld ms)\n", w, h, x, y, mode, c.wfm_mode, c.is_flashing, anim, rc, now_ms() - t0);
     free(buf);
     return rc;
@@ -1417,7 +1427,7 @@ static int push_y8(const uint8_t *buf, int x, int y, int w, int h, int mode)
 }
 
 /* copy a rectangle of the wanted picture, send it, remember it as what is on the panel */
-static int push_region(int x0, int y0, int x1, int y1, int mode)
+static int push_region_from(const uint8_t *picture, int x0, int y0, int x1, int y1, int mode)
 {
 #ifdef FBINK_FOR_KOBO
     /* Kobo i.MX6 SLL EPDC v2: pad by 8 px and align all 4 edges to 16 px (1264 and 1680 are multiples of 16),
@@ -1446,7 +1456,7 @@ static int push_region(int x0, int y0, int x1, int y1, int mode)
     }
     static uint8_t *reg_buf = NULL;
     static size_t reg_cap = 0;
-    const uint8_t *buf = cur_y8 + (size_t)y0 * W;      /* full-width regions are contiguous already */
+    const uint8_t *buf = picture + (size_t)y0 * W;      /* full-width regions are contiguous already */
     if (w != W) {
         size_t need = (size_t)w * h;
         if (need > reg_cap) {
@@ -1455,14 +1465,21 @@ static int push_region(int x0, int y0, int x1, int y1, int mode)
             reg_buf = nb; reg_cap = need;
         }
         for (int j = 0; j < h; j++)
-            memcpy(reg_buf + (size_t)j * w, cur_y8 + (size_t)(y0 + j) * W + x0, (size_t)w);
+            memcpy(reg_buf + (size_t)j * w, picture + (size_t)(y0 + j) * W + x0, (size_t)w);
         buf = reg_buf;
     }
     if (push_y8(buf, x0, y0, w, h, mode) < 0) return -1;
-    for (int j = 0; j < h; j++)
-        memcpy(prev_y8 + (size_t)(y0 + j) * W + x0, buf + (size_t)j * w, (size_t)w);
+    if (picture != prev_y8)
+        for (int j = 0; j < h; j++)
+            memcpy(prev_y8 + (size_t)(y0 + j) * W + x0, buf + (size_t)j * w, (size_t)w);
     prev_valid = 1;
+    bg_cover(x0, y0, x1, y1);
     return 0;
+}
+
+static int push_region(int x0, int y0, int x1, int y1, int mode)
+{
+    return push_region_from(cur_y8, x0, y0, x1, y1, mode);
 }
 
 #define MAXCL 6
@@ -1521,6 +1538,10 @@ static int show_page(const uint8_t *shm, int page, int mode, int force_full, int
             if (fy1 > H) fy1 = H;
             if (fy1 < fy0) fy1 = fy0;
         }
+    }
+    if (bg_restore_pending) {
+        if (bg_py0 < fy0) fy0 = bg_py0;
+        if (bg_py1 > fy1) fy1 = bg_py1;
     }
     int r = show_page_rows(shm, page, mode, force_full, may_hold, may_pace, &fy0, &fy1);
     g_scroll = 0;
@@ -1614,8 +1635,15 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
     int sy0[MAXCL + 1], sy1[MAXCL + 1], sx0[MAXCL + 1], sx1[MAXCL + 1], ns = 0;   /* the same, rows with visible changes only */
     struct timespec td0, td1;
     clock_gettime(CLOCK_MONOTONIC, &td0);
+    uint8_t badge_row[bg_restore_pending ? W : 1];
     for (int y = fy0; y < fy1; y++) {
         const uint8_t *a = cur_y8 + (size_t)y * W, *b = prev_y8 + (size_t)y * W;
+        if (bg_restore_pending && y >= bg_py0 && y < bg_py1) {
+            /* Force the badge rectangle into this diff while keeping prev_y8 usable if the frame is deferred. */
+            memcpy(badge_row, b, W);
+            for (int x = bg_px0; x < bg_px1; x++) badge_row[x] = (uint8_t)~a[x];
+            b = badge_row;
+        }
         if (!memcmp(a, b, W)) continue;
         int xa = 0, xb = W - 1;
         while (xa + 4 <= W) {
@@ -1680,13 +1708,19 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
                 total * 100 / ((long)W * H), flip_total * 100 / ((long)W * H),
                 (long long)(td1.tv_sec - td0.tv_sec) * 1000000LL + (td1.tv_nsec - td0.tv_nsec) / 1000, now_ms() - tc0);
     if (nc == 0) return 0;    /* nothing changed */
-    g_scroll = mode == M_AUTO && scroll_active(now_ms());
+    int big = flip_total * 100 >= (long)W * H * page_pct;
+    long long t = now_ms();
+    g_scroll = mode == M_AUTO && scroll_active(t);
+    int newflip = flip_gap_ms <= 0 || t - last_big_ms >= flip_gap_ms;
+    int burst = !g_scroll && burst_du_ms > 0 && mode == M_AUTO && big && t - last_big_ms < flip_gap_ms;
+    /* A large frame primes the next one even if it is deferred or cannot count as a page flip. */
+    if (mode != M_FULL && big) last_big_ms = t;
     /* touch scroll: one update in flight - while any refresh still runs, the frame waits for it (the newest one goes out
        when the panel reports done). PACE: only when the frame mostly lands on the part that is still refreshing */
     if (g_scroll && waiter_on && may_pace && busy_any(now_ms())) { n_scroll_paced++; return 2; }
     if (newwin_until && mode == M_AUTO && !g_scroll) {    /* NEWWIN: the new app's first page gets a full flash */
         if (now_ms() >= newwin_until) newwin_until = 0;
-        else if (flip_total * 100 >= (long)W * H * page_pct) {
+        else if (big) {
             newwin_until = 0; flip_count = 0; gc_count = 0; n_newwin++;
 #ifdef FBINK_FOR_KOBO
             prev_has_heavy = cur_has_heavy;
@@ -1747,27 +1781,23 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
     if (once_dir >= 0 && now_ms() > once_until) { once_dir = -1; anim_next = 0; }
     /* "full refresh every N pages": count only big changes (a page turn), not every small update, and a burst of them
        (an animated page turn, a scroll) only once. The animation path counts too, otherwise it would never flash. */
-    g_burst = !g_scroll && burst_du_ms > 0 && mode == M_AUTO && flip_total * 100 >= (long)W * H * page_pct && now_ms() - last_big_ms < flip_gap_ms;
-    if (g_burst) { burst_last_ms = now_ms(); if (flash_every <= 0) last_big_ms = burst_last_ms; }
+    g_burst = burst;
+    if (g_burst) burst_last_ms = t;
     int post_scroll = g_scroll || g_burst || scroll_recent(now_ms());
+    int count_flip = !post_scroll && flash_every > 0 && flip_total > (long)W * H * page_pct / 100;
     int flipped = 0;
     if (mode == M_FULL) { flip_count = 0; gc_count = 0; }
-    else if (post_scroll) { if (flip_total * 100 >= (long)W * H * page_pct) last_big_ms = now_ms(); }   /* scroll / post-scroll settle never triggers black flash */
-    else if (flash_every > 0 && flip_total > (long)W * H * page_pct / 100 &&
+    else if (count_flip &&
              (!flip_count_on || (flip_input_ms > 0 && now_ms() - last_input_ms >= flip_input_ms))) {
-        last_big_ms = now_ms();
         if (g_tlog)
             fprintf(stderr, "[%lld] epd: flip not counted (%s)\n", now_ms(), flip_count_on ? "no input before it" : "FLIPCOUNT 0");
     }
-    else if (flash_every > 0 && flip_total > (long)W * H * page_pct / 100 && !page_like(vbx0, vby0, vbx1, vby1, vrows)) {
+    else if (count_flip && !page_like(vbx0, vby0, vbx1, vby1, vrows)) {
         if (g_tlog)
             fprintf(stderr, "[%lld] epd: flip not counted (%dx%d+%d+%d, rows %d: not a page%s)\n", now_ms(), vbx1 - vbx0, vby1 - vby0, vbx0, vby0, vrows,
                     (hint_until && now_ms() < hint_until) || now_ms() < noflip_until ? ", keyboard / panel hint" : "");
     }
-    else if (flash_every > 0 && flip_total > (long)W * H * page_pct / 100) {
-        long long t = now_ms();
-        int newflip = flip_gap_ms <= 0 || t - last_big_ms >= flip_gap_ms;
-        last_big_ms = t;
+    else if (count_flip) {
         flipped = 1;
         if (newflip && ++flip_count >= flash_every) { flip_count = 0; gc_count = 0; g_burst = 0; return 3; }   /* the caller flashes the settled picture */
         if (g_tlog)
@@ -1904,9 +1934,9 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
 static uint8_t *bg_log = NULL;                 /* the badge in the logical picture: bg_lw x bg_lh, 0 / 255 / BG_TRANSP */
 static int bg_lw, bg_lh, bg_lx, bg_ly;         /* size and logical position */
 static int bg_on = 0, bg_req = 0;              /* shown (or due) / must be (re)drawn at the next loop turn */
+static int bg_is_launch = 0;
 static long long bg_until = 0;
 static unsigned long bg_sent = 0;              /* n_sent right after our last draw: anything sent since may have covered it */
-static int bg_px0, bg_py0, bg_px1, bg_py1, bg_drawn = 0;   /* panel rectangle last drawn */
 
 static const struct bg_glyph *bg_find(const struct bg_font *f, uint32_t cp)
 {
@@ -2008,9 +2038,14 @@ static void bg_restore(void)
 {
     if (!bg_drawn) return;
     bg_drawn = 0;
-    g_cleaning = 1;
-    push_region(bg_px0, bg_py0, bg_px1, bg_py1, M_CLEAN);
-    g_cleaning = 0;
+    if (prev_valid) {
+        /* cur_y8 may contain a deferred frame. Restore the picture already on the panel. */
+        g_cleaning = 1;
+        const uint8_t *picture = bg_restore_pending ? prev_y8 : cur_y8;
+        if (push_region_from(picture, bg_px0, bg_py0, bg_px1, bg_py1, M_CLEAN) < 0) need_full = 1;
+        g_cleaning = 0;
+    }
+    bg_restore_pending = 0;
 }
 /* map the logical badge onto the panel (rotation, inversion, the picture under the transparent pixels) and send it */
 static void bg_draw(void)
@@ -2060,12 +2095,12 @@ static void bg_draw(void)
     bg_px0 = x0; bg_py0 = y0; bg_px1 = x1; bg_py1 = y1; bg_drawn = 1;
 }
 /* BADGE line (after "BADGE") */
-static void bg_command(const char *args)
+static void bg_command(const char *args, int is_launch)
 {
     int ms = 0, n = 0;
     char pos[8] = "", icon[24] = "";
     if (sscanf(args, "%d%n", &ms, &n) < 1) return;
-    if (ms <= 0) { if (bg_on) { bg_on = 0; bg_restore(); } return; }
+    if (ms <= 0) { if (bg_on) { bg_is_launch = 0; bg_until = 0; } return; }
     int n2 = 0;
     if (sscanf(args + n, " %7s %23s %n", pos, icon, &n2) < 2 || !n2) return;
     char text[512];
@@ -2074,15 +2109,18 @@ static void bg_command(const char *args)
     if (ms > 10000) ms = 10000;
     bg_build(pos, icon, text);
     if (!bg_log) return;
+    bg_is_launch = is_launch;
     bg_on = 1; bg_req = 1; bg_until = now_ms() + ms;
 }
 /* once per loop turn, before waiting: draw a new badge, put it back on top of refreshes sent since, take it down when
    its time is up. Not while the screensaver / boot splash owns the panel. */
 static void bg_tick(const char *sleepf)
 {
+    if (!bg_on && !bg_restore_pending) return;
+    if (access(sleepf, F_OK) == 0 || !prev_valid) { bg_on = bg_is_launch = bg_drawn = bg_restore_pending = 0; return; }   /* the next frame redraws everything */
+    if (bg_restore_pending) bg_restore();
     if (!bg_on) return;
-    if (access(sleepf, F_OK) == 0 || !prev_valid) { bg_on = 0; bg_drawn = 0; return; }   /* the next frame redraws everything */
-    if (now_ms() >= bg_until) { bg_on = 0; bg_restore(); return; }
+    if (!bg_is_launch && now_ms() >= bg_until) { bg_on = 0; bg_restore(); return; }
     if (bg_req || n_sent != bg_sent) { bg_req = 0; bg_draw(); }
 }
 /* ---- end of gesture badge ---- */
@@ -2117,17 +2155,13 @@ static int page_blank(const uint8_t *shm, int page)
     launch_rows = rows ? crow * 1000 / rows : 0;
     return crow * 100 < rows * 6;
 }
-/* the hold is over: take the badge down by making its rectangle differ from the next picture (that frame then covers it
-   in the same refresh, no extra update) */
+/* Let a frame drawn this loop cover the badge, or restore the old picture at the next badge tick. */
 static void launch_end(const char *why)
 {
     if (!launch_until) return;
     long long held = launch_t0 ? now_ms() - launch_t0 : 0;
     launch_until = 0;
-    if (bg_drawn && prev_y8)
-        for (int y = bg_py0; y < bg_py1; y++)
-            for (int x = bg_px0; x < bg_px1; x++) prev_y8[(size_t)y * W + x] = (uint8_t)~cur_y8[(size_t)y * W + x];
-    if (launch_badged) { bg_on = 0; bg_drawn = 0; }
+    if (launch_badged && bg_is_launch) { bg_on = bg_is_launch = 0; bg_restore_pending = bg_drawn; }
     if (launch_t0) fprintf(stderr, "[%lld] epd: launch hold ended (%s) after %lld ms, badge %d\n", now_ms(), why, held, launch_badged);
     launch_t0 = 0; launch_badged = 0;
 }
@@ -2135,7 +2169,7 @@ static void launch_badge(void)
 {
     char a[] = "5000 t app LOADING|加载中";
     launch_badged = 1;
-    bg_command(a);
+    bg_command(a, 1);
 }
 
 /* the quality pass (see qpass_ms): one full-quality refresh of the remembered picture area, from what is on the panel
@@ -2299,7 +2333,8 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
             if (d < nowt) d = busy_any(nowt) ? nowt + 1000 : nowt;
             if (deadline < 0 || d < deadline) deadline = d;
         }
-        if (bg_on && (deadline < 0 || bg_until < deadline)) deadline = bg_until;   /* gesture badge: take it down on time */
+        if (bg_on && !bg_is_launch && (deadline < 0 || bg_until < deadline)) deadline = bg_until;
+        if (launch_until && (deadline < 0 || launch_until < deadline)) deadline = launch_until;
 
         int sr;
         if (deadline >= 0) {
@@ -2313,6 +2348,7 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
         if (sr > 0 && pfd >= 0 && FD_ISSET(pfd, &rf)) { char junk[64]; while (read(pfd, junk, sizeof(junk)) > 0) {} panel_event = 1; }
         if (sr == 0 || (panel_event && !FD_ISSET(ffd, &rf))) {
             nowt = now_ms();
+            if (launch_until && nowt >= launch_until) launch_end("timeout");
             if (access(sleepf, F_OK) == 0) { held_page = -1; cl_valid = 0; burst_dirty = 0;
 #ifdef FBINK_FOR_KOBO
                 coll_dirty = 0;
@@ -2326,7 +2362,6 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                         held_until = launch_until;
                         continue;
                     }
-                    launch_end("timeout");
                 }
                 if ((held_why == 1 || held_why == 3 || held_why == 6) && !expired) continue;   /* a hold only ends by its deadline or a new frame */
                 int hp = held_page, hm = held_mode;
@@ -2547,7 +2582,7 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                 int v;
                 if (sscanf(line + 7, "%d", &v) == 1 && v >= -1 && v <= 5000) set_pwrdown(v);
             }
-            else if (!strncmp(line, "BADGE ", 6)) bg_command(line + 6);
+            else if (!strncmp(line, "BADGE ", 6)) bg_command(line + 6, 0);
             else if (!strncmp(line, "LAUNCH", 6)) {
                 int v;
                 if (sscanf(line + 6, "%d", &v) == 1 && v >= 0 && v <= 10000) {

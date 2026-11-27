@@ -589,11 +589,12 @@ function qPump(){while(QACT<QMAX){var it=Q.filter(function(x){return x.state==='
 function qStart(it){QACT++;it.state='run';it.t0=Date.now();it.lastT=it.t0;it.lastL=0;it.speed=0;
  var go=function(url){var fd=new FormData();fd.append('file',it.file,it.file.name);var x=new XMLHttpRequest();it.xhr=x;x.open('POST',url);x.setRequestHeader('X-VD-Token',TOKEN);
   x.upload.onprogress=function(e){if(!e.lengthComputable)return;it.loaded=e.loaded;it.total=e.total;var now=Date.now();if(now-it.lastT>700){it.speed=(e.loaded-it.lastL)*1000/(now-it.lastT);it.lastT=now;it.lastL=e.loaded}qRenderSoon()};
-  x.onload=function(){var j={};try{j=JSON.parse(x.responseText)}catch(e){}QACT--;
-   if(x.status==401){it.state='err';it.msg='登录过期';sessionExpired()}
-   else if(x.status==403&&j.csrf){refreshToken().then(function(){it.state='wait';qPump()});return}
-   else if(j.ok&&!(j.results&&j.results[0]&&j.results[0].ok===false)){var r=(j.results&&j.results[0])||{};it.state='done';it.msg=r.msg||'完成';it.loaded=it.total}
-   else{var r2=(j.results&&j.results[0])||{};it.state='err';it.msg=r2.msg||j.msg||('HTTP '+x.status)}
+  x.onload=function(){var d={};try{d=JSON.parse(x.responseText)||{}}catch(e){}QACT--;
+   var rs=Array.isArray(d.results)?d.results:[],failed=rs.filter(function(r){return !(r.ok!==false&&r.state!=='error')})[0];
+   if(x.status==401){it.state='err';it.msg=d.msg||'登录过期';sessionExpired()}
+   else if(x.status==403&&d.csrf){refreshToken().then(function(){it.state='wait';qPump()});return}
+   else if(x.status>=200&&x.status<300&&d.ok&&!failed){it.state='done';it.msg=(rs[0]&&rs[0].msg)||'完成';it.loaded=it.total}
+   else{it.state='err';it.msg=(failed&&failed.msg)||d.msg||('HTTP '+x.status)}
    if(it.after)it.after(it);qRender();qPump()};
   x.onerror=function(){QACT--;it.state='err';it.msg='网络中断（空间不够或传输被关时也会这样）';qRender();qPump()};
   x.onabort=function(){QACT--;it.state='cancel';it.msg='已取消';qRender();qPump()};
@@ -1097,7 +1098,7 @@ $('galPick').onclick=function(){$('galFile').click()};
 $('galFile').onchange=function(){sendSimple(this.files,'/api/upload?to=gallery',function(){loadTheme()});this.value=''};
 bindDrop($('s-theme'),function(dt){var fs=Array.prototype.filter.call(dt.files,function(f){return /\.(jpe?g|png|webp)$/i.test(f.name)});if(!fs.length){toast('图库只收 jpg / png / webp','err');return}sendSimple(fs,'/api/upload?to=gallery',function(){loadTheme()})});
 $('zipPick').onclick=function(){$('zipFile').click()};
-$('zipFile').onchange=function(){if(this.files[0])qAdd(this.files[0],'/api/upload?to=theme','主题包',function(r){toast(r.msg||'完成',r.state==='done'?'ok':'err');loadTheme()});this.value=''};
+$('zipFile').onchange=function(){if(this.files[0])qAdd(this.files[0],'/api/upload?to=theme','主题包',function(r){toast(r.msg,r.state==='done'?'ok':'err');loadTheme()});this.value=''};
 $('themeReset').onclick=function(){confirmBox('全部恢复默认？','壁纸、自定义图标和状态栏都恢复成默认（图库里的图不会删）。','恢复',true).then(function(ok){if(ok)post('/api/theme/reset').then(function(j){if(j&&j.ok){toast('已恢复默认','ok');loadTheme();if(cur==='apps')loadApps()}else toast((j&&j.msg)||'恢复失败','err')})})};
 $('sbSave').onclick=function(){var o={clock:$('sb_clock').checked,battery:$('sb_battery').checked,clock_format:$('sb_fmt').value,text:$('sb_text').value};
  qAdd(new File([JSON.stringify(o)],'statusbar.json',{type:'application/json'}),'/api/upload?to=theme','状态栏设置',function(r){toast(r.state==='done'?'状态栏已保存':r.msg,r.state==='done'?'ok':'err')})};

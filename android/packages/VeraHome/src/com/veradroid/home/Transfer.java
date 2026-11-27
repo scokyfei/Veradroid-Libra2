@@ -844,17 +844,20 @@ final class Transfer {
         File space = folder != null ? folder : "kindle".equals(to) ? new File(KINDLE) : new File("/data");
         if (r.length > space.getUsableSpace() - 64L * 1024 * 1024) { json(out, 413, obj("ok", false, "msg", "空间不够：剩余 " + (space.getUsableSpace() >> 20) + " MB（至少要留 64 MB）")); return; }
         JSONArray results = new JSONArray();
+        boolean allOk = true;
         Multipart mp = new Multipart(in, boundary, r.length);
         Multipart.Part part;
         while ((part = mp.next()) != null) {
             if (part.filename == null || part.filename.length() == 0) { mp.skip(); continue; }
             if (isScript(cleanName(part.filename))) {
                 mp.skip();
+                allOk = false;
                 results.put(obj("ok", false, "name", part.filename, "msg", "不支持上传脚本文件"));
                 continue;
             }
             if ("gallery".equals(to) && !cleanName(part.filename).toLowerCase(Locale.US).matches(".*\\.(jpe?g|png|webp)")) {
                 mp.skip();
+                allOk = false;
                 results.put(obj("ok", false, "name", part.filename, "msg", "壁纸图库只收 jpg / png / webp 图片"));
                 continue;
             }
@@ -884,7 +887,8 @@ final class Transfer {
                 t.state = "error"; t.msg = m.contains("Required key not available") ? "这台 Kobo 的书库是加密的，这个文件夹写不进去（书请放到书库最外层，或用数据线拷）" : "不能写入：" + m;
                 // 跳过这一个、接着收后面的：以前直接答复并关连接，请求体剩下的没读，浏览器看到的是连接被重置，前面传好的结果也没了
                 mp.skip();
-                results.put(obj("ok", false, "name", part.filename, "msg", t.msg));
+                allOk = false;
+                results.put(obj("ok", !"error".equals(t.state), "name", part.filename, "task", t.id, "state", t.state, "msg", t.msg));
                 continue;
                 }
             }
@@ -896,28 +900,31 @@ final class Transfer {
                 part0.delete();
                 if (lib != null) lib.delete();
                 t.state = "error"; t.msg = "上传中断";
-                json(out, 200, obj("ok", false, "msg", "上传中断"));
+                results.put(obj("ok", !"error".equals(t.state), "name", part.filename, "task", t.id, "state", t.state, "msg", t.msg));
+                json(out, 200, obj("ok", false, "msg", t.msg, "results", results));
                 return;
             }
             fo.close();
+            String resultName = dest.getName();
             if (lib != null) {
                 java.util.Map<String, String> kv = HostReq.kv(HostReq.run(ctx, "libput", libId, dest.getName(), 600000));
                 lib.delete();
                 if ("1".equals(kv.get("ok"))) { received++; t.state = "done"; t.msg = "已由宿主写进加密的 Kobo 书库：" + kv.get("name"); }
                 else { t.state = "error"; t.msg = "写进加密的 Kobo 书库失败（" + (kv.isEmpty() ? "宿主没有回应" : kv.get("error")) + "）"; }
-                results.put(obj("ok", "done".equals(t.state), "name", kv.containsKey("name") ? kv.get("name") : dest.getName(), "task", t.id, "state", t.state, "msg", t.msg));
-                continue;
-            }
-            if (part0 != dest && !part0.renameTo(dest)) { part0.delete(); t.state = "error"; t.msg = "保存失败"; results.put(obj("ok", false, "name", dest.getName(), "msg", t.msg)); continue; }
-            if ("theme".equals(to)) {
+                if (kv.containsKey("name")) resultName = kv.get("name");
+            } else if (part0 != dest && !part0.renameTo(dest)) {
+                part0.delete(); t.state = "error"; t.msg = "保存失败";
+            } else if ("theme".equals(to)) {
                 received++;
                 t.msg = Theme.importFile(dest);
                 t.state = t.msg.startsWith("导入失败") || t.msg.startsWith("不认识") || t.msg.contains("没有可用") ? "error" : "done";
             } else if (folder != null) { received++; dest.setReadable(true, false); t.state = "done"; t.msg = "已保存到 " + dest.getName(); }
             else afterFile(dest, t);
-            results.put(obj("name", dest.getName(), "task", t.id, "state", t.state, "msg", t.msg));
+            boolean ok = !"error".equals(t.state);
+            allOk &= ok;
+            results.put(obj("ok", ok, "name", resultName, "task", t.id, "state", t.state, "msg", t.msg));
         }
-        json(out, 200, obj("ok", true, "results", results));
+        json(out, 200, obj("ok", allOk, "results", results));
     }
 
     /** Reads multipart/form-data from a stream, one part at a time, without keeping a file in memory. */

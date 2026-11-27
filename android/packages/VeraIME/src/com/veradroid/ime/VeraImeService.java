@@ -57,7 +57,11 @@ public class VeraImeService extends InputMethodService {
     private TextView shiftKey, modeKey, spaceKey;
     private int rowH = 140;
 
-    private boolean chinese = true, shift = false, numeric = false, symbols = false;
+    private static final int SHIFT_OFF = 0, SHIFT_ONCE = 1, SHIFT_CAPS = 2;
+    private static final long SHIFT_DOUBLE_TAP_MS = 400;
+    private int shiftMode = SHIFT_OFF;
+    private long lastShiftTap;
+    private boolean chinese = true, numeric = false, symbols = false;
     private boolean userChinese = true;   // 用户自己按“中/英”选的模式；密码 / 网址框临时切英文后要回到它
     /** Edit panel (copy / paste / cursor) shown instead of the letter keys; selecting = arrows extend the selection. */
     private boolean editMode = false, selecting = false;
@@ -197,6 +201,8 @@ public class VeraImeService extends InputMethodService {
 
     @Override public void onStartInput(EditorInfo info, boolean restarting) {
         super.onStartInput(info, restarting);
+        shiftMode = SHIFT_OFF;
+        lastShiftTap = 0;
         pinyin.setLength(0);
         picks.clear();
         predictions = null;
@@ -623,6 +629,7 @@ public class VeraImeService extends InputMethodService {
         builtPage = page();
         keyboard.removeAllViews();
         letterKeys.clear();
+        shiftKey = modeKey = spaceKey = null;
         selectKey = null;
 
         if (optionsMode) { buildOptions(); return; }
@@ -643,7 +650,7 @@ public class VeraImeService extends InputMethodService {
 
         LinearLayout row3 = row();
         shiftKey = key("Shift", 1.5f, new View.OnClickListener() {
-            @Override public void onClick(View v) { shift = !shift; updateKeyLabels(); }
+            @Override public void onClick(View v) { tapShift(); }
         });
         shiftKey.setTextSize(16);
         row3.addView(shiftKey);
@@ -660,6 +667,7 @@ public class VeraImeService extends InputMethodService {
             @Override public void onClick(View v) {
                 if (chinese && composingNow()) finishAll();
                 chinese = !chinese; userChinese = chinese; pinyin.setLength(0); predictions = null; clearContext();
+                lastShiftTap = 0;
                 updateKeyLabels(); updateCandidates();
             }
         });
@@ -1039,16 +1047,33 @@ public class VeraImeService extends InputMethodService {
         row.addView(b);
     }
 
+    private void tapShift() {
+        long now = SystemClock.uptimeMillis();
+        if (shiftMode == SHIFT_OFF) {
+            shiftMode = SHIFT_ONCE;
+            lastShiftTap = now;
+        } else {
+            shiftMode = shiftMode == SHIFT_ONCE && lastShiftTap != 0 && now - lastShiftTap <= SHIFT_DOUBLE_TAP_MS
+                ? SHIFT_CAPS : SHIFT_OFF;
+            lastShiftTap = 0;
+        }
+        updateKeyLabels();
+    }
+
     private void updateKeyLabels() {
         if (numeric) return;
         if (modeKey != null) modeKey.setText(chinese ? "中" : "EN");
         if (spaceKey != null) spaceKey.setText(chinese ? "空格" : "space");
-        if (shiftKey != null) shiftKey.setText(shift ? "shift" : "Shift");
+        boolean uppercase = shiftMode != SHIFT_OFF;
+        if (shiftKey != null) {
+            shiftKey.setText(shiftMode == SHIFT_CAPS ? "Caps" : "Shift");
+            shiftKey.setSelected(uppercase);
+        }
         for (TextView b : letterKeys) {
             String s = String.valueOf(b.getText());
             if (s.length() == 1) {
                 char c = s.charAt(0);
-                b.setText(String.valueOf(shift ? Character.toUpperCase(c) : Character.toLowerCase(c)));
+                b.setText(String.valueOf(uppercase ? Character.toUpperCase(c) : Character.toLowerCase(c)));
             }
         }
     }
@@ -1072,10 +1097,14 @@ public class VeraImeService extends InputMethodService {
     }
 
     private void letter(char c) {
-        if (!chinese) {
-            String s = String.valueOf(shift ? Character.toUpperCase(c) : Character.toLowerCase(c));
-            commit(s);
-            if (shift) { shift = false; updateKeyLabels(); }
+        int shift = shiftMode;
+        if (shift == SHIFT_ONCE) {
+            shiftMode = SHIFT_OFF;
+            lastShiftTap = 0;
+            updateKeyLabels();
+        }
+        if (!chinese || shift == SHIFT_CAPS || (shift == SHIFT_ONCE && pinyin.length() == 0)) {
+            commit(String.valueOf(shift == SHIFT_OFF ? Character.toLowerCase(c) : Character.toUpperCase(c)));
         } else if (pinyin.length() < PinyinDecoder.MAX_LETTERS) {
             predictions = null;             // the context stays: what was committed last helps decoding
             justPicked = false;

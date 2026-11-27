@@ -168,60 +168,83 @@ final class Lib {
     }
 
     /** 后台重新扫一遍书的目录；和手里的一样就不通知任何人。minAgeMs：离上次扫描不到这么久就不扫。 */
-    static void scan(Context c, long minAgeMs) {
+    static void scan(Context c, final long minAgeMs) {
         final Context app = c.getApplicationContext();
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            ui.post(new Runnable() { @Override public void run() { scan(app, minAgeMs); } });
+            return;
+        }
         load(app);
-        if (scanning) { scanAgain = minAgeMs == 0; return; }
+        if (scanning) { if (minAgeMs == 0) scanAgain = true; return; }
         if (minAgeMs > 0 && System.currentTimeMillis() - scannedAt < minAgeMs) return;
+
+        final Runnable finish = new Runnable() { @Override public void run() { finishScan(app); } };
         scanning = true;
-        final Map<String, Book> snapshot = new HashMap<String, Book>(known);
-        worker.execute(new Runnable() {
-            @Override public void run() {
-                final List<Book> found = new ArrayList<Book>();
-                final List<Object[]> updates = new ArrayList<Object[]>();   // 旧书文件变了：{book, mtime, size, info}
-                final boolean[] differs = { false };
-                final java.util.HashSet<String> seen = new java.util.HashSet<String>();
-                final java.util.HashSet<String> seenCanon = new java.util.HashSet<String>();
-                try {
-                    File[] dirs = { new File(Transfer.BOOKS), new File("/data/media/0/Download"),
-                                    new File(Transfer.KINDLE), new File(Transfer.KINDLE + "/Downloads"),
-                                    new File("/data/media/0/KoboBooks") };
-                    List<File[]> lists = new ArrayList<File[]>();
-                    java.util.HashSet<String> seenDirs = new java.util.HashSet<String>();
-                    for (File dir : dirs) {
-                        if (!dir.exists() || !seenDirs.add(canonical(dir))) continue;
-                        lists.add(dir.listFiles());
+        boolean dispatched = false;
+        try {
+            final Map<String, Book> snapshot = new HashMap<String, Book>(known);
+            worker.execute(new Runnable() {
+                @Override public void run() { scanBooks(app, snapshot, finish); }
+            });
+            dispatched = true;
+        } catch (Throwable t) {
+            android.util.Log.w("VeraHome", "lib scan dispatch", t);
+        } finally {
+            if (!dispatched) finish.run();
+        }
+    }
+
+    private static void finishScan(Context app) {
+        scanning = false;
+        if (scanAgain) { scanAgain = false; scan(app, 0); }
+    }
+
+    private static void scanBooks(final Context app, Map<String, Book> snapshot, final Runnable finish) {
+        boolean posted = false;
+        try {
+            final List<Book> found = new ArrayList<Book>();
+            final List<Object[]> updates = new ArrayList<Object[]>();   // 旧书文件变了：{book, mtime, size, info}
+            boolean differs = false;
+            java.util.HashSet<String> seen = new java.util.HashSet<String>();
+            java.util.HashSet<String> seenCanon = new java.util.HashSet<String>();
+            File[] dirs = { new File(Transfer.BOOKS), new File("/data/media/0/Download"),
+                            new File(Transfer.KINDLE), new File(Transfer.KINDLE + "/Downloads"),
+                            new File("/data/media/0/KoboBooks") };
+            List<File[]> lists = new ArrayList<File[]>();
+            java.util.HashSet<String> seenDirs = new java.util.HashSet<String>();
+            for (File dir : dirs) {
+                if (!dir.exists() || !seenDirs.add(canonical(dir))) continue;
+                lists.add(dir.listFiles());
+            }
+            lists.add(history(app));   // 在“文件”里从别的文件夹打开读过的书也算书库里的书（不然“最近阅读”永远没有它）
+            for (File[] fs : lists) {
+                if (fs == null) continue;
+                for (File f : fs) {
+                    if (!isBook(f.getName()) || !f.isFile()) continue;
+                    String key = f.getAbsolutePath();
+                    if (!seen.add(key) || !seenCanon.add(canonical(f))) continue;
+                    long mt = f.lastModified(), sz = f.length();
+                    Book b = snapshot.get(key);
+                    if (b == null) {
+                        b = new Book(key);
+                        b.mtime = mt; b.size = sz;
+                        Books.Info info = Books.info(f);
+                        if (info.title != null && info.title.length() > 0) b.title = info.title;
+                        b.author = info.author == null ? "" : info.author;
+                        differs = true;
+                    } else if (b.mtime != mt || b.size != sz) {
+                        updates.add(new Object[] { b, mt, sz, Books.info(f) });
+                        differs = true;
                     }
-                    lists.add(history(app));   // 在“文件”里从别的文件夹打开读过的书也算书库里的书（不然“最近阅读”永远没有它）
-                    for (File[] fs : lists) {
-                        if (fs == null) continue;
-                        for (File f : fs) {
-                            if (!isBook(f.getName()) || !f.isFile()) continue;
-                            String key = f.getAbsolutePath();
-                            if (!seen.add(key) || !seenCanon.add(canonical(f))) continue;
-                            long mt = f.lastModified(), sz = f.length();
-                            Book b = snapshot.get(key);
-                            if (b == null) {
-                                b = new Book(key);
-                                b.mtime = mt; b.size = sz;
-                                Books.Info info = Books.info(f);
-                                if (info.title != null && info.title.length() > 0) b.title = info.title;
-                                b.author = info.author == null ? "" : info.author;
-                                differs[0] = true;
-                            } else if (b.mtime != mt || b.size != sz) {
-                                updates.add(new Object[] { b, mt, sz, Books.info(f) });
-                                differs[0] = true;
-                            }
-                            found.add(b);
-                        }
-                    }
-                } catch (Throwable t) { android.util.Log.w("VeraHome", "lib scan: " + t); }
-                if (found.size() != snapshot.size()) differs[0] = true;
-                ui.post(new Runnable() {
-                    @Override public void run() {
-                        scanning = false;
+                    found.add(b);
+                }
+            }
+            final boolean listChanged = differs || found.size() != snapshot.size();
+            posted = ui.post(new Runnable() {
+                @Override public void run() {
+                    try {
                         scannedAt = System.currentTimeMillis();
-                        if (differs[0]) {
+                        if (listChanged) {
                             for (Object[] u : updates) {
                                 Book b = (Book) u[0];
                                 b.mtime = (Long) u[1]; b.size = (Long) u[2];
@@ -239,11 +262,16 @@ final class Lib {
                             saveIndex(app);
                             changed(true);
                         }
-                        if (scanAgain) { scanAgain = false; scan(app, 0); }
+                    } finally {
+                        finish.run();
                     }
-                });
-            }
-        });
+                }
+            });
+        } catch (Throwable t) {
+            android.util.Log.w("VeraHome", "lib scan", t);
+        } finally {
+            if (!posted) ui.post(finish);
+        }
     }
 
     /** 阅读器读过（有上次阅读时间）、还在的书，不管在哪个文件夹。后台线程调。 */
