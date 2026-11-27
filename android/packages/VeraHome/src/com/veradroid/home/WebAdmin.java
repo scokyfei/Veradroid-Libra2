@@ -66,6 +66,12 @@ final class WebAdmin {
     boolean handle(Transfer.Req r, InputStream in, OutputStream out) throws Exception {
         String p = r.path;
         boolean post = "POST".equals(r.method);
+        if (HostLink.isKobo() && (p.equals("/api/ssh") || p.startsWith("/api/ssh/")
+                || p.equals("/api/adb") || p.startsWith("/api/adb/")
+                || p.equals("/api/diag/upload") || p.equals("/api/diag/result"))) {
+            Transfer.json(out, 403, Transfer.obj("ok", false, "msg", "Kobo 不支持此功能"));
+            return true;
+        }
         if (!post && files.handleGet(r, out)) return true;
         if (post && files.handlePost(r, in, out)) return true;
         if (!post) {
@@ -546,6 +552,7 @@ final class WebAdmin {
     private void fsGet(String which, String path, OutputStream out) throws Exception {
         File f = resolve(which, path);
         if (f == null || !f.isFile()) { Transfer.send(out, 404, "text/plain; charset=utf-8", "没有这个文件".getBytes("UTF-8"), null); return; }
+        if (!WebFiles.exportablePath(which, f)) { Transfer.json(out, 403, Transfer.obj("ok", false, "msg", "此文件不可下载")); return; }
         long len = f.length();
         String n = f.getName();
         String ascii = n.replaceAll("[^A-Za-z0-9._ ()-]", "_");
@@ -1047,7 +1054,18 @@ final class WebAdmin {
     }
 
     private void diagExportDownload(OutputStream out) throws Exception {
-        byte[] raw = HostReq.run(ctx, "diagget", null, null, 30000);
+        byte[] raw;
+        try {
+            raw = HostReq.runChecked(ctx, "diagget", null, null, 30000);
+        } catch (HostReq.ResponseTooLargeException e) {
+            Transfer.json(out, 413, Transfer.obj("ok", false, "msg", "诊断包超过 16 MiB，请从 Kobo 存储复制完整文件"));
+            return;
+        }
+        // Existing Kobo hosts send at most 4 MiB, even when the export is larger.
+        if (HostLink.isKobo() && raw != null && raw.length == (4 << 20)) {
+            Transfer.json(out, 413, Transfer.obj("ok", false, "msg", "诊断包达到 Kobo 网页下载上限（4 MiB），请从 Kobo 存储复制完整文件"));
+            return;
+        }
         if (raw == null || raw.length < 32 || ((raw[0] & 0xff) != 0x1f || (raw[1] & 0xff) != 0x8b)) {
             Transfer.send(out, 404, "text/plain; charset=utf-8", "未找到已导出的诊断日志包，请先点击导出".getBytes("UTF-8"), null);
             return;

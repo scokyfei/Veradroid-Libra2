@@ -15,8 +15,62 @@ touch_setup() {
     export KFB_KEYS
 }
 
+# PackageManager records the app ID as userId (or sharedUserId for a shared UID).
+verahome_uid() {
+    local packages
+    packages=$SYS/data/system/packages.xml
+    if [ ! -f "$packages" ]; then
+        packages=$packages.bak
+        if [ ! -f "$packages" ]; then
+            # Same exact package-name lookup as webadmin.sh during an XML rewrite.
+            awk '$1 == "com.veradroid.home" && $2 ~ /^[0-9]+$/ && $2 > 0 { print $2; exit }' \
+                "$SYS/data/system/packages.list" 2>/dev/null
+            return
+        fi
+    fi
+    awk '
+        /<package[[:space:]]/ && /[[:space:]]name="com[.]veradroid[.]home"/ {
+            if (match($0, /[[:space:]](userId|sharedUserId)="[0-9]+"/)) {
+                uid = substr($0, RSTART, RLENGTH)
+                sub(/^[^"]*"/, "", uid)
+                sub(/"$/, "", uid)
+                if (uid + 0 > 0) print uid + 0
+            }
+            exit
+        }
+    ' "$packages" 2>/dev/null
+}
+
+cmd_fifo_permissions() {
+    local vh_uid
+    [ -p "$X/ctl/cmd" ] && [ ! -L "$X/ctl/cmd" ] &&
+        [ "$(stat -c %u "$X/ctl/cmd" 2>/dev/null)" = 0 ] || return 1
+    chmod 0600 "$X/ctl/cmd" || return 1
+    vh_uid=$(verahome_uid)
+    if [ -n "$vh_uid" ]; then
+        chown "0:$vh_uid" "$X/ctl/cmd" && chmod 0660 "$X/ctl/cmd"
+    elif [ "$1" = prepare ] && [ ! -f "$W/boot_completed" ] &&
+        [ ! -e "$SYS/data/system/packages.xml" ] &&
+        [ ! -e "$SYS/data/system/packages.xml.bak" ] &&
+        [ ! -s "$SYS/data/system/packages.list" ]; then
+        chmod 0666 "$X/ctl/cmd"
+    else
+        chown 0:0 "$X/ctl/cmd" || return 1
+        t "cmd: VeraHome UID unavailable; FIFO restricted to root"
+    fi
+}
+
+overlay_root_owned() {
+    [ ! -L "$1" ] || return 1
+    case "$(stat -c '%u:%a' "$1" 2>/dev/null)" in
+        0:*[0145][0145]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 display_prepare() {
-    rm -rf "$X"; mkdir -p "$X/ctl"
+    rm -rf "$X"
+    mkdir -p "$X/ctl" && mkdir -m 0711 "$X/wa" || return 1
     # Kobo Libra 2 native portrait panel is 1264x1680 (stride 1280).
     # FBInk -e reports viewWidth/viewHeight = 1264/1680.
     viewWidth=; viewHeight=; viewVisWidth=; deviceName="Kobo Libra 2"
@@ -41,6 +95,10 @@ display_prepare() {
     rm -f "$X/audio.fifo" "$X/audio.active"
     mkfifo -m 666 "$X/audio.fifo" 2>/dev/null || true
     # VeraHome creates settings.tmp and renames it to settings.new in ctl.
+    if ! mkfifo -m 0600 "$X/ctl/cmd" || ! cmd_fifo_permissions prepare; then
+        t "cmd: failed to prepare trusted FIFO"
+        return 1
+    fi
     chmod 1777 "$X" "$X/ctl"
     chmod 0644 "$X/info" "$X/model" "$X/hz" "$X/hwc.dim"
     chmod 0666 "$X/audio.fifo"
@@ -111,11 +169,18 @@ display_start() {
         usleep 50000
         _ei=$((_ei + 1))
     done
+    local framebuffer
+    for framebuffer in "$X/fb" "$X/fb-y8"; do
+        [ -e "$framebuffer" ] || [ -L "$framebuffer" ] || continue
+        [ -f "$framebuffer" ] && [ ! -L "$framebuffer" ] &&
+            [ "$(stat -c %u "$framebuffer" 2>/dev/null)" = 0 ] &&
+            chown 0:1003 "$framebuffer" && chmod 0664 "$framebuffer" || return 1
+    done
     t "display: bridge pid $(cat "$W/epd.pid")"
 }
 
 display_stop() {
-    alive "$W/epd.pid" && kill "$(cat "$W/epd.pid")" 2>/dev/null || true
+    alive "$W/epd.pid" && kill -TERM "$(cat "$W/epd.pid")" 2>/dev/null || true
     rm -f "$W/epd.pid" "$W/rotate" "$W/rotate.live"
 }
 
@@ -788,15 +853,19 @@ run_in_ns() {
 
     # Optional rebuilt non-debuggable boot image (tools/kobo/compile-boot-nodebug.sh):
     # bind-mount over /system/framework/arm/boot*.{art,oat} unless disabled.
-    if [ -s "$SYS/data/local/tmp/boot-nodebug/boot.oat" ] && [ -s "$SYS/data/local/tmp/boot-nodebug/boot.art" ] \
-        && [ ! -e "$SYS/data/local/tmp/kobo-bootnodebug-disabled" ]; then
-        for bf in "$SYS"/data/local/tmp/boot-nodebug/boot*.art "$SYS"/data/local/tmp/boot-nodebug/boot*.oat; do
-            [ -f "$bf" ] || continue
+    bn="$SYS/veradroid/boot-nodebug"
+    if [ -d "$SYS/veradroid" ] && overlay_root_owned "$SYS/veradroid" &&
+        [ -d "$bn" ] && overlay_root_owned "$bn" &&
+        [ -f "$bn/boot.oat" ] && [ -s "$bn/boot.oat" ] && overlay_root_owned "$bn/boot.oat" &&
+        [ -f "$bn/boot.art" ] && [ -s "$bn/boot.art" ] && overlay_root_owned "$bn/boot.art" &&
+        [ ! -e "$SYS/data/local/tmp/kobo-bootnodebug-disabled" ]; then
+        for bf in "$bn"/boot*.art "$bn"/boot*.oat; do
+            [ -f "$bf" ] && [ -s "$bf" ] && overlay_root_owned "$bf" || continue
             bt="$R/system/framework/arm/${bf##*/}"
             [ -f "$bt" ] && mount --bind "$bf" "$bt" 2>/dev/null || true
         done
-        for of in "$SYS"/data/local/tmp/boot-nodebug/*.odex; do
-            [ -s "$of" ] || continue
+        for of in "$bn"/*.odex; do
+            [ -f "$of" ] && [ -s "$of" ] && overlay_root_owned "$of" || continue
             ot="$R/system/framework/oat/arm/${of##*/}"
             [ -f "$ot" ] && mount --bind "$of" "$ot" 2>/dev/null || true
         done

@@ -180,6 +180,7 @@ after_boot() {
         sleep $w
     done
     t "after_boot: boot completed"
+    cmd_fifo_permissions booted || t "cmd: could not restrict FIFO after boot"
     chmod 1777 "$X" "$X/ctl" 2>/dev/null || true
     rm -f "$VD/state/boot.dexopt.grace"
     rm -f $SYS/sysfont.try       # 带着系统字体开机完成了（container.sh 的 sysfont_prepare）

@@ -36,6 +36,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.zip.Deflater;
 import java.util.zip.ZipEntry;
@@ -54,6 +55,9 @@ final class WebFiles {
     static final int TEXT_MAX = 512 * 1024;             // editor: files up to 512 KB
     static final String[] TEXT_EXT = { "txt", "md", "json", "conf", "css", "opf", "ncx", "csv", "ini", "xml", "log", "yml", "yaml" };
     static final String[] IMG_EXT = { "jpg", "jpeg", "png", "webp", "gif", "bmp" };
+
+    private static final int PREVIEW_SIDE = 1024;
+    private static final Semaphore PREVIEW_SLOT = new Semaphore(1, true);
 
     private final Context ctx;
     private final Transfer t;
@@ -257,13 +261,23 @@ final class WebFiles {
 
     private static final class Item { File f; String name; }
 
+    private static boolean exportableName(String name) {
+        return !name.startsWith(".") && !WebAdmin.isProtected(name);
+    }
+
+    static boolean exportablePath(String which, File f) {
+        for (String name : WebAdmin.relOf(which, f).split("/"))
+            if (!exportableName(name)) return false;
+        return true;
+    }
+
     private void collect(File d, String prefix, List<Item> out, long[] total, int depth) {
         if (depth > 64 || out.size() > 200000) return;
         File[] fs = d.listFiles();
         if (fs == null) return;
         for (File f : fs) {
             String n = f.getName();
-            if (n.startsWith(".") || WebAdmin.isLink(f) || WebAdmin.isProtected(n)) continue;
+            if (!exportableName(n) || WebAdmin.isLink(f)) continue;
             if (f.isDirectory()) collect(f, prefix + n + "/", out, total, depth + 1);
             else { Item it = new Item(); it.f = f; it.name = prefix + n; out.add(it); total[0] += f.length(); }
         }
@@ -272,6 +286,7 @@ final class WebFiles {
     private void zip(String which, String path, String namesJson, OutputStream out) throws Exception {
         File d = WebAdmin.resolve(which, path);
         if (d == null || !d.isDirectory()) { Transfer.json(out, 404, err("文件夹不存在")); return; }
+        if (!exportablePath(which, d)) { Transfer.json(out, 403, err("此文件夹不可下载")); return; }
         List<Item> items = new ArrayList<Item>();
         long[] total = { 0 };
         String zipName;
@@ -285,7 +300,7 @@ final class WebFiles {
             zipName = names.length() == 1 ? names.optString(0) : (d.equals(WebAdmin.rootDir(which)) ? "选中的文件" : d.getName() + "-选中");
             for (int i = 0; i < names.length(); i++) {
                 String n = names.optString(i);
-                if (n.length() == 0 || n.indexOf('/') >= 0 || n.startsWith(".") || WebAdmin.isProtected(n)) continue;
+                if (n.length() == 0 || n.indexOf('/') >= 0 || !exportableName(n)) continue;
                 File f = WebAdmin.resolve(which, (path == null ? "" : path) + "/" + n);
                 if (f == null || !f.exists()) continue;
                 if (f.isDirectory()) collect(f, n + "/", items, total, 0);
@@ -388,38 +403,71 @@ final class WebFiles {
         Transfer.send(out, 200, png ? "image/png" : "image/jpeg", bo.toByteArray(), "Cache-Control: private, max-age=120\r\n");
     }
 
-    static Bitmap decodeScaled(byte[] data, File f, int w) {
-        BitmapFactory.Options o = new BitmapFactory.Options();
-        o.inJustDecodeBounds = true;
-        if (data != null) BitmapFactory.decodeByteArray(data, 0, data.length, o); else BitmapFactory.decodeFile(f.getPath(), o);
-        if (o.outWidth <= 0 || o.outHeight <= 0) return null;
-        int s = 1;
-        while (o.outWidth / (s * 2) >= w && o.outHeight / (s * 2) >= w / 2) s *= 2;
-        BitmapFactory.Options o2 = new BitmapFactory.Options();
-        o2.inSampleSize = s;
-        Bitmap b = data != null ? BitmapFactory.decodeByteArray(data, 0, data.length, o2) : BitmapFactory.decodeFile(f.getPath(), o2);
-        if (b == null) return null;
-        if (b.getWidth() > w) {
-            Bitmap c = Bitmap.createScaledBitmap(b, w, Math.max(1, b.getHeight() * w / b.getWidth()), true);
-            if (c != b) b.recycle();
-            b = c;
+    private static Bitmap decodeScaled(byte[] data, File f, int w) throws IOException {
+        // Keep one descriptor across the bounds check and decode, even if MTP
+        // replaces the file's directory entry while the preview is running.
+        try (FileInputStream in = f == null ? null : new FileInputStream(f)) {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            decodeImage(data, in, bounds);
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0
+                    || (long) bounds.outWidth * bounds.outHeight > (64L << 20)
+                    || bounds.outWidth > 16384 || bounds.outHeight > 16384) return null;
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = 1;
+            long maxDim = Math.max(bounds.outWidth, bounds.outHeight);
+            int sampleSide = Math.min(PREVIEW_SIDE, 2 * w);
+            while (maxDim > (long) opts.inSampleSize * sampleSide) opts.inSampleSize *= 2;
+            Bitmap b = decodeImage(data, in, opts);
+            if (b == null) return null;
+            if (b.getWidth() > PREVIEW_SIDE || b.getHeight() > PREVIEW_SIDE) {
+                b.recycle();
+                return null;
+            }
+            if (b.getWidth() <= w) return b;
+            Bitmap scaled = Bitmap.createScaledBitmap(b, w, Math.max(1, b.getHeight() * w / b.getWidth()), true);
+            if (scaled != b) b.recycle();
+            return scaled;
         }
-        return b;
+    }
+
+    private static Bitmap decodeImage(byte[] data, FileInputStream in, BitmapFactory.Options opts) throws IOException {
+        return data != null ? BitmapFactory.decodeByteArray(data, 0, data.length, opts)
+                            : BitmapFactory.decodeFileDescriptor(in.getFD(), null, opts);
     }
 
     private void thumb(String which, String path, int w, OutputStream out) throws Exception {
-        w = Math.max(48, Math.min(1600, w));
         File f = WebAdmin.resolve(which, path);
-        if (f == null || !f.isFile() || WebAdmin.isProtected(f.getName())) { Transfer.send(out, 404, "text/plain", "no".getBytes(), null); return; }
-        Bitmap b = null;
-        String e = ext(f.getName());
+        if (f == null || !f.isFile() || !exportablePath(which, f)) { Transfer.json(out, 404, err("此文件不可预览")); return; }
+        renderPreview(f, ext(f.getName()), w, out);
+    }
+
+    private static void renderPreview(File f, String type, int w, OutputStream out) throws IOException {
         try {
-            if (in(e, IMG_EXT)) b = decodeScaled(null, f, w);
-            else if (e.equals("epub")) b = epubCover(f, w);
-            else if (e.equals("pdf")) b = pdfPage(f, w);
-        } catch (Throwable ex) { b = null; }
-        if (b == null) { Transfer.send(out, 404, "text/plain", "no preview".getBytes(), null); return; }
-        try { sendImage(out, b, e.equals("png")); } finally { b.recycle(); }
+            if (!PREVIEW_SLOT.tryAcquire(1500, TimeUnit.MILLISECONDS)) {
+                Transfer.json(out, 503, err("正在生成其他预览，请稍后重试"));
+                return;
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return;
+        }
+        Bitmap b = null;
+        try {
+            w = Math.max(48, Math.min(PREVIEW_SIDE, w));
+            try {
+                if ("icon".equals(type) || in(type, IMG_EXT)) b = decodeScaled(null, f, w);
+                else if ("epub".equals(type)) b = epubCover(f, w);
+                else if ("pdf".equals(type)) b = pdfPage(f, w);
+            } catch (Exception | OutOfMemoryError e) {
+                android.util.Log.w("WebFiles", "preview decode failed", e);
+            }
+            if (b == null) { Transfer.json(out, 404, err("此文件不可预览")); return; }
+            sendImage(out, b, "png".equals(type) || "icon".equals(type));
+        } finally {
+            if (b != null) b.recycle();
+            PREVIEW_SLOT.release();
+        }
     }
 
     private static Bitmap epubCover(File f, int w) throws Exception {
@@ -438,7 +486,14 @@ final class WebFiles {
             if (best == null) return null;
             InputStream in = z.getInputStream(best);
             ByteArrayOutputStream bo = new ByteArrayOutputStream();
-            try { byte[] b = new byte[32768]; int n; while ((n = in.read(b)) > 0 && bo.size() < (8 << 20)) bo.write(b, 0, n); } finally { in.close(); }
+            try {
+                byte[] b = new byte[32768];
+                int n;
+                while ((n = in.read(b)) > 0) {
+                    if (n > (8 << 20) - bo.size()) return null;
+                    bo.write(b, 0, n);
+                }
+            } finally { in.close(); }
             return decodeScaled(bo.toByteArray(), null, w);
         } finally { z.close(); }
     }
@@ -451,14 +506,24 @@ final class WebFiles {
             if (r.getPageCount() < 1) return null;
             PdfRenderer.Page pg = r.openPage(0);
             try {
-                int h = Math.max(1, (int) ((long) w * pg.getHeight() / Math.max(1, pg.getWidth())));
-                if (h > 3 * w) h = 3 * w;
-                Bitmap b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-                new Canvas(b).drawColor(Color.WHITE);
-                pg.render(b, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
-                return b;
+                int width = pg.getWidth(), height = pg.getHeight();
+                if (width <= 0 || height <= 0) return null;
+                double scale = Math.min((double) w / width, (double) PREVIEW_SIDE / height);
+                Bitmap b = Bitmap.createBitmap(Math.max(1, (int) (width * scale)),
+                    Math.max(1, (int) (height * scale)), Bitmap.Config.ARGB_8888);
+                try {
+                    new Canvas(b).drawColor(Color.WHITE);
+                    pg.render(b, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
+                    return b;
+                } catch (RuntimeException | Error e) {
+                    b.recycle();
+                    throw e;
+                }
             } finally { pg.close(); }
-        } finally { if (r != null) r.close(); pfd.close(); }
+        } finally {
+            if (r != null) r.close();
+            else pfd.close();
+        }
     }
 
     // ================================================================== wallpaper / icons
@@ -495,7 +560,6 @@ final class WebFiles {
     }
 
     private void themeThumb(String kind, String name, int w, OutputStream out) throws Exception {
-        w = Math.max(48, Math.min(1600, w));
         File f = null;
         if ("wall".equals(kind)) f = Theme.wallFile();
         else if ("gallery".equals(kind) && galleryName(name) != null) {
@@ -503,9 +567,7 @@ final class WebFiles {
             if (!WebAdmin.isLink(g)) f = g;
         } else if ("icon".equals(kind) && name != null && name.matches("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+")) f = Theme.iconFile(name);
         if (f == null || !f.isFile()) { Transfer.send(out, 404, "text/plain", "no".getBytes(), null); return; }
-        Bitmap b = decodeScaled(null, f, w);
-        if (b == null) { Transfer.send(out, 404, "text/plain", "no".getBytes(), null); return; }
-        try { sendImage(out, b, "icon".equals(kind)); } finally { b.recycle(); }
+        renderPreview(f, "icon".equals(kind) ? "icon" : ext(f.getName()), w, out);
     }
 
     private JSONObject wallSet(String name) throws Exception {

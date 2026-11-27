@@ -4,6 +4,7 @@ package com.veradroid.home;
 import android.content.Context;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -15,20 +16,29 @@ import java.util.Map;
 /**
  * Requests to the host that must not be forgeable by other Android apps (host side: boot/lib/webadmin.sh).
  *
- * The command FIFO (/dev/kfb/ctl/cmd) is writable by every app in the container, so for anything with root-level
- * effects (SSH keys, starting SSH, auto-update) or private output (screen, logs) the FIFO only carries a random id:
+ * For requests with root-level effects (SSH keys, auto-update) or private output (screen, logs),
+ * the command FIFO (/dev/kfb/ctl/cmd) only carries a random id:
  * the request itself sits in this app's private files dir (hostreq/<id>.req, 0700 dir), which the host checks is a
  * plain file owned by VeraHome's uid. The answer comes back in /dev/kfb/wa/<id>.out, a root-owned 0711 directory
  * where the file belongs to us with mode 0400.
  */
 final class HostReq {
     static final String OUT = HostLink.KFB + "wa/";
+    private static final int MAX_RESPONSE = 16 << 20;
     private static final SecureRandom RND = new SecureRandom();
 
     private HostReq() { }
 
     /** Runs one request; returns the raw answer, or null on timeout. Line 1 = "verb [arg]", line 2 = optional data. */
     static byte[] run(Context c, String verb, String arg, String data, long timeoutMs) {
+        try { return runChecked(c, verb, arg, data, timeoutMs); }
+        catch (ResponseTooLargeException e) { return null; }
+    }
+
+    static final class ResponseTooLargeException extends IOException { }
+
+    static byte[] runChecked(Context c, String verb, String arg, String data, long timeoutMs)
+            throws ResponseTooLargeException {
         File dir = new File(c.getFilesDir(), "hostreq");
         if (!dir.isDirectory() && !dir.mkdirs()) return null;
         try { android.system.Os.chmod(dir.getPath(), 0700); } catch (Throwable ignored) { }
@@ -48,12 +58,33 @@ final class HostReq {
         long until = android.os.SystemClock.elapsedRealtime() + timeoutMs;
         while (android.os.SystemClock.elapsedRealtime() < until) {
             if (out.isFile()) {
-                try { return read(out, 16 << 20); } catch (Exception e) { return null; }
+                try { return readResponse(out); }
+                catch (ResponseTooLargeException e) { throw e; }
+                catch (IOException e) { return null; }
             }
             try { Thread.sleep(120); } catch (InterruptedException e) { break; }
         }
         req.delete();   // host never picked it up (not running / frozen): leave nothing behind
         return null;
+    }
+
+    private static byte[] readResponse(File f) throws IOException {
+        long size = f.length();
+        if (size > MAX_RESPONSE) throw new ResponseTooLargeException();
+        try (InputStream in = new FileInputStream(f)) {
+            byte[] answer = new byte[(int) size];
+            int off = 0;
+            while (off < answer.length) {
+                int n = in.read(answer, off, answer.length - off);
+                if (n < 0) throw new IOException("Incomplete host response");
+                off += n;
+            }
+            if (in.read() != -1) {
+                if (size == MAX_RESPONSE) throw new ResponseTooLargeException();
+                throw new IOException("Host response changed while reading");
+            }
+            return answer;
+        }
     }
 
     static Map<String, String> kv(byte[] raw) {

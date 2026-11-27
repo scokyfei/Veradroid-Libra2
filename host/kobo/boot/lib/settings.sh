@@ -146,11 +146,65 @@ settings_conf_set() {
     [ "$_scs_ok" = 1 ]
 }
 
+# Accept the assignment format used by settings_conf_set, including quoted fonts
+# and older quoted DNS lists. Never interpret the file as shell code.
+settings_parse_line() {
+    case "$1" in *=*) ;; *) return 1 ;; esac
+    k=${1%%=*}
+    v=${1#*=}
+    case "$k" in [A-Z]*) ;; *) return 1 ;; esac
+    case "$k" in *[!A-Z0-9_]*) return 1 ;; esac
+    case "$k" in
+        SYSTEM_FONT|ANDROID_DNS)
+            if [ "$2" = file ]; then
+                case "$v" in
+                    "'"*"'") v=${v#\'}; v=${v%\'} ;;
+                    '"'*'"') v=${v#\"}; v=${v%\"} ;;
+                esac
+            fi
+            case "$v" in *[[:cntrl:]]*|*[\'\"\$\`\\\;\&\|\<\>\(\)\{\}\[\]\*\?\!\~\#]*) return 1 ;; esac
+            if [ "$k" = ANDROID_DNS ]; then
+                case "$v" in *[!0-9A-Fa-f.:\ ]*) return 1 ;; esac
+            fi ;;
+        *) case "$v" in *[!0-9A-Za-z._,+-]*) return 1 ;; esac ;;
+    esac
+}
+
+settings_read() {
+    local k v line
+    [ -f "$1" ] && [ ! -L "$1" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        settings_parse_line "$line" file || continue
+        # Limit assignments to configuration variables (e.g. never PATH or SYS).
+        case "$k" in
+        ANDROID_DNS|APP_COMPILE|BG_NICE|BOOST_KHZ|BOOST_MS|BOOT_TRACE|BT_BRIDGE|BT_PT_MAP|BT_PT_SWAP|\
+        CACHE_DEDUP_S|COMPILE_BATT_MIN|COMPILE_CHARGING_ONLY|COMPILE_RUNNING|CPU_CORE|CPU_CORES|\
+        DALVIK_GCTYPE|DEX2OAT_THREADS|DEX2OAT_XMS|DEX2OAT_XMX|DNS_MODE|FAST_DRAG|FL_COLD|FL_MAX|\
+        FL_TIMEOUT|FL_WARM|GESTURE_HINT|G_BACK_EXCLUDE|G_BL|G_BR|G_EB_HOLD|G_EB_HOLD_MS|G_EB_L|G_EB_M|\
+        G_EB_R|G_EDGE_BACK|G_EDGE_LIGHT|G_EDGE_LIGHT_SWAP|G_EDGE_PANEL|G_EDGE_SENS|G_EDGE_THIRDS|G_TL|\
+        G_TR|G_TWO_BACK|G_TWO_LONG|G_TWO_LONG_ACT|G_TWO_SLIDE|G_TWO_TAP|G_TWO_TAP_ACT|G_WINDOW|\
+        HEAP_GROWTH|HEAP_MAXFREE|HEAP_MINFREE|HEAP_SIZE|HEAP_START|HEAP_TARGET_UTIL|IDLE_CAP_KHZ|\
+        IDLE_CAP_MS|INPUT_RT|JANKREC|KEY_LONG_MS|KEY_NEXT_LONG|KEY_PREV_LONG|KFB_ANIM_DIR|KFB_ANIM_MIN|\
+        KFB_ANIM_MODE|KFB_ANIM_STEPS|KFB_AUTO_ROTATE|KFB_BOOT_TIMEOUT|KFB_CLEAN|KFB_CONTRAST|\
+        KFB_DARKCRUSH|KFB_DARKEN|KFB_DIM|KFB_DITHER|KFB_ECLIPSE|KFB_EDGE_BACK|KFB_EPD_NICE|KFB_FLASH|\
+        KFB_FLIPINPUT|KFB_FONT_GAMMA|KFB_GCN|KFB_GESTURES|KFB_HEAVY_FLASH|KFB_HOLD|KFB_HWC|KFB_HZ|\
+        KFB_IMG|KFB_IMG_DITHER|KFB_INVERT|KFB_LIGHTF|KFB_MAXDEFER|KFB_MODE|KFB_MONO|KFB_NEWWIN|\
+        KFB_ONEPAGE|KFB_PACE|KFB_REAGL_MIN|KFB_RGB565|KFB_ROTATE|KFB_SCROLLDELAY|KFB_SCROLLDU|\
+        KFB_SCROLLSTYLE|KFB_SCROLLWFM|KFB_SETTLE|KFB_SETTLE2|KFB_SKIA_OPT|KFB_SMOOTH|KFB_TOUCH_RAW|\
+        KFB_Y8|LCD_DENSITY|LOGD_SIZE|LOOP_READAHEAD_KB|MAX_STARTING_BG|MODEL_ID|PAGE_KEYS|PAGE_KEYS_MAP|\
+        PAGE_KEYS_SWAP|PROC_LIMIT|RAM_MB|READAHEAD_KB|SLEEP_TIMEOUT|SLIM|SOC|SQUEEZE_MB|STORAGE_AUTO|\
+        SWAPFILE_MB|SYSTEM_APP|SYSTEM_FONT|TIME_12_24|TOUCH_EDGE_PX|TOUCH_SWAP_XY|USB_MTP|USE_EPD|\
+        VD_AUDIO|VD_UPDATE_BACKUP|VM_DIRTY_BG_RATIO|VM_DIRTY_RATIO|VM_MIN_FREE_KB|VM_SWAPPINESS|\
+        WEREAD_GCTYPE|WEREAD_HEAP_GROWTH|WEREAD_HEAP_MAXFREE|WEREAD_HEAP_MINFREE|WIFI_PS|ZRAM_MB) export "$k=$v" ;;
+        esac
+    done < "$1"
+}
+
 settings_load() {
     settings_defaults
     MODEL_SUB=libra2
     [ -f "$VD/models/libra2.conf" ] && . "$VD/models/libra2.conf"
-    [ -f "$SYS/settings.conf" ] && . "$SYS/settings.conf"
+    settings_read "$SYS/settings.conf"
     [ -f "$VD/settings.test" ] && . "$VD/settings.test"
     for k in KFB_CONTRAST KFB_DITHER KFB_FLASH KFB_INVERT KFB_LIGHTF KFB_DARKEN KFB_MODE KFB_SETTLE KFB_HOLD KFB_SMOOTH KFB_PACE KFB_CLEAN KFB_REAGL_MIN KFB_SCROLLDU KFB_IMG KFB_ANIM_MODE KFB_ANIM_DIR KFB_ANIM_STEPS KFB_ANIM_MIN KFB_GCN KFB_NEWWIN KFB_ECLIPSE KFB_DARKCRUSH KFB_HEAVY_FLASH KFB_IMG_DITHER KFB_SCROLLWFM; do
         eval "GLOB_$k=\$$k"
@@ -160,7 +214,7 @@ settings_load() {
         eval "_PRE_$k=\$$k"
     done
     smooth_apply
-    if [ -f "$SYS/settings.app" ]; then
+    if [ -f "$SYS/settings.app" ] && [ ! -L "$SYS/settings.app" ]; then
         _app_has_sm=0; _app_has_mode=0
         grep -q '^KFB_SMOOTH=' "$SYS/settings.app" 2>/dev/null && _app_has_sm=1
         grep -q '^KFB_MODE=' "$SYS/settings.app" 2>/dev/null && _app_has_mode=1
@@ -169,10 +223,10 @@ settings_load() {
                 eval "$k=\$_PRE_$k"
             done
         fi
-        . "$SYS/settings.app"
+        settings_read "$SYS/settings.app"
         if [ "$_app_has_sm" = 1 ]; then
             smooth_apply
-            . "$SYS/settings.app"
+            settings_read "$SYS/settings.app"
         fi
     fi
 }
@@ -196,10 +250,16 @@ settings_apply() {
     mtp_changed=0
     mode_changed=0
     smooth_in_batch=0
-    while IFS='=' read -r k v; do
+    if [ ! -f "$sfile" ] || [ -L "$sfile" ]; then
+        rm -f "$sfile"
+        return 1
+    fi
+    local line k v
+    while IFS= read -r line || [ -n "$line" ]; do
+        settings_parse_line "$line" update || continue
         case "$k" in
             KFB_CONTRAST|KFB_DITHER|KFB_FLASH|KFB_INVERT|KFB_LIGHTF|KFB_DARKEN|KFB_MODE|KFB_SETTLE|KFB_HOLD|KFB_ANIM_MODE|KFB_ANIM_DIR|KFB_ANIM_STEPS|KFB_ANIM_MIN|KFB_IMG|KFB_SMOOTH|KFB_REAGL_MIN|KFB_SCROLLDU|KFB_GCN|KFB_NEWWIN|KFB_ECLIPSE|KFB_DARKCRUSH|KFB_HEAVY_FLASH|KFB_IMG_DITHER|KFB_SKIA_OPT|KFB_FONT_GAMMA|IDLE_CAP_MS|IDLE_CAP_KHZ|FL_TIMEOUT|KFB_GESTURES|KFB_ROTATE|KFB_AUTO_ROTATE|PAGE_KEYS_MAP|PAGE_KEYS_SWAP|KEY_NEXT_LONG|KEY_PREV_LONG|KEY_LONG_MS|DNS_MODE|G_TL|G_TR|G_BL|G_BR|G_EDGE_BACK|G_EDGE_PANEL|G_EDGE_LIGHT|G_EDGE_LIGHT_SWAP|G_EDGE_THIRDS|G_EB_L|G_EB_M|G_EB_R|G_EB_HOLD|G_EB_HOLD_MS|G_TWO_TAP|G_TWO_LONG|G_TWO_BACK|G_TWO_SLIDE|G_EDGE_SENS|G_BACK_EXCLUDE|G_TWO_TAP_ACT|G_TWO_LONG_ACT|STORAGE_AUTO|USB_MTP|WIFI_PS|APP_COMPILE|TIME_12_24|GESTURE_HINT|BOOST_MS|BOOST_KHZ|KFB_SCROLLDELAY|KFB_SCROLLSTYLE|KFB_SCROLLWFM|FAST_DRAG|SLEEP_TIMEOUT)
-                case "$v" in ''|*[!0-9A-Za-z._,+-]*) continue ;; esac
+                [ -n "$v" ] || continue
                 settings_conf_set "$k" "$v" || t "settings: failed writing $k (disk full?)"
                 [ "$k" = DNS_MODE ] && dns_changed=1
                 [ "$k" = TIME_12_24 ] && tf_changed=1
@@ -209,7 +269,6 @@ settings_apply() {
             SYSTEM_FONT)
                 case "$v" in
                     ''|default|none) v= ;;
-                    *[\'\"\$\`\\]*) v=bad ;;
                     *) sysfont_host "$v" >/dev/null 2>&1 || v=bad ;;
                 esac
                 if [ "$v" != bad ]; then

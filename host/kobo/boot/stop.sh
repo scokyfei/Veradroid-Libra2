@@ -106,7 +106,7 @@ if [ -n "$STALE" ]; then
     rm -rf "$W/kfb"
     sys_holders_kill
     storage_umount
-    exit 0
+    exit $?
 fi
 
 readahead_restore 2>/dev/null || true
@@ -118,7 +118,8 @@ rm -f "$W/cmdline"
 # Release $SYS and detach loop device BEFORE restarting Nickel/udevadm so USB mass storage can mount cleanly.
 rm -rf "$W/kfb"
 sys_holders_kill
-storage_umount
+storage_rc=0
+storage_umount || storage_rc=$?
 [ -z "$RS" ] && userstore_check stop || true
 sync
 
@@ -127,4 +128,5 @@ if [ -n "$RS" ]; then
 else
     framework_start
 fi
+[ "$storage_rc" = 0 ] || exit "$storage_rc"
 echo stopped

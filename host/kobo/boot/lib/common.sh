@@ -169,12 +169,18 @@ storage_mount() (
         st_recover || return 1
     fi
     if [ -n "$ef" ]; then
-        "$ef" -p "$SYSTEM_IMG" >"$VD/logs/fsck.log" 2>&1; rc=$?
+        rc=0
+        "$ef" -p "$SYSTEM_IMG" >"$VD/logs/fsck.log" 2>&1 || rc=$?
         if [ $rc -ge 4 ]; then
             echo "-- e2fsck -p rc=$rc, retry with -y" >>"$VD/logs/fsck.log"
-            "$ef" -y "$SYSTEM_IMG" >>"$VD/logs/fsck.log" 2>&1; rc=$?
+            rc=0
+            "$ef" -y "$SYSTEM_IMG" >>"$VD/logs/fsck.log" 2>&1 || rc=$?
         fi
         echo "-- $(date) e2fsck rc=$rc" >>"$VD/logs/fsck.log"
+        if [ "$rc" -ge 4 ]; then
+            t "storage: e2fsck failed (rc=$rc); refusing to mount $SYSTEM_IMG"
+            return 1
+        fi
     fi
     loop_mount "$SYSTEM_IMG" "$SYS" || return 1
 )
@@ -213,11 +219,16 @@ storage_umount() {
         awk -v d="$SYS" 'index($2, d "/") == 1 {print length($2), $2}' /proc/mounts | sort -rn | while read _ m; do
             umount -l "$m" 2>/dev/null || true
         done
-        i=$((i + 1)); [ $i -ge 25 ] && { t "storage: $SYS still busy, left mounted"; break; }
+        i=$((i + 1)); [ $i -ge 25 ] && break
         usleep 200000
     done
+    if awk -v m="$SYS" '$2 == m { found = 1 } END { exit !found }' /proc/mounts; then
+        t "storage: $SYS still busy, left mounted"
+        return 1
+    fi
     case "$dev" in /dev/loop*) losetup -d "$dev" 2>/dev/null || true ;; esac
     for l in $(img_loops); do losetup -d "$(loop_dev $l)" 2>/dev/null || true; done
+    return 0
 }
 
 # FBInk discovery (prefer bundled Kobo fbink or KOReader's fbink)

@@ -34,7 +34,7 @@ public class BackupActivity extends Activity {
     private final Handler handler = new Handler();
     private LinearLayout list;
     private PageScrollView sv;
-    private TextView pageNo;
+    private TextView pageNo, requestStatus;
     private Map<String, String> st;
     private volatile boolean busy;
 
@@ -95,6 +95,8 @@ public class BackupActivity extends Activity {
         TextView title = Ui.text(this, "已备份的数据", 30, true);
         title.setPadding(0, dp(8), 0, dp(8));
         page.addView(title);
+        requestStatus = Ui.text(this, "", 18, false);
+        page.addView(requestStatus);
         sv = new PageScrollView(this);
         list = new LinearLayout(this);
         list.setOrientation(LinearLayout.VERTICAL);
@@ -120,7 +122,7 @@ public class BackupActivity extends Activity {
         page.addView(actions);
         sv.setOnPage(new Runnable() { @Override public void run() { pages(); } });
         Blocks.restyle(this, page, title, actions, "Backups");
-        line("正在读取…", 18, false);
+        requestStatus.setVisibility(View.GONE);
     }
 
     private void pages() {
@@ -132,14 +134,20 @@ public class BackupActivity extends Activity {
     private void ask(final String verb, final String arg) {
         if (busy) return;
         busy = true;
-        if (verb != null) { list.removeAllViews(); line("正在删除…", 20, true); }
+        requestStatus.setText(verb == null ? "正在读取…" : "正在删除…");
+        requestStatus.setVisibility(View.VISIBLE);
         new Thread(new Runnable() { @Override public void run() {
-            byte[] r = verb == null ? HostReq.run(BackupActivity.this, "backups", null, null, 30000)
+            final byte[] r = verb == null ? HostReq.run(BackupActivity.this, "backups", null, null, 30000)
                                     : HostReq.run(BackupActivity.this, verb, arg, null, 120000);
             final Map<String, String> m = HostReq.kv(r);
             handler.post(new Runnable() { @Override public void run() {
                 busy = false;
                 if (isFinishing()) return;
+                if (r == null) {
+                    requestStatus.setText(verb == null ? "读取备份超时，请重试。" : "等待删除结果超时，请刷新备份列表。");
+                    return;
+                }
+                requestStatus.setVisibility(View.GONE);
                 if (verb != null) {
                     int n = HostLink.num(m, "deleted", 0);
                     if (n > 0) VeraToast.show(BackupActivity.this, "已删除 " + n + " 份，空出 " + size(HostLink.num(m, "freed_kb", 0)));

@@ -121,16 +121,9 @@ opt_run() {
 }
 
 cmd_listen() {
-    mkdir -p "$X/ctl"
     cmdfifo=$X/ctl/cmd
-    i=0
-    while [ ! -p "$cmdfifo" ] && [ $i -lt 20 ]; do
-        rm -f "$cmdfifo"; mkfifo "$cmdfifo" 2>/dev/null || true; i=$((i + 1))
-        [ -p "$cmdfifo" ] || usleep 100000
-    done
-    [ -p "$cmdfifo" ] || { t "cmd: cannot create $cmdfifo"; return 1; }
-    chmod 666 "$cmdfifo"
-    exec 3<>"$cmdfifo"
+    cmd_fifo_permissions prepare || { t "cmd: cannot secure $cmdfifo"; return 1; }
+    exec 3<>"$cmdfifo" || return 1
     { IFS= read -r _bgtrim_fg < "$X/fg"; } 2>/dev/null || _bgtrim_fg=
     while :; do
         [ -z "${_bgtrim_watch_until:-}${_bgtrim_pending:-}${_bgtrim_child:-}" ] || bgnice_trim_tick
@@ -193,9 +186,22 @@ cmd_listen() {
             esac ;;
         clear)   epd_send FULL ;;
         screenshot)
-            mkdir -p "$SYS/data/media/0/Screenshots"
-            sf="$SYS/data/media/0/Screenshots/screen-$(date +%Y%m%d-%H%M%S).png"
-            epd_send SHOT "$sf" && t "screenshot saved: $sf" ;;
+            stamp=$(date +%Y%m%d-%H%M%S)
+            sf="$SYS/data/media/0/Screenshots/screen-$stamp.png"
+            safe_path_no_symlink "$SYS" "data/media/0/Screenshots/screen-$stamp.png" &&
+                mkdir -p "${sf%/*}" || continue
+            shot="$W/shot-$stamp-$$.png"
+            if epd_send SHOT "$shot"; then
+                i=0
+                while [ ! -s "$shot" ] && [ "$i" -lt 20 ]; do usleep 100000; i=$((i + 1)); done
+                if [ -s "$shot" ] && mv -f "$shot" "$sf"; then
+                    chmod 0644 "$sf"
+                    t "screenshot saved: $sf"
+                else
+                    rm -f "$shot"
+                    t "screenshot failed"
+                fi
+            fi ;;
         fg)      type bgnice_fg_watch >/dev/null 2>&1 && bgnice_fg_watch "$a"
                  type appprof_fg >/dev/null 2>&1 && appprof_fg "$a"
                  type bgnice_tick >/dev/null 2>&1 && bgnice_tick ;;

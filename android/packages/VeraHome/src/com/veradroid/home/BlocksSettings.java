@@ -93,7 +93,7 @@ final class BlocksSettings {
         case BlocksHome.S_DISPLAY_ADV: return cfg + "|" + prefs.getBoolean("flashui", false) + "|" + prefs.getString("system_font_name", "") + "|" + prefs.getBoolean("system_font_all", true);
         case BlocksHome.S_CONTROLS: return cfg;
         case BlocksHome.S_POWER: return cfg + st.get("sleep") + prefs.getBoolean("clock12", false) + "|" + prefs.getInt(Cleaner.LIMIT_KEY, Cleaner.defaultLimit()) + "|" + java.util.Calendar.getInstance().get(java.util.Calendar.DAY_OF_YEAR);
-        case BlocksHome.S_STORAGE: return cfg + "|" + st.get("wifi") + "|" + st.get("lanip") + "|" + st.get("ssh") + "|" + st.get("usbmtp") + "|" + st.get("usbconn") + "|" + Transfer.get(a).running() + "|" + prefs.getInt("xfer_idle", 30) + "|" + AdbWifi.on() + "|" + BlocksHome.storageUsed();
+        case BlocksHome.S_STORAGE: return cfg + "|" + st.get("wifi") + "|" + st.get("lanip") + "|" + st.get("ssh") + "|" + st.get("usbmtp") + "|" + st.get("usbconn") + "|" + st.get("charging") + "|" + Transfer.get(a).running() + "|" + prefs.getInt("xfer_idle", 30) + "|" + AdbWifi.on() + "|" + BlocksHome.storageUsed();
         case BlocksHome.S_UI: return prefs.getString("name", "VeraDroid") + "|" + prefs.getString("quick", "") + "|" + prefs.getString("panelname", "") + "|" + Fonts.weight(a) + "|" + Blocks.caps(a) + "|" + Blocks.anim(a) + "|" + Blocks.on(a);
         case BlocksHome.S_CARDS: return prefs.getString(BlocksCards.KEY, BlocksCards.DEFAULT) + prefs.getString("blk_quick", "") + prefs.getString("wx_city", "") + prefs.getString("blk_readers", "") + a.appsVersion();
         default: return cfg + "|" + prefs.getString("name", "VeraDroid") + "|" + Token.bound(a) + "|" + Token.user(a) + "|" + a.appsVersion()
@@ -487,14 +487,15 @@ final class BlocksSettings {
                     host("USB_MTP=" + (on ? 1 : 0));
                     a.handler().postDelayed(new Runnable() { @Override public void run() { if (h.current() == BlocksHome.S_STORAGE) { h.show(BlocksHome.S_STORAGE); a.changed(); } } }, 900);
                 } })));
-            String mtpMsg = mtpConn
+            boolean mtpActive = mtpOn && mtpRun && mtpConn;
+            boolean cable = mtpConn || "1".equals(st.get("charging"));
+            String mtpMsg = mtpActive
                 ? "已连接电脑：可直接读写 VeraDroid（安卓存储）与 Kobo Onboard，传输中自动防休眠。"
                 : (mtpOn && mtpRun)
                     ? "已就绪：插数据线连电脑即可直接传书、字体或 APK，无需退出系统（Mac 请使用 OpenMTP）。"
-                    : mtpOn
-                        ? "正在准备 USB MTP 服务…"
-                        : "已关闭：插线仅充电。";
-            TextView mtpNote = Ui.text(a, mtpMsg, 13, mtpConn);
+                    : cable ? "USB 已接入，仅充电。"
+                    : mtpOn ? "正在准备 USB MTP 服务…" : "已关闭：插线仅充电。";
+            TextView mtpNote = Ui.text(a, mtpMsg, 13, mtpActive);
             mtpNote.setPadding(dp(12), dp(6), dp(12), dp(10));
             add(u, mtpNote);
         }

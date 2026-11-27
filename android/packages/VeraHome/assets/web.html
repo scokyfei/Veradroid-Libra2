@@ -550,8 +550,10 @@ function loadOv(){api('/api/overview').then(function(j){OV=j;var h=j.hostinfo||{
  var s='';s+=chip(h.frozen==='1'?'warn':'ok','',h.frozen==='1'?'Android 已冻结':'Android 运行中');
  s+=chip(h.fwpaused==='1'?'acc':'','',h.fwpaused==='1'?'Kobo 界面已暂停':'Kobo 界面运行中');
  s+=chip(j.sshRunning?'warn':'','terminal',j.sshRunning?'SSH 运行中':'SSH 关闭');
+ var mtp=st.usbmtp==='1',mtpActive=mtp&&st.usbconn==='1',usbCable=st.usbconn==='1'||st.charging==='1';
+ var usbStatus=mtpActive?'已连电脑':mtp?'就绪':usbCable?'已接入，仅充电':'关';
  if(IS_KOBO){
-  s+=chip(st.usbconn==='1'?'ok':st.usbmtp==='1'?'acc':'','drive',st.usbconn==='1'?'USB MTP 已连电脑':st.usbmtp==='1'?'USB MTP 就绪':'USB MTP 关');
+  s+=chip(mtpActive?'ok':mtp?'acc':'','drive',(usbCable&&!mtp?'USB ':'USB MTP ')+usbStatus);
   if(st.btaudio)s+=chip('ok','bluetooth','蓝牙音频：'+st.btaudio);
   else if(st.bton==='1')s+=chip('acc','bluetooth','蓝牙开');
  }else{
@@ -563,7 +565,7 @@ function loadOv(){api('/api/overview').then(function(j){OV=j;var h=j.hostinfo||{
  var bat=+st.battery;donut($('dBat'),bat,isNaN(bat)?'—':bat+'%',bat<15?'var(--err)':bat<30?'var(--warn)':'var(--ok)');
  var ssid='';(j.wifiList||'').split('\n').forEach(function(l){if(l.charAt(0)==='*')ssid=l.slice(1)});
  var netRows=[['电量',isNaN(bat)?'—':bat+'%'+(st.charging==='1'?'（充电中）':'')],['Wi-Fi',st.wifi==='0'?'关闭':'开启'+(ssid?' · '+ssid:'')],['IP 地址',st.lanip||location.hostname],['前光',st.haslight==='1'?st.light+' / '+st.lightmax:''],['自动休眠',st.hassleeptime==='1'?(st.sleep==='0'?'永不':st.sleep?Math.round(st.sleep/60)+' 分钟':''):'']];
- if(IS_KOBO){netRows.push(['USB MTP',st.usbconn==='1'?'已连接电脑':st.usbmtp==='1'?'已就绪':'已关闭']);netRows.push(['蓝牙',st.btaudio?'已连音频：'+st.btaudio:st.bton==='1'?'已打开':'已关闭'])}
+ if(IS_KOBO){netRows.push([usbCable&&!mtp?'USB':'USB MTP',usbStatus]);netRows.push(['蓝牙',st.btaudio?'已连音频：'+st.btaudio:st.bton==='1'?'已打开':'已关闭'])}
  setHTML('ovNet',kv(netRows));
  var mt=m.MemTotal||0,ma=m.MemAvailable||0,su=(m.SwapTotal||0)-(m.SwapFree||0);donut($('dMem'),pct(mt-ma,mt));
  setHTML('lgMem','<span class="t">已用 '+fmtK(mt-ma)+'</span><span class="sub">共 '+fmtK(mt)+' · 可用 '+fmtK(ma)+'</span>'+(m.SwapTotal?'<span class="sub">交换区 '+fmtK(su)+' / '+fmtK(m.SwapTotal)+'</span>':''));

@@ -30,15 +30,18 @@ static void on_term(int sig)
     stop_flag = 1;
 }
 
-static void bind_one(const char *src, const char *dst)
+static int bind_one(const char *src, const char *dst)
 {
-    mkdir(dst, 0755);
-    if (mount(src, dst, NULL, MS_BIND | MS_REC, NULL) != 0) {
-        if (mount(src, dst, NULL, MS_BIND, NULL) != 0) {
-            fprintf(stderr, "kobo-sdcard: mount --bind %s -> %s failed: %s\n",
-                    src, dst, strerror(errno));
-        }
+    if (mkdir(dst, 0755) != 0 && errno != EEXIST) {
+        fprintf(stderr, "kobo-sdcard: mkdir %s failed: %s\n", dst, strerror(errno));
+        return -1;
     }
+    if (mount(src, dst, NULL, MS_BIND | MS_REC, NULL) == 0 ||
+        mount(src, dst, NULL, MS_BIND, NULL) == 0)
+        return 0;
+    fprintf(stderr, "kobo-sdcard: mount --bind %s -> %s failed: %s\n",
+            src, dst, strerror(errno));
+    return -1;
 }
 
 int main(int argc, char **argv)
@@ -63,11 +66,19 @@ int main(int argc, char **argv)
     mkdir(sub0, 0777);
     chmod(sub0, 0777);
 
-    const char *views[3] = { "default", "read", "write" };
+    /* vold polls the default view for readiness. Mount it only after both others. */
+    const char *views[3] = { "read", "write", "default" };
+    char dst[3][256];
     for (int i = 0; i < 3; i++) {
-        char dst[256];
-        snprintf(dst, sizeof(dst), "/mnt/runtime/%s/%s", views[i], label);
-        bind_one(src, dst);
+        int len = snprintf(dst[i], sizeof(dst[i]), "/mnt/runtime/%s/%s", views[i], label);
+        if (len < 0 || (size_t)len >= sizeof(dst[i]) || bind_one(src, dst[i]) != 0) {
+            while (i > 0) {
+                --i;
+                if (umount2(dst[i], MNT_DETACH) != 0)
+                    fprintf(stderr, "kobo-sdcard: unmount %s failed: %s\n", dst[i], strerror(errno));
+            }
+            return 1;
+        }
     }
 
     signal(SIGTERM, on_term);

@@ -104,6 +104,9 @@ final class Transfer {
     final Context ctx;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService pool = Executors.newFixedThreadPool(16);
+    private static final long HEADER_TIMEOUT_MS = 10000;
+    private static final long SPACE_RESERVE = 64L << 20;
+    private static final Object PUBLISH_LOCK = new Object();
     private final java.util.concurrent.Semaphore connLimit = new java.util.concurrent.Semaphore(16);
     private final SecureRandom rnd = new SecureRandom();
     private volatile ServerSocket server;
@@ -117,7 +120,8 @@ final class Transfer {
     private String csrf = "";      // 每个会话一个：所有 POST 都要在 X-VD-Token 头里带上（别的网站拿不到它，没法替你点删除）
     private WebAdmin admin;
     private long idleMs = 30 * 60 * 1000L;
-    private long lastUse, lastPoke;
+    private volatile long lastUse;
+    private long lastPoke;
     private int failures;
     private int totalFailures;
     private long lockedUntil;
@@ -289,6 +293,7 @@ final class Transfer {
                 if (!running || server != ss || ss.isClosed()) break;
                 continue;
             }
+            final long deadline = android.os.SystemClock.elapsedRealtime() + HEADER_TIMEOUT_MS;
             if (!running || server != ss) {
                 closeSocket(s);
                 break;
@@ -306,7 +311,7 @@ final class Transfer {
             }
             try {
                 pool.execute(new Runnable() { @Override public void run() {
-                    try { handle(s); } finally {
+                    try { handle(s, deadline); } finally {
                         socks.remove(s);
                         closeSocket(s);
                         connLimit.release();
@@ -329,34 +334,38 @@ final class Transfer {
         long length = -1;
     }
 
-    private void handle(Socket s) {
+    private void handle(Socket s, long deadline) {
         try {
-            s.setSoTimeout(60000);
             InputStream in = new BufferedInputStream(s.getInputStream(), 65536);
             OutputStream out = s.getOutputStream();
-            Req r = readHead(in);
+            Req r = readHead(s, in, deadline);
             if (r == null) return;
+            s.setSoTimeout(60000);
             r.ip = s.getInetAddress().getHostAddress();
-            lastUse = System.currentTimeMillis();
-            if (lastUse - lastPoke > 20000) { lastPoke = lastUse; HostLink.cmd("poke"); }   // somebody is using it: keep the Kobo from going to sleep
             route(r, in, out);
             out.flush();
+        } catch (java.net.SocketTimeoutException ignored) {
+            // Close stalled connections.
         } catch (Throwable e) {
             android.util.Log.e("Transfer", "request failed", e);
         }
     }
 
-    private Req readHead(InputStream in) throws IOException {
+    private Req readHead(Socket socket, InputStream in, long deadline) throws IOException {
         ByteArrayOutputStream bo = new ByteArrayOutputStream();
         int state = 0, c;
-        while ((c = in.read()) >= 0) {
+        while (true) {
+            long remaining = deadline - android.os.SystemClock.elapsedRealtime();
+            if (remaining <= 0) return null;
+            if (in.available() == 0 || bo.size() == 0) socket.setSoTimeout((int) remaining);
+            c = in.read();
+            if (c < 0 || android.os.SystemClock.elapsedRealtime() >= deadline) return null;
             bo.write(c);
             if (bo.size() > 32768) return null;
             if (c == '\r' && (state == 0 || state == 2)) state++;
             else if (c == '\n' && (state == 1 || state == 3)) { state++; if (state == 4) break; }
             else state = 0;
         }
-        if (c < 0) return null;
         String[] lines = bo.toString("UTF-8").split("\r\n");
         String[] first = lines[0].split(" ");
         if (first.length < 2) return null;
@@ -402,6 +411,14 @@ final class Transfer {
         JSONObject o = new JSONObject();
         try { for (int i = 0; i + 1 < kv.length; i += 2) o.put((String) kv[i], kv[i + 1]); } catch (Exception ignored) { }
         return o;
+    }
+
+    private synchronized void authenticatedUse() {
+        lastUse = System.currentTimeMillis();
+        if (lastUse - lastPoke > 20000) {
+            lastPoke = lastUse;
+            HostLink.cmd("poke");
+        }
     }
 
     private boolean authed(Req r) {
@@ -457,8 +474,10 @@ final class Transfer {
             if (given.startsWith("pin=")) given = given.substring(4);
             int verdict = checkPin(given);
             if (verdict == 2) json(out, 429, obj("ok", false, "msg", lockWaitMsg()));
-            else if (verdict == 0) send(out, 200, "application/json", "{\"ok\":true}".getBytes("UTF-8"), "Set-Cookie: vdt=" + session + "; Path=/; HttpOnly; SameSite=Strict\r\n");
-            else json(out, 401, obj("ok", false, "msg", "PIN 不对"));
+            else if (verdict == 0) {
+                authenticatedUse();
+                send(out, 200, "application/json", "{\"ok\":true}".getBytes("UTF-8"), "Set-Cookie: vdt=" + session + "; Path=/; HttpOnly; SameSite=Strict\r\n");
+            } else json(out, 401, obj("ok", false, "msg", "PIN 不对"));
             return;
         }
         if (!authed(r)) { json(out, 401, obj("ok", false, "login", true)); return; }
@@ -468,6 +487,7 @@ final class Transfer {
             String tok = r.h.get("x-vd-token");
             if (tok == null || !constEq(tok, csrf)) { json(out, 403, obj("ok", false, "msg", "页面已过期，请刷新", "csrf", true)); return; }
         }
+        authenticatedUse();
         if (admin != null && admin.handle(r, in, out)) return;
 
         if (r.path.equals("/api/state")) { json(out, 200, state()); return; }
@@ -665,19 +685,47 @@ final class Transfer {
         return n;
     }
 
-    static File uniqueFile(File dir, String name) {
-        dir.mkdirs();
+    private static String publishName(String name) {
         String cn = cleanName(name);
         while (cn.endsWith(".") || cn.endsWith(" ")) cn = cn.substring(0, cn.length() - 1);
         if (cn.isEmpty()) cn = "file";
-        if (isScript(cn) || WebAdmin.isProtected(cn)) cn = (cn.startsWith(".") ? "file" + cn : cn) + ".blocked";   // 链接下载等其他入口也不能落成可执行的书库脚本 / SSH 公钥文件
-        File f = new File(dir, cn);
-        if (!f.exists()) return f;
-        String base = f.getName(), ext = "";
-        int dot = base.lastIndexOf('.');
-        if (dot > 0) { ext = base.substring(dot); base = base.substring(0, dot); }
-        for (int i = 1; i < 1000; i++) { File g = new File(dir, base + " (" + i + ")" + ext); if (!g.exists()) return g; }
-        return new File(dir, base + "-" + System.currentTimeMillis() + ext);
+        if (isScript(cn) || WebAdmin.isProtected(cn)) cn += ".blocked";
+        return cn;
+    }
+
+    static File transferTemp(File dir) throws IOException {
+        if (!dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory())
+            throw new IOException("不能创建目录：" + dir);
+        File temp = new File(dir, ".vdpart-" + java.util.UUID.randomUUID() + ".tmp");
+        try {
+            android.system.Os.close(android.system.Os.open(temp.getPath(),
+                android.system.OsConstants.O_WRONLY | android.system.OsConstants.O_CREAT |
+                android.system.OsConstants.O_EXCL | android.system.OsConstants.O_NOFOLLOW, 0600));
+            return temp;
+        } catch (android.system.ErrnoException e) {
+            throw new IOException(e.getMessage(), e);
+        }
+    }
+
+    /** Reserve the name exclusively, including on case-insensitive Kobo storage. */
+    static File publish(File staged, File dir, String name) throws IOException {
+        String cn = publishName(name);
+        int dot = cn.lastIndexOf('.');
+        String base = dot > 0 ? cn.substring(0, dot) : cn;
+        String ext = dot > 0 ? cn.substring(dot) : "";
+        synchronized (PUBLISH_LOCK) {
+            for (int i = 0; i < 10000; i++) {
+                File dest = new File(dir, i == 0 ? cn : base + " (" + i + ")" + ext);
+                if (!dest.createNewFile()) continue;
+                if (staged.renameTo(dest)) {
+                    dest.setReadable(true, false);
+                    return dest;
+                }
+                dest.delete();
+                throw new IOException("保存失败：" + dest.getName());
+            }
+        }
+        throw new IOException("同名文件太多：" + cn);
     }
 
     private static boolean isApk(String name) { return name.toLowerCase(Locale.US).endsWith(".apk"); }
@@ -863,63 +911,68 @@ final class Transfer {
             }
             Task t = newTask("upload", part.filename);
             // 主题文件（壁纸 / 图标 / statusbar.json / .zip 主题包）先放到暂存目录，再交给 Theme 导入
-            File dest = uniqueFile(folder != null ? folder : "theme".equals(to) ? tmpDir() : targetDir(part.filename, to), part.filename);
+            File dir = folder != null ? folder : "theme".equals(to) ? tmpDir() : targetDir(part.filename, to);
+            String resultName = publishName(part.filename);
             t.total = -1;
-            // 放进文件夹的先写成隐藏的临时文件、写完再改名：桌面按目录修改时间发现新图片，不能让它读到半个文件
-            final File part0 = folder != null ? new File(folder, ".vdpart-" + t.id + "-" + System.currentTimeMillis()) : dest;
+            File part0 = null;
             FileOutputStream fo;
-            File lib = null;      // 加密的 Kobo 书库：先收进自己的私有目录，再请宿主（root，有密钥）代写（webadmin.sh libput）
             String libId = null;
             try {
+                part0 = transferTemp(dir);
                 fo = new FileOutputStream(part0);
             } catch (IOException e) {
-                part0.delete();   // 有的错误（比如加密的书库）是文件已经建出来了才失败
+                if (part0 != null) part0.delete();
                 String m = String.valueOf(e.getMessage());
-                if (m.contains("Required key not available") && isKindleRoot(dest.getParentFile())) {
-                    byte[] rb = new byte[16]; rnd.nextBytes(rb); libId = HostReq.hex(rb);
+                if (m.contains("Required key not available") && isKindleRoot(dir)) {
+                    byte[] rb = new byte[16];
+                    rnd.nextBytes(rb);
+                    libId = HostReq.hex(rb);
                     File ld = new File(ctx.getFilesDir(), "libput");
                     ld.mkdirs();
                     try { android.system.Os.chmod(ld.getPath(), 0700); } catch (Throwable ignored) { }
-                    lib = new File(ld, libId + ".part");
-                    fo = new FileOutputStream(lib);
+                    part0 = new File(ld, libId + ".part");
+                    fo = new FileOutputStream(part0);
                 } else {
-                // 5.20 的 Scribe 等机型上 Kobo 书库是 fscrypt 加密的，密钥只在 root 的钥匙串里：Android 的应用写不进去
-                t.state = "error"; t.msg = m.contains("Required key not available") ? "这台 Kobo 的书库是加密的，这个文件夹写不进去（书请放到书库最外层，或用数据线拷）" : "不能写入：" + m;
-                // 跳过这一个、接着收后面的：以前直接答复并关连接，请求体剩下的没读，浏览器看到的是连接被重置，前面传好的结果也没了
-                mp.skip();
-                allOk = false;
-                results.put(obj("ok", !"error".equals(t.state), "name", part.filename, "task", t.id, "state", t.state, "msg", t.msg));
-                continue;
+                    t.state = "error";
+                    t.msg = m.contains("Required key not available")
+                        ? "这台 Kobo 的书库是加密的，这个文件夹写不进去（书请放到书库最外层，或用数据线拷）"
+                        : "不能写入：" + m;
+                    mp.skip();
+                    allOk = false;
+                    results.put(obj("ok", false, "name", part.filename, "task", t.id, "state", t.state, "msg", t.msg));
+                    continue;
                 }
             }
-            try {
-                long n = mp.copyTo(fo, t);
-                t.done = n;
+            try (FileOutputStream destStream = fo) {
+                t.done = mp.copyTo(destStream, t);
             } catch (IOException e) {
-                try { fo.close(); } catch (Exception ignored) { }
                 part0.delete();
-                if (lib != null) lib.delete();
                 t.state = "error"; t.msg = "上传中断";
-                results.put(obj("ok", !"error".equals(t.state), "name", part.filename, "task", t.id, "state", t.state, "msg", t.msg));
+                results.put(obj("ok", false, "name", part.filename, "task", t.id, "state", t.state, "msg", t.msg));
                 json(out, 200, obj("ok", false, "msg", t.msg, "results", results));
                 return;
             }
-            fo.close();
-            String resultName = dest.getName();
-            if (lib != null) {
-                java.util.Map<String, String> kv = HostReq.kv(HostReq.run(ctx, "libput", libId, dest.getName(), 600000));
-                lib.delete();
-                if ("1".equals(kv.get("ok"))) { received++; t.state = "done"; t.msg = "已由宿主写进加密的 Kobo 书库：" + kv.get("name"); }
-                else { t.state = "error"; t.msg = "写进加密的 Kobo 书库失败（" + (kv.isEmpty() ? "宿主没有回应" : kv.get("error")) + "）"; }
-                if (kv.containsKey("name")) resultName = kv.get("name");
-            } else if (part0 != dest && !part0.renameTo(dest)) {
-                part0.delete(); t.state = "error"; t.msg = "保存失败";
-            } else if ("theme".equals(to)) {
-                received++;
-                t.msg = Theme.importFile(dest);
-                t.state = t.msg.startsWith("导入失败") || t.msg.startsWith("不认识") || t.msg.contains("没有可用") ? "error" : "done";
-            } else if (folder != null) { received++; dest.setReadable(true, false); t.state = "done"; t.msg = "已保存到 " + dest.getName(); }
-            else afterFile(dest, t);
+            try {
+                if (libId != null) {
+                    java.util.Map<String, String> kv = HostReq.kv(HostReq.run(ctx, "libput", libId, resultName, 600000));
+                    if ("1".equals(kv.get("ok"))) { received++; t.state = "done"; t.msg = "已由宿主写进加密的 Kobo 书库：" + kv.get("name"); }
+                    else { t.state = "error"; t.msg = "写进加密的 Kobo 书库失败（" + (kv.isEmpty() ? "宿主没有回应" : kv.get("error")) + "）"; }
+                    if (kv.containsKey("name")) resultName = kv.get("name");
+                } else {
+                    File dest = publish(part0, dir, part.filename);
+                    resultName = dest.getName();
+                    if ("theme".equals(to)) {
+                        received++;
+                        t.msg = Theme.importFile(dest);
+                        t.state = t.msg.startsWith("导入失败") || t.msg.startsWith("不认识") || t.msg.contains("没有可用") ? "error" : "done";
+                    } else if (folder != null) { received++; t.state = "done"; t.msg = "已保存到 " + resultName; }
+                    else afterFile(dest, t);
+                }
+            } catch (IOException e) {
+                t.state = "error"; t.msg = e.getMessage();
+            } finally {
+                part0.delete();
+            }
             boolean ok = !"error".equals(t.state);
             allOk &= ok;
             results.put(obj("ok", ok, "name", resultName, "task", t.id, "state", t.state, "msg", t.msg));
@@ -1059,40 +1112,41 @@ final class Transfer {
     }
 
     /** A download lands in TMP first; move it to the target folder (fonts -> Fonts, books -> Books/Kindle, apk stays and is installed). */
-    private void finishDownload(File f, String to, Task t) {
+    private void finishDownload(File f, String to, Task t) throws IOException {
         t.name = f.getName();
-        if (!isApk(f.getName())) {
-            File dir = targetDir(f.getName(), to);
-            long need = f.length() + 64L * 1024 * 1024;
-            if (dir.getUsableSpace() < need) {
-                f.delete();
-                t.state = "error"; t.msg = "空间不够：剩余 " + (dir.getUsableSpace() >> 20) + " MB（至少要留 64 MB）";
-                return;
-            }
-            File dest = uniqueFile(dir, f.getName());
-            if (!f.renameTo(dest)) {
-                File tmp = new File(dir, ".vdcp-" + t.id + "-" + (System.currentTimeMillis() & 0xfffffL));
-                InputStream i = null;
-                FileOutputStream o = null;
-                try {
-                    i = new java.io.FileInputStream(f);
-                    o = new FileOutputStream(tmp);
-                    byte[] b = new byte[65536]; int n;
-                    while ((n = i.read(b)) > 0) o.write(b, 0, n);
-                    o.getFD().sync();
-                    o.close(); o = null;
-                    i.close(); i = null;
-                    if (!tmp.renameTo(dest)) throw new IOException("rename failed");
-                    f.delete();
-                } catch (IOException e) {
-                    if (i != null) try { i.close(); } catch (Throwable ignored) { }
-                    if (o != null) try { o.close(); } catch (Throwable ignored) { }
-                    tmp.delete();
-                    t.state = "error"; t.msg = "保存失败"; return;
-                }
-            }
-            f = dest;
+        if (isApk(f.getName())) {
+            afterFile(f, t);
+            return;
         }
-        afterFile(f, t);
+        File dir = targetDir(f.getName(), to);
+        File copy = null;
+        try {
+            if (!dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory())
+                throw new IOException("不能创建目录：" + dir);
+            File dest;
+            try {
+                dest = publish(f, dir, f.getName());
+            } catch (IOException moveError) {
+                // Kobo Onboard and Android storage may be different filesystems.
+                if (f.length() > dir.getUsableSpace() - SPACE_RESERVE)
+                    throw new IOException("空间不够（至少要留 64 MB）");
+                copy = transferTemp(dir);
+                try (InputStream in = new java.io.FileInputStream(f); FileOutputStream out = new FileOutputStream(copy)) {
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        if (n > dir.getUsableSpace() - SPACE_RESERVE)
+                            throw new IOException("空间不够（至少要留 64 MB）");
+                        out.write(buf, 0, n);
+                    }
+                }
+                dest = publish(copy, dir, f.getName());
+            }
+            t.name = dest.getName();
+            afterFile(dest, t);
+        } finally {
+            if (copy != null) copy.delete();
+            f.delete();
+        }
     }
 }

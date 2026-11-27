@@ -3,14 +3,22 @@
 # Offline maintenance script (run when VeraDroid is stopped, or live into staging dir):
 # Rebuilds /system/framework/arm/boot*.{art,oat} and /system/framework/oat/arm/services.odex
 # without ART 7.0's forced debuggable flag (--non-debuggable, cortex-a9) into
-# $SYS/data/local/tmp/boot-nodebug/ so framework methods can be inlined across calls.
+# $SYS/veradroid/boot-nodebug/ so framework methods can be inlined across calls.
 # container.sh automatically bind-mounts the rebuilt files on the next VeraDroid start.
 set -eu
 
 VD=${VD:-$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)}
 SYS=$VD/sys
-OUT=$SYS/data/local/tmp/boot-nodebug
-OUT_NEW=$SYS/data/local/tmp/boot-nodebug.new
+PARENT=$SYS/veradroid
+OUT=$PARENT/boot-nodebug
+
+secure_dir() {
+    [ -d "$1" ] && [ ! -L "$1" ] || return 1
+    case "$(stat -c '%u:%a' "$1" 2>/dev/null)" in
+        0:*[0145][0145]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
 
 JARS="core-oj core-libart conscrypt okhttp core-junit bouncycastle ext framework telephony-common voip-common ims-common apache-xml org.apache.http.legacy.boot"
 
@@ -29,8 +37,20 @@ for j in $JARS; do
     [ -f "$R/system/framework/$j.jar" ] || { echo "compile-boot-nodebug: missing $j.jar" >&2; exit 3; }
 done
 
-rm -rf "$OUT_NEW"
-mkdir -p "$OUT_NEW"
+umask 022
+if [ ! -e "$PARENT" ] && [ ! -L "$PARENT" ]; then mkdir -m 0755 "$PARENT"; fi
+secure_dir "$PARENT" || { echo "compile-boot-nodebug: unsafe $PARENT" >&2; exit 3; }
+if [ -e "$OUT" ] || [ -L "$OUT" ]; then
+    secure_dir "$OUT" || { echo "compile-boot-nodebug: unsafe $OUT" >&2; exit 3; }
+fi
+OUT_NEW=$(mktemp -d "$PARENT/boot-nodebug.new.XXXXXX")
+trap 'rm -rf "$OUT_NEW"' EXIT
+trap 'exit 1' HUP INT TERM
+secure_dir "$OUT_NEW"
+
+# Pass the root-owned staging directory into the chroot through an inherited fd.
+exec 8<"$OUT_NEW"
+DEX_OUT=/proc/self/fd/8
 
 # Extract dex2oat command-line base address from existing boot.oat (default 0x30000000 on VeraDroid)
 BASE_ADDR=$(dd if="$R/system/framework/arm/boot.oat" bs=8192 count=1 2>/dev/null | tr '\0' '\n' | grep -a '^--base=' | head -n 1 || true)
@@ -67,14 +87,14 @@ sh "$VD/boot/ashell.sh" "nice -n 10 /system/bin/dex2oat \
     --runtime-arg -Xms64m --runtime-arg -Xmx64m \
     $PRELOAD_ARG $COMPILED_ARG \
     $DEX_ARGS $LOC_ARGS \
-    --oat-file=/data/local/tmp/boot-nodebug.new/boot.oat \
+    --oat-file=$DEX_OUT/boot.oat \
     --oat-location=/system/framework/arm/boot.oat \
-    --image=/data/local/tmp/boot-nodebug.new/boot.art \
+    --image=$DEX_OUT/boot.art \
     $BASE_ADDR --instruction-set=arm --instruction-set-variant=cortex-a9 \
     --android-root=/system --include-patch-information \
     --runtime-arg -Xnorelocate --no-generate-debug-info \
     --multi-image --no-inline-from=core-oj.jar --compile-pic \
-    --compiler-filter=speed --swap-file=/data/local/tmp/boot-nodebug.new/dex2oat.swap -j1"
+    --compiler-filter=speed --swap-file=$DEX_OUT/dex2oat.swap -j1"
 
 rm -f "$OUT_NEW/dex2oat.swap"
 [ -s "$OUT_NEW/boot.oat" ] && [ -s "$OUT_NEW/boot.art" ] || { echo "compile-boot-nodebug: boot.oat build failed" >&2; exit 4; }
@@ -84,17 +104,18 @@ for sj in services wifi-service; do
         echo "compile-boot-nodebug: compiling $sj.odex against new boot.art ..."
         sh "$VD/boot/ashell.sh" "nice -n 10 /system/bin/dex2oat \
             --runtime-arg -Xms32m --runtime-arg -Xmx64m \
-            --boot-image=/data/local/tmp/boot-nodebug.new/boot.art \
+            --boot-image=$DEX_OUT/boot.art \
             --dex-file=$SRC_DIR/$sj.jar --dex-location=/system/framework/$sj.jar \
-            --oat-file=/data/local/tmp/boot-nodebug.new/$sj.odex \
+            --oat-file=$DEX_OUT/$sj.odex \
             --instruction-set=arm --instruction-set-variant=cortex-a9 \
             --android-root=/system --no-generate-debug-info \
-            --compiler-filter=speed --swap-file=/data/local/tmp/boot-nodebug.new/dex2oat.swap -j1"
+            --compiler-filter=speed --swap-file=$DEX_OUT/dex2oat.swap -j1"
         rm -f "$OUT_NEW/dex2oat.swap"
     fi
 done
 
 chmod 644 "$OUT_NEW"/boot*.art "$OUT_NEW"/boot*.oat "$OUT_NEW"/*.odex 2>/dev/null || true
+chmod 0755 "$OUT_NEW"
 rm -rf "$OUT"
 mv "$OUT_NEW" "$OUT"
 echo "compile-boot-nodebug: ready in $OUT (will be bind-mounted on next VeraDroid restart)"

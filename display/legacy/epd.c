@@ -214,6 +214,8 @@ static struct shared_frame pin_frame(const uint8_t *shm, uint32_t fmt, int page)
             frame = (struct shared_frame){ page_at(shm, page, (size_t)LW * LH * 4), VD_Y8_FMT_RGBX, 0, page };
             return frame;
         }
+        const size_t slot_bytes = ((size_t)LW * LH + 4095) & ~(size_t)4095;
+        if (__atomic_load_n(&y8_hdr->slot_bytes, __ATOMIC_RELAXED) != slot_bytes) break;
         uint32_t seq = __atomic_load_n(&y8_hdr->commit_seq, __ATOMIC_ACQUIRE);
         uint32_t slot = __atomic_load_n(&y8_hdr->commit_slot, __ATOMIC_RELAXED);
         if (!seq || slot >= 2) continue;
@@ -224,7 +226,7 @@ static struct shared_frame pin_frame(const uint8_t *shm, uint32_t fmt, int page)
             slot == __atomic_load_n(&y8_hdr->commit_slot, __ATOMIC_RELAXED) &&
             shared_format() == VD_Y8_FMT_Y8) {
             const uint8_t *pixels = (const uint8_t *)y8_hdr + VD_Y8_HEADER_BYTES +
-                                    (size_t)slot * y8_hdr->slot_bytes;
+                                    (size_t)slot * slot_bytes;
             return (struct shared_frame){ pixels, VD_Y8_FMT_Y8, seq, (int)slot };
         }
         __atomic_store_n(&y8_hdr->reader_slot, VD_Y8_SLOT_NONE, __ATOMIC_RELEASE);
@@ -2445,6 +2447,69 @@ static void verify_page(const uint8_t *shm)
     free(t);
 }
 
+#ifdef FBINK_FOR_KOBO
+static int framebuffer_permissions(int fd)
+{
+    struct stat st;
+    if (fstat(fd, &st) != 0) return 0;
+    if (st.st_uid != 0 || !S_ISREG(st.st_mode)) { errno = EPERM; return 0; }
+    return fchown(fd, 0, 1003) == 0 && fchmod(fd, 0664) == 0;
+}
+
+/* Publish only complete PNGs. Keep the legacy web reply path inside the
+ * root-owned request directory, and never follow or overwrite the output. */
+static int save_shot(const char *path, const uint8_t *pixels, int channels)
+{
+    static const char prefix[] = "/tmp/veradroid/";
+    if (strncmp(path, prefix, sizeof(prefix) - 1) != 0) return 0;
+    const char *name = path + sizeof(prefix) - 1;
+    int web = strncmp(name, "kfb/wa/", 7) == 0;
+    if (web) {
+        name += 7;
+        if (strspn(name, "0123456789abcdef") != 32 || strcmp(name + 32, ".tmp")) return 0;
+    } else {
+        size_t n = strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.");
+        if (n < 5 || name[n] || name[0] == '.' || strstr(name, "..") || strcmp(name + n - 4, ".png"))
+            return 0;
+    }
+
+    int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
+    int dir = open("/tmp/veradroid", flags);
+    if (dir < 0) return 0;
+    struct stat st;
+    int ok = 0;
+    if (fstat(dir, &st) != 0 || st.st_uid != 0 || (st.st_mode & 0022)) goto done;
+    if (web) {
+        int kfb = openat(dir, "kfb", flags);
+        if (kfb < 0) goto done;
+        int wa = openat(kfb, "wa", flags);
+        close(kfb);
+        if (wa < 0) goto done;
+        close(dir);
+        dir = wa;
+        if (fstat(dir, &st) != 0 || st.st_uid != 0 || (st.st_mode & 0022)) goto done;
+    }
+    char tmp[] = "/tmp/veradroid/.shot-XXXXXX";
+    int fd = mkstemp(tmp);
+    if (fd < 0) goto done;
+    FILE *stream = fdopen(fd, "wb");
+    if (stream) {
+        int len = 0;
+        unsigned char *png = stbi_write_png_to_mem(pixels, LW * channels, LW, LH, channels, &len);
+        int written = png && len > 0 && fwrite(png, 1, (size_t)len, stream) == (size_t)len;
+        STBIW_FREE(png);
+        if (fclose(stream) == 0 && written)
+            ok = linkat(AT_FDCWD, tmp, dir, name, 0) == 0;
+    } else close(fd);
+    unlink(tmp);
+done:
+    close(dir);
+    return ok;
+}
+#else
+static int framebuffer_permissions(int fd) { return fchmod(fd, 0666) == 0; }
+#endif
+
 static size_t init_y8(const char *shm, int sfd)
 {
     char path[600], off[600];
@@ -2457,17 +2522,18 @@ static size_t init_y8(const char *shm, int sfd)
     int rc;
     do { rc = flock(sfd, LOCK_EX); } while (rc < 0 && errno == EINTR);
     if (rc < 0) return 0;
-    y8_fd = open(path, O_RDWR | O_CLOEXEC | (enabled ? O_CREAT : 0), 0666);
+    y8_fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW | (enabled ? O_CREAT : 0), 0660);
     size_t bytes = 0;
     if (y8_fd >= 0) {
         struct flock lock = { .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_len = 1 };
         do { rc = fcntl(y8_fd, F_SETLKW, &lock); } while (rc < 0 && errno == EINTR);
-        if (rc == 0 && enabled) {
+        int ready = rc == 0 && framebuffer_permissions(y8_fd);
+        if (ready && enabled) {
             size_t slot_bytes = ((size_t)LW * LH + 4095) & ~(size_t)4095;
             bytes = VD_Y8_HEADER_BYTES + 2 * slot_bytes;
             struct stat st;
             int same_size = fstat(y8_fd, &st) == 0 && st.st_size == (off_t)bytes;
-            if ((same_size || ftruncate(y8_fd, (off_t)bytes) == 0) && fchmod(y8_fd, 0666) == 0) {
+            if (same_size || ftruncate(y8_fd, (off_t)bytes) == 0) {
                 void *map = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, y8_fd, 0);
                 if (map != MAP_FAILED) {
                     y8_hdr = map;
@@ -2494,7 +2560,7 @@ static size_t init_y8(const char *shm, int sfd)
         if (!y8_hdr) {
             /* Keep the inode for an HWC that already mapped it across a restart. */
             uint32_t disabled = 0;
-            if (rc == 0 && pwrite(y8_fd, &disabled, sizeof(disabled), 0) != sizeof(disabled))
+            if (ready && pwrite(y8_fd, &disabled, sizeof(disabled), 0) != sizeof(disabled))
                 perror("epd: disable fb-y8");
             close(y8_fd);
             y8_fd = -1;
@@ -2526,9 +2592,9 @@ static int punch_rgbx(int sfd)
 
 static int cmd_run(const char *shm, const char *fifo, const char *ctl)
 {
-    int sfd = open(shm, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+    int sfd = open(shm, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0660);
     if (sfd < 0) { perror("epd: open shm"); return 1; }
-    fchmod(sfd, 0666);
+    if (!framebuffer_permissions(sfd)) { perror("epd: shm permissions"); close(sfd); return 1; }
     if (ftruncate(sfd, (off_t)W * H * 4 * 2) < 0) perror("epd: ftruncate shm");
     cur_y8 = malloc((size_t)W * H);
     prev_y8 = malloc((size_t)W * H);
@@ -2838,7 +2904,11 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
             int x, y, w, h;
             unsigned slot, yseq;
             char m = 'A';
-            if (!strcmp(line, "QUIT")) quit = 1;
+            if (!strcmp(line, "QUIT")) {
+#ifndef FBINK_FOR_KOBO
+                quit = 1;
+#endif
+            }
             else if (!strcmp(line, "REDRAW")) redraw = 1;
             else if (!strcmp(line, "FULL")) full = 1;
             else if (!strcmp(line, "VERIFY")) verify_page(fbmem);
@@ -2851,13 +2921,13 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                     const uint8_t *src = frame.pixels;
                     int ok = 0;
                     if (src && frame.fmt == VD_Y8_FMT_Y8) {
-                        ok = stbi_write_png(sp, LW, LH, 1, src, LW);
+                        ok = save_shot(sp, src, 1);
                     } else if (src) {
                         size_t npx = (size_t)LW * LH;
                         uint8_t *rgb = malloc(npx * 3);
                         if (rgb) {
                             for (size_t i = 0; i < npx; i++) memcpy(rgb + i * 3, src + i * 4, 3);
-                            ok = stbi_write_png(sp, LW, LH, 3, rgb, LW * 3);
+                            ok = save_shot(sp, rgb, 3);
                             free(rgb);
                         }
                     }

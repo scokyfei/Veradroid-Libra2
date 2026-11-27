@@ -235,9 +235,14 @@ EOF
     find "$root" \( -name '.DS_Store' -o -name '._*' -o -name '*.idsig' \) -delete
     (
         cd "$vd"
-        find . -type f ! -name 'SHA256SUMS' | sed 's|^\./||' | sort | while IFS= read -r rel; do
-            shasum -a 256 "$rel"
-        done > SHA256SUMS
+        # The install payload includes manifest.json. Only the checksum file
+        # itself is excluded; README-INSTALL.txt lives outside this payload.
+        find . -type f ! -path './SHA256SUMS' > "$root/payload.paths"
+        LC_ALL=C sort "$root/payload.paths" > "$root/payload.sorted"
+        while IFS= read -r rel; do
+            shasum -a 256 "${rel#./}" || exit 1
+        done < "$root/payload.sorted" > SHA256SUMS
+        rm -f "$root/payload.paths" "$root/payload.sorted"
     )
 }
 

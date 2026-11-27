@@ -153,29 +153,116 @@ fail() {
 mkdir -p "$VD/logs" 2>/dev/null || true
 lg "starting offline update: $BN ($CURVER -> $NEWVER)"
 command -v unzip >/dev/null 2>&1 || fail "系统缺少 unzip 命令"
-have_sha256=0
-if command -v sha256sum >/dev/null 2>&1; then
-    have_sha256=1
-    if [ -f "$ZIP.sha256" ]; then
-        want=$(awk 'NF {print $1; exit}' "$ZIP.sha256")
-        got=$(sha256sum "$ZIP") || fail "无法读取压缩包以校验 SHA-256"
-        [ "${got%% *}" = "$want" ] || fail "压缩包 SHA-256 校验失败"
-    fi
+command -v sha256sum >/dev/null 2>&1 || fail "系统缺少 sha256sum 命令"
+if [ -f "$ZIP.sha256" ]; then
+    want=$(awk 'NF {print $1; exit}' "$ZIP.sha256")
+    got=$(sha256sum "$ZIP") || fail "无法读取压缩包以校验 SHA-256"
+    [ "${got%% *}" = "$want" ] || fail "压缩包 SHA-256 校验失败"
 fi
-# Kobo BusyBox unzip does not support -t; verify central directory via -lq (extraction checks CRC32 + SHA256SUMS below)
-unzip -lq "$ZIP" >/dev/null 2>&1 || fail "压缩包损坏或下载不完整"
+
+# BusyBox unzip -l strips unsafe prefixes before printing names. Check the raw
+# ZIP32 directory and the local names BusyBox extracts. Releases are single-disk
+# ZIPs produced by zip -X, with stored/deflated entries and no extra fields
+# that could override the paths or sizes validated here.
+zip_paths_safe() (
+    export LC_ALL=C
+    size=$(stat -c %s "$ZIP") || return 1
+    end=$(tail -c 22 "$ZIP" | od -An -v -tu1 | awk '
+        { for (i = 1; i <= NF; i++) b[n++] = $i }
+        function u16(i) { return b[i] + 256 * b[i+1] }
+        function u32(i) { return u16(i) + 65536 * u16(i+2) }
+        END {
+            if (n != 22 || b[0] != 80 || b[1] != 75 || b[2] != 5 || b[3] != 6 ||
+                u32(4) || !u16(10) || u16(8) != u16(10) || u16(20)) exit 1
+            printf "%.0f %.0f %d\n", u32(16), u32(12), u16(10)
+        }') || return 1
+    set -- $end
+    [ "$#" = 3 ] && [ "$(($1 + $2 + 22))" = "$size" ] &&
+        [ "$2" -le 1048576 ] || return 1
+
+    dd if="$ZIP" bs=1 skip="$1" count="$2" 2>/dev/null | od -An -v -tu1 |
+        awk -v count="$3" -v size="$2" -v offset="$1" '
+        function u16(i) { return b[i] + 256 * b[i+1] }
+        function u32(i) { return u16(i) + 65536 * u16(i+2) }
+        {
+            for (j = 1; j <= NF; j++) {
+                b[n++] = $j; seen++
+                if (n == 46) {
+                    len = u16(28); record = 46 + len
+                    flags = u16(8); method = u16(10)
+                    # Only compression level bits and the UTF-8 bit are accepted.
+                    if (b[0] != 80 || b[1] != 75 || b[2] != 1 || b[3] != 2 ||
+                        !len || len > 4095 || u16(30) || u16(32) || u16(34) ||
+                        (flags % 2048 != 0 && flags % 2048 != 2 &&
+                         flags % 2048 != 4 && flags % 2048 != 6) || flags >= 4096 ||
+                        (method != 0 && method != 8) || u32(42) >= offset) exit 1
+                }
+                if (n >= 46 && n == record) {
+                    name = ""
+                    for (k = 46; k < 46 + len; k++) {
+                        if (b[k] < 32 || b[k] == 127) exit 1
+                        name = name sprintf("%c", b[k])
+                    }
+                    dir = name ~ /\/$/
+                    mode = int(b[41] / 16)
+                    if ((mode && mode != (dir ? 4 : 8)) || int(b[41] / 2) % 8 ||
+                        name ~ /[\\:*?"<>|]/ || name ~ /(^|\/)[.]([.])?(\/|$)|\/\/|^\// ||
+                        name ~ /[. ](\/|$)/ ||
+                        (name !~ /^\.adds\/[Vv]eradroid-[Ll]ibra2\// &&
+                         name !~ /^\.adds\/koreader\/plugins\/Veradroid-Libra2[.]koplugin\// &&
+                         name !~ /^\.adds\/nm\/(Veradroid-Libra2)?$/ &&
+                         name != ".adds/koreader/" && name != ".adds/koreader/plugins/" &&
+                         name != ".adds/" && name != "README-INSTALL.txt")) exit 1
+                    key = tolower(name)
+                    sub(/\/$/, "", key)
+                    if (names[key]++) exit 1
+                    printf "%.0f\t%d\t%d\t%d\t%.0f\t%.0f\t%.0f\t%s\n",
+                        u32(42), len, flags, method, u32(16), u32(20), u32(24), name
+                    n = 0; entries++
+                }
+            }
+        }
+        END { if (n || seen != size || entries != count) exit 1 }
+        ' > "$STAGE/zip.entries" || return 1
+
+    tab=$(printf '\t')
+    next=0
+    while IFS="$tab" read -r off len flags method crc packed unpacked name; do
+        [ "$off" = "$next" ] || return 1
+        if ! dd if="$ZIP" bs=1 skip="$off" count="$((30 + len))" 2>/dev/null |
+            od -An -v -tu1 |
+            awk -v len="$len" -v flags="$flags" -v method="$method" -v crc="$crc" \
+                -v packed="$packed" -v unpacked="$unpacked" -v name="$name" '
+                { for (i = 1; i <= NF; i++) b[n++] = $i }
+                function u16(i) { return b[i] + 256 * b[i+1] }
+                function u32(i) { return u16(i) + 65536 * u16(i+2) }
+                END {
+                    if (n != 30 + len || b[0] != 80 || b[1] != 75 || b[2] != 3 || b[3] != 4 ||
+                        u16(6) != flags || u16(8) != method || u32(14) != crc ||
+                        u32(18) != packed || u32(22) != unpacked || u16(26) != len || u16(28)) exit 1
+                    local_name = ""
+                    for (i = 30; i < n; i++) local_name = local_name sprintf("%c", b[i])
+                    if (local_name != name) exit 1
+                }'; then return 1; fi
+        next=$((off + 30 + len + packed))
+        [ "$next" -le "$1" ] || return 1
+    done < "$STAGE/zip.entries"
+    [ "$next" = "$1" ]
+)
 
 rm -rf "$STAGE"
-mkdir -p "$STAGE" || fail "无法创建临时解压目录"
-unzip -o -q "$ZIP" -d "$STAGE" 2>/dev/null || fail "解压升级包失败（存储空间不足？）"
+stage=$STAGE/tree
+mkdir -p "$stage" || fail "无法创建临时解压目录"
+zip_paths_safe || fail "升级包路径或 ZIP 结构不安全"
+unzip -o -q "$ZIP" -d "$stage" 2>/dev/null || fail "解压升级包失败（存储空间不足？）"
+links=$(find "$stage" -type l) || fail "无法检查升级包目录"
+[ -z "$links" ] || fail "升级包中包含符号链接"
 
 SRC=
-for cand in "$STAGE/.adds/Veradroid-Libra2" "$STAGE/.adds/veradroid-libra2"; do
+for cand in "$stage/.adds/Veradroid-Libra2" "$stage/.adds/veradroid-libra2"; do
     [ -d "$cand" ] && { SRC=$cand; break; }
 done
 [ -n "$SRC" ] || fail "升级包目录结构无效（缺少 .adds/Veradroid-Libra2）"
-links=$(find "$SRC" -type l) || fail "无法检查升级包目录"
-[ -z "$links" ] || fail "升级包中包含符号链接"
 [ -f "$SRC/manifest.json" ] || fail "升级包缺少 manifest.json"
 grep -q '"product"[[:space:]]*:[[:space:]]*"veradroid-kobo-libra2"' "$SRC/manifest.json" || fail "非 Kobo Libra 2 专用安装包"
 mver=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$SRC/manifest.json" | head -n 1)
@@ -193,22 +280,40 @@ if [ "$FORCE" = 0 ] && [ -n "$CURVER" ] && ! ver_gt "$mver" "$CURVER"; then
     exit 3
 fi
 
-if [ "$have_sha256" = 1 ]; then
-    [ -f "$SRC/SHA256SUMS" ] || fail "升级包缺少 SHA256SUMS"
-    verified=0
-    while read -r want rel || [ -n "$want$rel" ]; do
-        [ -n "$want$rel" ] || continue
-        rel=${rel#\*}
-        case "$rel" in ''|/*|*..*) fail "非法路径 $rel" ;; esac
-        [ -f "$SRC/$rel" ] || fail "缺少文件 $rel"
-        got=$(sha256sum "$SRC/$rel") || fail "无法读取 $rel"
-        [ "${got%% *}" = "$want" ] || fail "SHA-256 校验失败: $rel"
-        verified=1
-    done < "$SRC/SHA256SUMS"
-    [ "$verified" = 1 ] || fail "SHA256SUMS 无校验记录"
-    lg "SHA256SUMS verified ok"
-fi
+[ -f "$SRC/SHA256SUMS" ] || fail "升级包缺少 SHA256SUMS"
+# The outer README is documentation. Manual-install launchers outside SRC
+# must be byte-identical to their verified copies inside the install payload.
+find "$stage" -type f > "$STAGE/payload.paths" || fail "无法列出升级包文件"
+while IFS= read -r file; do
+    case "$file" in
+        "$stage/README-INSTALL.txt"|"$SRC/SHA256SUMS") ;;
+        "$SRC/"*) printf '%s\n' "${file#"$SRC/"}" ;;
+        "$stage/.adds/nm/Veradroid-Libra2")
+            cmp -s "$file" "$SRC/nm/Veradroid-Libra2" || fail "NickelMenu 入口文件与校验副本不一致" ;;
+        "$stage/.adds/koreader/plugins/Veradroid-Libra2.koplugin/"*)
+            cmp -s "$file" "$SRC/koplugin/${file#"$stage/.adds/koreader/plugins/"}" ||
+                fail "KOReader 插件文件与校验副本不一致" ;;
+        *) fail "升级包含有未预期的文件" ;;
+    esac
+done < "$STAGE/payload.paths" > "$STAGE/actual.paths" || fail "无法记录升级包文件"
+# Parse the standard sha256sum format and compare path sets, including manifest.json.
+LC_ALL=C awk '
+    {
+        hash = substr($0, 1, 64); marker = substr($0, 65, 2); name = substr($0, 67)
+        if (length(hash) != 64 || hash ~ /[^0-9a-fA-F]/ ||
+            (marker != "  " && marker != " *") || name == "" || seen[name]++) exit 1
+        print name
+    }
+' "$SRC/SHA256SUMS" > "$STAGE/listed.paths" || fail "SHA256SUMS 格式无效"
+LC_ALL=C sort "$STAGE/actual.paths" > "$STAGE/actual.sorted" &&
+    LC_ALL=C sort "$STAGE/listed.paths" > "$STAGE/listed.sorted" &&
+    cmp -s "$STAGE/actual.sorted" "$STAGE/listed.sorted" || fail "SHA256SUMS 文件清单与升级包不一致"
+(cd "$SRC" && sha256sum -c SHA256SUMS) >> "$LOG" 2>&1 || fail "升级包文件 SHA-256 校验失败"
+lg "SHA256SUMS verified ok"
 
+[ -f "$SRC/VERSION" ] &&
+    [ "$(head -1 "$SRC/VERSION" | sed 's/-.*//' | tr -cd '0-9.')" = "$mver" ] ||
+    fail "VERSION 与 manifest.json 版本不匹配"
 [ -f "$SRC/boot/veradroid.sh" ] || fail "升级包缺少启动脚本"
 for script in "$SRC"/boot/*.sh "$SRC"/boot/lib/*.sh; do
     [ -f "$script" ] || continue
@@ -228,7 +333,9 @@ vfat_copy_item() {
 }
 
 # Include a staged rootfs from a full bundle in the same backup.
-items='VERSION manifest.json install.sh LICENSE NOTICE THIRD_PARTY.md boot bin models kmod koplugin nm seed rootfs.tar.gz'
+payload='boot bin models kmod koplugin nm seed rootfs.tar.gz install.sh LICENSE NOTICE THIRD_PARTY.md'
+metadata='manifest.json VERSION'
+items="$payload $metadata"
 rm -rf "$BAK" && mkdir -p "$BAK" || fail "无法创建回滚备份目录"
 for item in $items; do
     if [ -e "$VD/$item" ]; then
@@ -240,8 +347,16 @@ sync || fail "无法同步回滚备份"
 rollback() {
     trap '' HUP INT TERM
     lg "rolling back from $BAK ($1)"
+    # Make the old version durable before rolling back any payload files.
+    if [ -f "$BAK/VERSION" ]; then
+        cp "$BAK/VERSION" "$STAGE/VERSION.rollback" &&
+            mv -f "$STAGE/VERSION.rollback" "$VD/VERSION" &&
+            sync || fail "$1；无法恢复 VERSION"
+    else
+        rm -f "$VD/VERSION" && sync || fail "$1；无法移除 VERSION"
+    fi
     restore_failed=
-    for item in $items; do
+    for item in $payload manifest.json; do
         if ! rm -rf "$VD/$item" ||
             { [ -e "$BAK/$item" ] && ! vfat_copy_item "$BAK/$item" "$VD/$item"; }; then
             lg "rollback failed for $item (backup: $BAK)"
@@ -255,7 +370,7 @@ rollback() {
 
 # Apply only release payload files and directories.
 trap 'rollback "升级已中断"' HUP INT TERM
-for item in $items; do
+for item in $payload; do
     [ -e "$SRC/$item" ] || continue
     case "$item" in
         boot)
@@ -277,8 +392,6 @@ for item in $items; do
             ;;
     esac
 done
-trap 'exit 1' HUP INT TERM
-
 # Install bundled fonts only where there is no user file.
 if [ -d "$SRC/fonts" ] && mkdir -p "$VD/fonts"; then
     for ff in "$SRC/fonts"/*; do
@@ -331,7 +444,15 @@ if [ -d "/mnt/onboard/.adds/koreader" ] && [ -d "$VD/koplugin/Veradroid-Libra2.k
     fi
 fi
 
-sync
+# VERSION is the commit marker. Persist payload and manifest before publishing it.
+sync || rollback "无法同步升级文件"
+for item in $metadata; do
+    cp "$SRC/$item" "$STAGE/$item.tmp" &&
+        [ ! -d "$VD/$item" ] &&
+        mv -f "$STAGE/$item.tmp" "$VD/$item" &&
+        sync || rollback "无法提交 $item"
+done
+trap 'exit 1' HUP INT TERM
 rm -rf "$BAK" "$STAGE"
 rm -f "$ZIP" "$ZIP.sha256" 2>/dev/null || true
 write_result "result=ok" "file=$BN" "from=${CURVER:-0}" "to=$NEWVER" "entries=${updated_entries:-none}"

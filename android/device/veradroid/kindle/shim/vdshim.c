@@ -45,12 +45,17 @@ __attribute__((used)) static const char vd_shim_tag[] = "vdshim: ashmem prot mas
 static unsigned char fakefd[MAXFD / 8];
 /* prot mask per fd, only for regions whose file mode we may not change (owned by another uid): 0 = not recorded */
 static unsigned char fdprot[MAXFD];
-static inline int is_fake(int fd) { return fd >= 0 && fd < MAXFD && (fakefd[fd >> 3] >> (fd & 7)) & 1; }
+static inline int is_fake(int fd)
+{
+    return fd >= 0 && fd < MAXFD &&
+        (__atomic_load_n(&fakefd[fd >> 3], __ATOMIC_RELAXED) & (1u << (fd & 7)));
+}
 static inline void set_fake(int fd, int on)
 {
     if (fd < 0 || fd >= MAXFD) return;
-    if (on) fakefd[fd >> 3] |= (unsigned char)(1u << (fd & 7));
-    else fakefd[fd >> 3] &= (unsigned char)~(1u << (fd & 7));
+    unsigned char mask = (unsigned char)(1u << (fd & 7));
+    if (on) __atomic_fetch_or(&fakefd[fd >> 3], mask, __ATOMIC_RELAXED);
+    else __atomic_fetch_and(&fakefd[fd >> 3], (unsigned char)~mask, __ATOMIC_RELAXED);
 }
 
 /*
@@ -128,13 +133,17 @@ int __openat_2(int dirfd, const char *path, int flags) { return do_openat(dirfd,
 int close(int fd)
 {
     set_fake(fd, 0);
-    if (fd >= 0 && fd < MAXFD) fdprot[fd] = 0;
+    if (fd >= 0 && fd < MAXFD) __atomic_store_n(&fdprot[fd], 0, __ATOMIC_RELAXED);
     return (int)syscall(__NR_close, fd);
 }
 
 static void copy_prot(int from, int to)
 {
-    if (to >= 0 && to < MAXFD) fdprot[to] = (from >= 0 && from < MAXFD) ? fdprot[from] : 0;
+    if (to >= 0 && to < MAXFD) {
+        unsigned char prot = (from >= 0 && from < MAXFD) ?
+            __atomic_load_n(&fdprot[from], __ATOMIC_RELAXED) : 0;
+        __atomic_store_n(&fdprot[to], prot, __ATOMIC_RELAXED);
+    }
 }
 
 int dup(int fd)
@@ -226,7 +235,9 @@ static void get_name(int fd, char *out)
 static int get_prot(int fd)
 {
     struct stat st;
-    if (fd >= 0 && fd < MAXFD && fdprot[fd]) return fdprot[fd] & VD_PROT_ALL;
+    unsigned char prot = (fd >= 0 && fd < MAXFD) ?
+        __atomic_load_n(&fdprot[fd], __ATOMIC_RELAXED) : 0;
+    if (prot) return prot & VD_PROT_ALL;
     if (fstat(fd, &st) < 0) return -1;
     if (st.st_mode & VD_MASK_SET) return (int)(st.st_mode & VD_PROT_ALL);
     return VD_PROT_ALL;
@@ -243,26 +254,27 @@ static int set_prot(int fd, unsigned long prot)
     if (fstat(fd, &st) < 0) return -1;
     mode_t m = (st.st_mode & 0770) | VD_MASK_SET | (mode_t)prot;
     if ((int)syscall(__NR_fchmod, fd, m) == 0) {
-        if (fd < MAXFD) fdprot[fd] = 0;
+        if (fd < MAXFD) __atomic_store_n(&fdprot[fd], 0, __ATOMIC_RELAXED);
         return 0;
     }
-    if (fd < MAXFD) { fdprot[fd] = (unsigned char)(0x80 | prot); return 0; }
+    if (fd < MAXFD) { __atomic_store_n(&fdprot[fd], (unsigned char)(0x80 | prot), __ATOMIC_RELAXED); return 0; }
     return -1;
 }
 
-int ioctl(int fd, int req, ...)
+/* On ARM EABI the optional argument is carried in r2 for both call forms.
+ * Forward the register as-is for kernel ioctls: legacy requests can take an
+ * argument even with _IOC_NONE, and no-argument requests ignore the register.
+ * Give the ABI entry point a separate C name to avoid a variadic read. */
+int vdshim_ioctl(int fd, int req, unsigned long arg) __asm__("ioctl");
+int vdshim_ioctl(int fd, int req, unsigned long arg)
 {
-    va_list ap;
-    va_start(ap, req);
-    void *arg = va_arg(ap, void *);
-    va_end(ap);
     if ((((unsigned)req >> 8) & 0xff) == ASHMEM_TYPE && is_ashmem_fd(fd)) {
         switch ((unsigned)req & 0xff) {
         case 1: return set_name(fd, (const char *)arg);       /* SET_NAME */
         case 2: if (arg) get_name(fd, (char *)arg); return 0; /* GET_NAME */
-        case 3: return (int)syscall(__NR_ftruncate, fd, (long)(size_t)arg) < 0 ? -1 : 0;   /* SET_SIZE */
+        case 3: return (int)syscall(__NR_ftruncate, fd, (long)arg) < 0 ? -1 : 0;   /* SET_SIZE */
         case 4: { struct stat st; if (fstat(fd, &st) < 0) return -1; return (int)st.st_size; }   /* GET_SIZE */
-        case 5: return set_prot(fd, (unsigned long)(size_t)arg);   /* SET_PROT_MASK */
+        case 5: return set_prot(fd, arg);   /* SET_PROT_MASK */
         case 6: return get_prot(fd);                        /* GET_PROT_MASK */
         case 7: return 0;                                   /* PIN */
         case 8: return 0;                                   /* UNPIN */

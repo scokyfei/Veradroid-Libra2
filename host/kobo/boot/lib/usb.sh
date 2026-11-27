@@ -2,7 +2,7 @@
 # USB MTP live storage mode for VeraDroid on Kobo Libra 2 (ConfigFS + FunctionFS + umtprd).
 # Exposes both Android /sdcard ($SYS/data/media/0) and Kobo /mnt/onboard over USB MTP
 # without stopping Android or unmounting /mnt/onboard.
-# Safety: UMTPRD_HIDE hides $SYSTEM_IMG and $SYS from MTP enumeration & deletion.
+# UMTPRD_HIDE protects host files independently of hidden-file enumeration.
 
 USB_CFGFS=/sys/kernel/config
 USB_G=$USB_CFGFS/usb_gadget/veradroid
@@ -119,7 +119,7 @@ usb_mtp_start() {
         }
     fi
 
-    # Write runtime umtprd config
+    # Leave show_hidden_files unset; UMTPRD_HIDE explicitly excludes protected paths.
     mkdir -p "$SYS/data/media/0" 2>/dev/null || true
     cat > "$W/umtprd.conf" <<EOF
 loop_on_disconnect 1
@@ -154,6 +154,9 @@ EOF
 
     : > "$W/umtprd.log"
     _hide="$SYSTEM_IMG:$SYS:$SYS/data/media/0/KindleLibrary:$SYS/data/media/0/KindleFonts:$SYS/data/media/0/KoboBooks"
+    _hide="$_hide:/mnt/onboard/.adds:/mnt/onboard/.kobo:/mnt/onboard/.kobo-images:/mnt/onboard/.adobe-digital-editions"
+    _hide="$_hide:/mnt/onboard/.Trash-1000:/mnt/onboard/.Trashes:/mnt/onboard/.Spotlight-V100:$VD"
+    _hide="$_hide:${VD_DEV:-/mnt/onboard/.adds/veradroid-libra2-dev}"
     UMTPRD_HIDE="$_hide" "$VD/bin/umtprd" -conf "$W/umtprd.conf" >>"$W/umtprd.log" 2>&1 </dev/null &
     echo $! > "$W/umtprd.pid"
 

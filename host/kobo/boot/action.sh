@@ -7,7 +7,7 @@ W=/tmp/veradroid
 X=$W/kfb
 
 # Ultra-fast path for periodic touch/key poke (every 20s during reading):
-# skips sourcing 312-line kobo.sh and settings.conf on single-core Cortex-A9.
+# skips loading Kobo helpers and reading settings on single-core Cortex-A9.
 if [ "$1" = poke ]; then
     touch "$W/lastinput" "$X/lasttouch" 2>/dev/null || true
     chmod 644 "$X/lasttouch" 2>/dev/null || true
@@ -21,7 +21,9 @@ SYS=${SYS:-$VD/sys}
 AL=/tmp/veradroid-actions.log
 [ -f "$AL" ] && [ "$(wc -c < "$AL" 2>/dev/null || echo 0)" -gt 65536 ] && { tail -c 32768 "$AL" > "$AL.tmp" 2>/dev/null && mv -f "$AL.tmp" "$AL"; }
 echo "[$(date +%T)] action $1 $2" >> "$AL"
-[ -f "$SYS/settings.conf" ] && . "$SYS/settings.conf"
+if [ -f "$SYS/settings.conf" ] && [ -f "$VD/boot/lib/settings.sh" ]; then
+    . "$VD/boot/lib/settings.sh" && settings_read "$SYS/settings.conf"
+fi
 
 send() { kill -0 "$(cat "$W/cmd.pid" 2>/dev/null)" 2>/dev/null || return 0; ( echo "$1" > "$X/ctl/cmd" ) & }
 power_send() { [ -p "$W/power.fifo" ] && ( echo "$1" > "$W/power.fifo" ) & }
