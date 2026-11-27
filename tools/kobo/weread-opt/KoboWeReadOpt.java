@@ -27,6 +27,9 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
 import android.os.SystemClock;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
 import android.util.Log;
 import android.util.SparseArray;
 import android.view.View;
@@ -71,14 +74,25 @@ public final class KoboWeReadOpt {
             MarkUsersCache.start(app);
             ReaderPageRelease.start(app);
             ChapterPrefetch.start(app);
-            MemoryTrim.start(true);
+            MemoryTrim.start(app, true);
             RMonitorStopper.start(app);
             SegPrestart.start(app);
             OpenBoost.start(app);
         } else if ("com.tencent.weread.eink:seg".equals(procName)) {
             Log.i(TAG, "OPT_INIT proc=seg");
             SegDictRelease.start(app);
-            MemoryTrim.start(false);
+            MemoryTrim.start(app, false);
+        }
+    }
+
+    static boolean recentlyTouched(long quietMs) {
+        try {
+            long mt = new File("/dev/kfb/lasttouch").lastModified();
+            if (mt <= 0) return false;
+            long age = System.currentTimeMillis() - mt;
+            return age >= 0 && age < quietMs;
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 
@@ -120,7 +134,7 @@ public final class KoboWeReadOpt {
     }
 
     /* ========================================================================
-     * 0b. OpenBoost — yield background pools (nice 16, still above :seg's 19)
+     * 0b. OpenBoost — yield background pools (nice 16)
      *     for 2.5s when ReaderFragmentActivity is created so main (-10) and
      *     TypeSetting (-6) own the single Cortex-A9 core during initial layout.
      * ======================================================================== */
@@ -659,6 +673,7 @@ public final class KoboWeReadOpt {
     /* ---------------------------------------------------------------------- */
     private static final class SegDictRelease implements Runnable {
         private static final String SERVICE = "com.tencent.weread.reader.segment.aidl.SegmentService";
+        private static volatile boolean segBusy;
         private final Application app;
         private Field singleton, services, loaded, loading, segmenting;
         private Object lastService;
@@ -676,6 +691,8 @@ public final class KoboWeReadOpt {
             t.setDaemon(true);
             t.start();
         }
+
+        static boolean isBusy() { return segBusy; }
 
         private static long heapKb() {
             Runtime rt = Runtime.getRuntime();
@@ -713,7 +730,8 @@ public final class KoboWeReadOpt {
         private boolean idle() throws Exception {
             Object s = currentService();
             if (s != null) lastService = s;
-            if (busy(lastService, false)) return false;
+            segBusy = busy(s != null ? s : lastService, false);
+            if (segBusy) return false;
             return s == null || !busy(s, true);
         }
 
@@ -725,6 +743,7 @@ public final class KoboWeReadOpt {
             while (failures < 5) {
                 try {
                     Thread.sleep(5000);
+                    boolean serviceIdle = idle();
                     if (singleton == null) {
                         ClassLoader cl = app.getClassLoader();
                         singleton = findField(Class.forName("moai.ik.dic.Dictionary", false, cl), "singleton");
@@ -736,8 +755,8 @@ public final class KoboWeReadOpt {
                     }
                     wasLoaded = (dict != null);
                     if (dict == null) { idleChecks = 0; continue; }
-                    idleChecks = idle() ? (idleChecks + 1) : 0;
-                    if (idleChecks < 2) continue;
+                    idleChecks = serviceIdle ? idleChecks + 1 : 0;
+                    if (idleChecks < 6 || recentlyTouched(6000)) continue;
                     singleton.set(null, null);
                     if (!idle()) {
                         singleton.set(null, dict);
@@ -757,10 +776,12 @@ public final class KoboWeReadOpt {
                         vm.getMethod("concurrentGC").invoke(runtime);
                         vm.getMethod("trimHeap").invoke(runtime);
                     } finally {
-                        try { Process.setThreadPriority(8); } catch (Throwable ignored) {}
+                        try { Process.setThreadPriority(12); } catch (Throwable ignored) {}
                     }
                     Log.i(TAG, "SEG_DICT released heap_kb=" + before + "->" + heapKb()
                             + " rss_kb=" + rss + "->" + readSelfRssKb());
+                } catch (InterruptedException stop) {
+                    break;
                 } catch (Throwable err) {
                     failures++;
                     Log.w(TAG, "SEG_DICT error: " + err);
@@ -771,6 +792,7 @@ public final class KoboWeReadOpt {
                     }
                 }
             }
+            segBusy = false;
             Log.i(TAG, "SEG_DICT stopped");
         }
     }
@@ -1319,54 +1341,93 @@ public final class KoboWeReadOpt {
     }
 
     /* ---------------------------------------------------------------------- */
-    /* 9. MemoryTrim (Koboweread: 160MB heap trim / 120MB TRIM_MEMORY_CRIT)   */
+    /* 9. MemoryTrim                                                          */
     /* ---------------------------------------------------------------------- */
     private static final class MemoryTrim implements Runnable {
         private static final long PERIOD_MS = 30000;
         private static final long HEAP_EVERY_MS = 120000;
         private static final long APP_EVERY_MS = 300000;
-        private static final int HEAP_BELOW_KB = 110 * 1024;
-        private static final int APP_BELOW_KB = 85 * 1024;
+        private static final int HEAP_BELOW_KB = 85 * 1024;
+        private static final int HEAP_EMERGENCY_KB = 60 * 1024;
+        private static final int APP_BELOW_KB = 65 * 1024;
+        private static final long TOUCH_QUIET_MS = 6000;
         private static final int TRIM_MEMORY_RUNNING_CRITICAL = 15;
 
+        private final Application app;
         private final boolean mainProc;
         private long lastHeap, lastApp;
         private int failures;
 
-        private MemoryTrim(boolean mainProc) { this.mainProc = mainProc; }
+        private MemoryTrim(Application app, boolean mainProc) {
+            this.app = app;
+            this.mainProc = mainProc;
+        }
 
-        static void start(boolean mainProc) {
-            Thread t = new Thread(new MemoryTrim(mainProc), "kobo-mem-trim");
+        static void start(Application app, boolean mainProc) {
+            Thread t = new Thread(new MemoryTrim(app, mainProc), "kobo-mem-trim");
             t.setDaemon(true);
             t.setPriority(Thread.MIN_PRIORITY);
             t.start();
         }
 
+        private static void pruneBusReport(Application app) {
+            File backup = new File(app.getFilesDir(), "BusReport/backup");
+            if (!backup.isDirectory()) return;
+            int deleted = pruneBackupFiles(backup);
+            if (deleted > 0) Log.i(TAG, "BUS_PRUNE deleted=" + deleted);
+        }
+
+        private static int pruneBackupFiles(File path) {
+            int mode;
+            try {
+                mode = Os.lstat(path.getPath()).st_mode;
+            } catch (ErrnoException ignored) {
+                return 0;
+            }
+            if (OsConstants.S_ISREG(mode)) return path.delete() ? 1 : 0;
+            if (!OsConstants.S_ISDIR(mode)) return 0;
+            File[] children = path.listFiles();
+            if (children == null) return 0;
+            int deleted = 0;
+            for (File child : children) deleted += pruneBackupFiles(child);
+            return deleted;
+        }
+
         public void run() {
             try { Thread.sleep(PERIOD_MS); } catch (InterruptedException stop) { return; }
             Log.i(TAG, "MEM_TRIM ready proc=" + (mainProc ? "main" : "seg"));
+            long nextPrune = 0;
             while (failures < 3) {
                 try {
+                    long now = SystemClock.uptimeMillis();
+                    if (mainProc && now >= nextPrune && !recentlyTouched(TOUCH_QUIET_MS)) {
+                        nextPrune = now + APP_EVERY_MS;
+                        pruneBusReport(app);
+                    }
                     Thread.sleep(PERIOD_MS);
                     int avail = readMemAvailableKb();
-                    long now = SystemClock.uptimeMillis();
-                    if (avail > 0 && avail < HEAP_BELOW_KB && now - lastHeap >= HEAP_EVERY_MS) {
+                    now = SystemClock.uptimeMillis();
+                    boolean emergency = avail < HEAP_EMERGENCY_KB;
+                    if (avail > 0 && avail < HEAP_BELOW_KB && now - lastHeap >= HEAP_EVERY_MS
+                            && (emergency || !recentlyTouched(TOUCH_QUIET_MS))
+                            && (mainProc || emergency || !SegDictRelease.isBusy())) {
                         lastHeap = now;
                         int before = readSelfRssKb();
                         Class<?> vm = Class.forName("dalvik.system.VMRuntime");
                         Object rt = vm.getMethod("getRuntime").invoke(null);
                         try {
-                            /* Never run a stop-the-world GC at nice 19 (Thread.MIN_PRIORITY) on single-core Cortex-A9! */
+                            /* Give GC CPU time on the single-core Cortex-A9. */
                             Process.setThreadPriority(0);
                             vm.getMethod("concurrentGC").invoke(rt);
                             vm.getMethod("trimHeap").invoke(rt);
                         } finally {
-                            try { Process.setThreadPriority(mainProc ? 19 : 8); } catch (Throwable ignored) {}
+                            try { Process.setThreadPriority(12); } catch (Throwable ignored) {}
                         }
                         Log.i(TAG, "MEM_TRIM heap proc=" + (mainProc ? "main" : "seg")
                                 + " avail_kb=" + avail + " rss_kb=" + before + "->" + readSelfRssKb());
                     }
-                    if (mainProc && avail > 0 && avail < APP_BELOW_KB && now - lastApp >= APP_EVERY_MS) {
+                    if (mainProc && avail > 0 && avail < APP_BELOW_KB && now - lastApp >= APP_EVERY_MS
+                            && (emergency || !recentlyTouched(TOUCH_QUIET_MS))) {
                         lastApp = now;
                         final Class<?> atc = Class.forName("android.app.ActivityThread");
                         final Object at = atc.getMethod("currentActivityThread").invoke(null);

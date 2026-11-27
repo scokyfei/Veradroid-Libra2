@@ -517,19 +517,34 @@ static int read_self_rss_kb(void)
     return -1;
 }
 
-static void lower_all_threads_nice8(void)
+static void lower_seg_worker_priorities(void)
 {
+    unsigned int self_pid = (unsigned int)getpid();
     void *d = opendir("/proc/self/task");
     if (!d) return;
     struct kobo_dirent *ent;
+    char path[64], comm[32];
     while ((ent = (struct kobo_dirent *)readdir(d)) != NULL) {
         if (ent->d_name[0] < '1' || ent->d_name[0] > '9')
             continue;
         unsigned int tid = (unsigned int)parse_uint(ent->d_name);
-        /* Match Koboweread SegDictRelease.java: keep :seg threads at nice 19 so background
-           21 MB IK dictionary loading and chapter segmentation only use leftover idle CPU
-           and never preempt main (0), TypeSetting (-6), or WRCommonPool (10). */
-        if (tid > 0) setpriority(PRIO_PROCESS, tid, 19);
+        if (tid == 0 || tid == self_pid)
+            continue;
+        int k = 0;
+        const char *a = "/proc/self/task/";
+        while (*a) path[k++] = *a++;
+        for (const char *s = ent->d_name; *s && k < 48; ) path[k++] = *s++;
+        a = "/comm";
+        while (*a) path[k++] = *a++;
+        path[k] = 0;
+        if (read_small_file(path, comm, sizeof(comm)) <= 0)
+            continue;
+        if (str_starts(comm, "Binder:") || str_starts(comm, "HeapTaskDaemon")
+                || str_starts(comm, "Finalizer") || str_starts(comm, "ReferenceQueue")
+                || str_starts(comm, "Signal Catcher") || str_starts(comm, "JDWP"))
+            continue;
+        /* Let UI work take precedence while :seg background workers retain CPU time. */
+        setpriority(PRIO_PROCESS, tid, 12);
     }
     closedir(d);
 }
@@ -663,7 +678,7 @@ static void *weread_seg_opt_thread(void *unused)
 
     int ticks = 0;
     for (;;) {
-        lower_all_threads_nice8();
+        lower_seg_worker_priorities();
         int step = (ticks < 10) ? 2 : (ticks < 40) ? 10 : 60;
         usleep((unsigned int)step * 1000000u);
         ticks += step;

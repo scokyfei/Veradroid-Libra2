@@ -41,13 +41,21 @@ bgnice_tick() {
         BGNICE_ZY=${BGNICE_ZY%% *}
     fi
     zy=${BGNICE_ZY:-}
+    fg_now=
+    [ -r "$X/fg" ] && read -r fg_now < "$X/fg" 2>/dev/null || true
     # 记过的进程：没了就删记录；adj 变小了（或关掉了）就放回
     for f in "$W"/bgnice/*; do
         [ -f "$f" ] || continue
         bp=${f##*/}
         [ -d "/proc/$bp" ] || { rm -f "$f"; continue; }
         { read -r badj < "/proc/$bp/oom_score_adj"; } 2>/dev/null || badj=
-        if [ "$bn" = 0 ] || [ -z "$badj" ] || [ "$badj" -lt "$ba" ] 2>/dev/null; then
+        if [ "$bn" = 0 ] || [ -z "$badj" ] || [ "$badj" -lt "$ba" ] 2>/dev/null || {
+            [ "$fg_now" = "com.tencent.weread.eink" ] && {
+                cm=
+                { read -r cm < "/proc/$bp/cmdline"; } 2>/dev/null || true
+                [ "${cm%% *}" = "com.tencent.weread.eink:seg" ]
+            }
+        }; then
             _bn_seen=" "
             while read -r bt bo; do
                 _bn_seen="${_bn_seen}${bt} "
@@ -66,8 +74,6 @@ bgnice_tick() {
     done
     [ "$bn" = 0 ] && return 0
     [ -n "$zy" ] || return 0
-    fg_now=
-    [ -r "$X/fg" ] && read -r fg_now < "$X/fg" 2>/dev/null || true
     for d in /proc/[0-9]*; do
         bp=${d#/proc/}
         { read -r bs < "$d/stat"; } 2>/dev/null || continue
@@ -80,6 +86,8 @@ bgnice_tick() {
         if [ -n "$cm" ]; then
             cm=${cm%% *}
             case "$cm" in
+                com.tencent.weread.eink:seg)
+                    [ "$fg_now" = "com.tencent.weread.eink" ] && continue ;;
                 android.process.media)
                     { read -r madj < "$d/oom_score_adj"; } 2>/dev/null || madj=0
                     if [ "${madj:-0}" -ge 800 ] 2>/dev/null; then
