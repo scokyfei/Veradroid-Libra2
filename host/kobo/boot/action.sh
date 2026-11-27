@@ -3,24 +3,42 @@
 # Gesture & hardware-key action handler for VeraDroid on Kobo Libra 2.
 # Called by veradroid-input: sh action.sh <action> [arg]
 
-VD=${VD:-$(cd "$(dirname "$0")/.." && pwd)}
 W=/tmp/veradroid
 X=$W/kfb
+
+# Ultra-fast path for periodic touch/key poke (every 20s during reading):
+# skips sourcing 312-line kobo.sh and settings.conf on single-core Cortex-A9.
+if [ "$1" = poke ]; then
+    touch "$W/lastinput" "$X/lasttouch" 2>/dev/null || true
+    chmod 644 "$X/lasttouch" 2>/dev/null || true
+    if [ ! -f "$W/wifi.ps" ] && [ ! -f "$W/sleeping" ] && [ ! -f "$W/saver_frozen" ] && [ -w /sys/module/8723ds/parameters/rtw_power_mgnt ]; then
+        VD=${VD:-$(cd "$(dirname "$0")/.." && pwd)}
+        SYS=${SYS:-$VD/sys}
+        if ! grep -q '^WIFI_PS=on$' "$SYS/settings.conf" 2>/dev/null; then
+            ( echo 0 > /sys/module/8723ds/parameters/rtw_power_mgnt 2>/dev/null || true
+              iwpriv wlan0 pm_set "lps=0" >/dev/null 2>&1 || true
+              iwpriv wlan0 pm_set "ips=0" >/dev/null 2>&1 || true
+              touch "$W/wifi.ps" 2>/dev/null || true ) </dev/null >/dev/null 2>&1 &
+        fi
+    fi
+    exit 0
+fi
+
+VD=${VD:-$(cd "$(dirname "$0")/.." && pwd)}
 SYS=${SYS:-$VD/sys}
 [ -f "$VD/boot/lib/kobo.sh" ] && . "$VD/boot/lib/kobo.sh"
 
 AL=/tmp/veradroid-actions.log
-if [ "$1" != poke ]; then
-    [ -f "$AL" ] && [ "$(wc -c < "$AL" 2>/dev/null || echo 0)" -gt 65536 ] && { tail -c 32768 "$AL" > "$AL.tmp" 2>/dev/null && mv -f "$AL.tmp" "$AL"; }
-    echo "[$(date +%T)] action $1 $2" >> "$AL"
-fi
+[ -f "$AL" ] && [ "$(wc -c < "$AL" 2>/dev/null || echo 0)" -gt 65536 ] && { tail -c 32768 "$AL" > "$AL.tmp" 2>/dev/null && mv -f "$AL.tmp" "$AL"; }
+echo "[$(date +%T)] action $1 $2" >> "$AL"
 [ -f "$SYS/settings.conf" ] && . "$SYS/settings.conf"
 
 send() { kill -0 "$(cat "$W/cmd.pid" 2>/dev/null)" 2>/dev/null || return 0; ( echo "$1" > "$X/ctl/cmd" ) & }
 power_send() { [ -p "$W/power.fifo" ] && ( echo "$1" > "$W/power.fifo" ) & }
 
 POS=t
-fifo_put() { ( echo "$1" > "$X/epd.fifo" ) & fp=$!; ( sleep 3; kill "$fp" 2>/dev/null ) </dev/null >/dev/null 2>&1 & }
+# Non-blocking O_RDWR FIFO write (matches freeze.sh vinput_reset): avoids 2 subshells + 3s sleep per gesture.
+fifo_put() { [ -p "$X/epd.fifo" ] && printf '%s\n' "$1" 1<>"$X/epd.fifo" 2>/dev/null || true; }
 badge() {
     [ -p "$X/epd.fifo" ] && kill -0 "$(cat "$W/epd.pid" 2>/dev/null)" 2>/dev/null || return 0
     fifo_put "BADGE $1 $2 $3 $4"

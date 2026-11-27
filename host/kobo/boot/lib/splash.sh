@@ -48,16 +48,6 @@ splash_begin() {
     $FBINK -q -f -s
 }
 
-# 后台停 Kindle 服务（512 MB 机型连书库 KPPMainApp 一起停）时，X 会把桌面背景重画成白色，盖掉开机画面的字
-# （PW3 模拟器实测：帧缓冲里只剩进度条）。等停完再画一遍（同一句诗），开机还没完成才画。
-splash_after_stop() {
-    fbink_probe || return 0
-    i=0; while [ ! -f $FWD/stopdone ] && [ $i -lt 60 ]; do sleep 1; i=$((i + 1)); done
-    sleep 2
-    [ -f $X/ctl/sleep ] || return 0
-    SPLASH_KEEP=1 splash_begin "" "${PCT:-20}"
-}
-
 # 只更新底部进度条（它自带百分比，不再重复写一遍；局部刷新，很快）
 splash_update() {   # $1 = 百分比  $2 = 文字
     fbink_probe || return 0

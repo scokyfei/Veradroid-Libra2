@@ -55,6 +55,7 @@ settings_defaults() {
     SLEEP_TIMEOUT=600
     STORAGE_AUTO=1
     KFB_HWC=1
+    KFB_ONEPAGE=1
     KFB_HZ=20
     KFB_DIM=off
     KFB_IMG=0

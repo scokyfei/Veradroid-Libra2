@@ -4,9 +4,7 @@
 
 kmod_dir() {
     rel=$(uname -r)
-    for d in "$VD/kmod/$rel" "/mnt/onboard/.adds/kobo-android-lab/kernels/$rel"; do
-        [ -f "$d/binder_linux.ko" ] && { echo "$d"; return 0; }
-    done
+    [ -f "$VD/kmod/$rel/binder_linux.ko" ] && { echo "$VD/kmod/$rel"; return 0; }
     return 1
 }
 

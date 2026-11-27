@@ -105,12 +105,47 @@ bt_audio_start() { # $1 = MAC, $2 = display name
     t "bt: A2DP audio bridge active for ${name:-$mac} ($mac)"
 }
 
+# True if any paired device advertises A2DP Audio Sink (UUID 0000110b). Zero D-Bus forks.
+bt_has_a2dp_paired() {
+    for _bi in "$SYS"/bluetooth/*/*/info /var/lib/bluetooth/*/*/info; do
+        [ -f "$_bi" ] || continue
+        grep -qi '0000110b' "$_bi" 2>/dev/null && return 0
+    done
+    return 1
+}
+
 # Scan connected paired devices for an A2DP Sink (UUID 0000110b) and keep the FIFO->aplay bridge synced.
+# Fast-paths out with zero bluetoothctl forks when no A2DP device is paired or HCI ACL links have not changed.
 bt_audio_sync() {
     bt_audio_supported || return 0
+    _force=0
+    [ "$1" = "--force" ] && _force=1
     if ! bt_is_on; then
+        rm -f "$W/bt.con.sig" "$W/bt.con.checked"
         bt_audio_stop
         return 0
+    fi
+    if [ "$_force" = 0 ] && ! bt_has_a2dp_paired && [ ! -f "$W/bt.audio.mac" ] && ! alive "$W/bt-audio.pid"; then
+        return 0
+    fi
+    if [ "$_force" = 0 ] && command -v hcitool >/dev/null 2>&1; then
+        _con=$(hcitool con 2>/dev/null | awk '/ACL/{print toupper($3)}' | sort | tr '\n' ' ')
+        _prev=$(cat "$W/bt.con.sig" 2>/dev/null || true)
+        if [ -z "$_con" ]; then
+            printf '%s' "" > "$W/bt.con.sig"
+            rm -f "$W/bt.con.checked"
+            if [ -f "$W/bt.audio.mac" ] || alive "$W/bt-audio.pid"; then
+                bt_audio_stop
+            fi
+            return 0
+        fi
+        if [ "$_con" = "$_prev" ] && [ -f "$W/bt.con.checked" ]; then
+            # Connected ACL set unchanged; only re-scan if audio bridge died unexpectedly
+            if [ ! -f "$W/bt.audio.mac" ] || alive "$W/bt-audio.pid"; then
+                return 0
+            fi
+        fi
+        printf '%s' "$_con" > "$W/bt.con.sig"
     fi
     found_mac=
     found_name=
@@ -129,6 +164,7 @@ bt_audio_sync() {
         break
     done < "$_pfile"
     rm -f "$_pfile"
+    touch "$W/bt.con.checked" 2>/dev/null || true
 
     if [ -n "$found_mac" ]; then
         bt_audio_start "$found_mac" "${found_name:-$found_mac}"
@@ -223,7 +259,8 @@ bt_radio_on() {
     i=0
     while [ $i -lt 15 ]; do
         bt_is_on && {
-            bt_bluealsa_start
+            # Only spawn resident bluealsa if an A2DP headset/speaker is paired (HID page turners need no A2DP daemon).
+            bt_has_a2dp_paired && bt_bluealsa_start
             t "bt: radio powered on (hci0)"
             return 0
         }
@@ -235,6 +272,7 @@ bt_radio_on() {
 }
 
 bt_radio_off() {
+    rm -f "$W/bt.con.sig" "$W/bt.con.checked"
     bt_audio_stop
     bt_bluealsa_stop
     if pidof bluetoothd >/dev/null 2>&1; then
@@ -519,7 +557,7 @@ bt_do_enable() {
     if bt_radio_on; then
         echo 1 > "$SYS/bt.enabled" 2>/dev/null || true
         bt_bridge_start
-        bt_audio_sync
+        bt_audio_sync --force
         bt_list_write
         type status_write >/dev/null 2>&1 && status_write 2>/dev/null || true
         bt_result_write state=done op=power on=1 ok=1
@@ -615,7 +653,7 @@ bt_do_bond() {
     bt_list_write
     if [ "$paired" = 1 ]; then
         bt_bridge_start
-        bt_audio_sync
+        bt_audio_sync --force
         type status_write >/dev/null 2>&1 && status_write 2>/dev/null || true
         if [ "$conn" = 1 ]; then
             bt_result_write state=done op=bond "mac=$mac" ok=1
@@ -658,7 +696,7 @@ bt_do_connect() {
     bt_list_write
     if [ "$conn" = 1 ]; then
         bt_bridge_start
-        bt_audio_sync
+        bt_audio_sync --force
         type status_write >/dev/null 2>&1 && status_write 2>/dev/null || true
         bt_result_write state=done op=connect "mac=$mac" ok=1
     else
@@ -681,7 +719,7 @@ bt_do_disconnect() {
     bt_result_write state=running op=disconnect "mac=$mac" secs=10
     vd_timeout 8 "$BT_CTL" disconnect "$mac" >/dev/null 2>&1 || true
     sleep 1
-    bt_audio_sync
+    bt_audio_sync --force
     bt_list_write
     type status_write >/dev/null 2>&1 && status_write 2>/dev/null || true
     if vd_timeout 3 "$BT_CTL" info "$mac" 2>/dev/null | grep -q 'Connected: yes'; then
@@ -706,7 +744,7 @@ bt_do_unbond() {
     vd_timeout 8 "$BT_CTL" disconnect "$mac" >/dev/null 2>&1 || true
     vd_timeout 8 "$BT_CTL" remove "$mac" >/dev/null 2>&1 || true
     sleep 1
-    bt_audio_sync
+    bt_audio_sync --force
     bt_list_write
     type status_write >/dev/null 2>&1 && status_write 2>/dev/null || true
     if vd_timeout 3 "$BT_CTL" info "$mac" 2>/dev/null | grep -q 'Paired: yes'; then

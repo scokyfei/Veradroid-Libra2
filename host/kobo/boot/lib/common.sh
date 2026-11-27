@@ -256,5 +256,3 @@ userstore_check() {
     echo "$uc_line" >> "$VD/logs/last-stop.log" 2>/dev/null
     [ -z "$uc_bad" ]
 }
-
-storage_mount || true

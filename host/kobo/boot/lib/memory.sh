@@ -146,7 +146,7 @@ readahead_restore() {
     rm -f "$W/readahead.saved"
 }
 
-TUNE_VM="vfs_cache_pressure:VM_VFS_CACHE_PRESSURE min_free_kbytes:VM_MIN_FREE_KB"
+TUNE_VM="vfs_cache_pressure:VM_VFS_CACHE_PRESSURE min_free_kbytes:VM_MIN_FREE_KB dirty_background_ratio:VM_DIRTY_BG_RATIO dirty_ratio:VM_DIRTY_RATIO"
 tune_apply() {
     t "profile: kobo libra2 ($(uname -r), fw $(kobo_firmware), MemTotal $(awk '/^MemTotal:/{print $2}' /proc/meminfo) kB)"
     for kv in $TUNE_VM; do

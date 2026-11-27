@@ -97,7 +97,12 @@ display_start() {
     echo $! > "$W/epd.pid"
     rot_deg > "$W/rotate"
     touch "$W/rotate.live"
-    usleep 500000
+    _ei=0
+    while [ $_ei -lt 15 ]; do
+        [ -p "$X/epd.fifo" ] && [ -f "$X/fb2.ok" ] && break
+        usleep 50000
+        _ei=$((_ei + 1))
+    done
     t "display: bridge pid $(cat "$W/epd.pid")"
 }
 
@@ -213,6 +218,54 @@ alarmfix_mount() {
     return 0
 }
 
+# Single-page virtual framebuffer (/dev/kfb/onepage): both SurfaceFlinger FB buffers alias page 0
+# of /dev/kfb/fb so page 1 is never faulted in tmpfs, saving 8.1 MB of locked RAM on 512 MB Kobo.
+# Supports native one-page gralloc.default.so or exact-byte-verified Thumb-2 patch (same safety model
+# as alarmfix_prepare). Controlled by KFB_ONEPAGE=1 (0 disables cleanly).
+ONEPAGE_LIB=system/lib/hw/gralloc.default.so
+ONEPAGE_OFF1=5362; ONEPAGE_OLD1=09f10109a844a145; ONEPAGE_NEW1=09f1010900bfa145
+ONEPAGE_OFF2=6638; ONEPAGE_OLD2=3146ff22fff7c6eb; ONEPAGE_NEW2=7108ff22fff7c6eb
+onepage_prepare() {
+    rm -rf "$W/onepage" "$X/onepage"
+    [ "${KFB_ONEPAGE:-1}" = 0 ] && return 0
+    [ "${KFB_HWC:-1}" = 1 ] && [ ! -f "$X/hwc.off" ] || return 0
+    [ -f "$R/system/lib/hw/hwcomposer.kindle.so" ] && grep -q '/dev/kfb/onepage' "$R/system/lib/hw/hwcomposer.kindle.so" 2>/dev/null || return 0
+    op_src=$R/$ONEPAGE_LIB; [ -f "$op_src" ] || return 0
+    if grep -q '/dev/kfb/onepage' "$op_src" 2>/dev/null; then
+        touch "$X/onepage" 2>/dev/null && chmod 644 "$X/onepage" 2>/dev/null || true
+        t "onepage: native gralloc support enabled (saves 8.1 MB tmpfs RAM)"
+        return 0
+    fi
+    [ "$(alarmfix_hex "$op_src" $ONEPAGE_OFF1 8)" = $ONEPAGE_OLD1 ] && [ "$(alarmfix_hex "$op_src" $ONEPAGE_OFF2 8)" = $ONEPAGE_OLD2 ] || return 0
+    mkdir -p "$W/onepage" && cp "$op_src" "$W/onepage/gralloc.so" || { rm -rf "$W/onepage"; return 0; }
+    alarmfix_put "$W/onepage/gralloc.so" $ONEPAGE_OFF1 $ONEPAGE_NEW1
+    alarmfix_put "$W/onepage/gralloc.so" $ONEPAGE_OFF2 $ONEPAGE_NEW2
+    if [ "$(alarmfix_hex "$W/onepage/gralloc.so" $ONEPAGE_OFF1 8)" = $ONEPAGE_NEW1 ] &&
+       [ "$(alarmfix_hex "$W/onepage/gralloc.so" $ONEPAGE_OFF2 8)" = $ONEPAGE_NEW2 ] &&
+       [ "$(wc -c < "$W/onepage/gralloc.so")" = "$(wc -c < "$op_src")" ]; then
+        chmod 755 "$W/onepage/gralloc.so"
+        touch "$X/onepage" 2>/dev/null && chmod 644 "$X/onepage" 2>/dev/null || true
+        t "onepage: gralloc.default.so patched for single-page /dev/kfb/fb (saves 8.1 MB tmpfs RAM)"
+    else
+        rm -rf "$W/onepage" "$X/onepage"
+        t "onepage: patching copy failed, falling back to double-buffered fb"
+    fi
+    return 0
+}
+onepage_mount() {
+    [ -s "$W/onepage/gralloc.so" ] || return 0
+    mkdir -p "$R/dev/vdlib" && cp "$W/onepage/gralloc.so" "$R/dev/vdlib/gralloc.default.so" && chmod 755 "$R/dev/vdlib/gralloc.default.so" &&
+        mount --bind "$R/dev/vdlib/gralloc.default.so" "$R/$ONEPAGE_LIB"
+    if [ "$(alarmfix_hex "$R/$ONEPAGE_LIB" $ONEPAGE_OFF1 8)" = $ONEPAGE_NEW1 ] &&
+       [ "$(alarmfix_hex "$R/$ONEPAGE_LIB" $ONEPAGE_OFF2 8)" = $ONEPAGE_NEW2 ]; then
+        return 0
+    fi
+    umount "$R/$ONEPAGE_LIB" 2>/dev/null || true
+    rm -f "$R/dev/vdlib/gralloc.default.so" "$X/onepage"
+    echo "veradroid: onepage gralloc patch not mounted, reverting to double-buffered fb" >&2
+    return 0
+}
+
 # Drop CAP_BLOCK_SUSPEND and CAP_WAKE_ALARM from healthd so it cannot arm 10-min CLOCK_BOOTTIME_ALARM
 # wakeups or hold EPOLLWAKEUP wakeup sources while frozen. NOCAP_FIX=0 disables.
 nocap_mount() {
@@ -309,6 +362,7 @@ container_start() {
         fi
     fi
     alarmfix_prepare
+    onepage_prepare
     sysfont_prepare
     type skia_opt_sync >/dev/null 2>&1 && skia_opt_sync
     fstrim_defuse
@@ -342,92 +396,8 @@ container_start() {
             break
         done
     fi
-    # Koboweread: switch WeRead WRBook & WRReader SQLite databases to WAL mode offline (before Android starts)
-    # so concurrent reads/writes never block main-thread queries behind rollback journal locks.
-    if [ -x /mnt/onboard/.adds/koreader/luajit ] && [ -f /mnt/onboard/.adds/koreader/libs/libsqlite3.so.0 ]; then
-        for wr_db in "$SYS"/data/data/com.tencent.weread.eink/databases/[0-9]*/WRBook \
-                     "$SYS"/data/data/com.tencent.weread.eink/databases/[0-9]*/WRReader; do
-            [ -f "$wr_db" ] || continue
-            # SQLite header byte 18: 1 = legacy journal, 2 = WAL
-            wr_jm=$(dd if="$wr_db" bs=1 skip=18 count=1 2>/dev/null | od -An -tu1 | tr -d ' \n')
-            if [ "$wr_jm" = 2 ]; then
-                # Periodic offline WAL checkpoint(TRUNCATE) + PRAGMA optimize when -wal >= 2MB or >= 7 days
-                wr_name=$(basename "$wr_db")
-                if [ -f "${wr_db}-wal" ]; then
-                    wr_wal_sz=$(wc -c < "${wr_db}-wal" 2>/dev/null || echo 0)
-                else
-                    wr_wal_sz=0
-                fi
-                wr_stamp="$SYS/data/local/tmp/kobo-db-maint.$wr_name.stamp"
-                wr_now=$(date +%s 2>/dev/null || echo 0)
-                wr_last=$(stat -c %Y "$wr_stamp" 2>/dev/null || echo 0)
-                if [ "${wr_wal_sz:-0}" -ge 2097152 ] 2>/dev/null || [ $((wr_now - wr_last)) -ge 604800 ] 2>/dev/null; then
-                    wr_own=$(stat -c '%u:%g' "$wr_db" 2>/dev/null || echo "10010:10010")
-                    wr_mod=$(stat -c '%a' "$wr_db" 2>/dev/null || echo "600")
-                    WR_DB="$wr_db" LD_LIBRARY_PATH=/mnt/onboard/.adds/koreader/libs /mnt/onboard/.adds/koreader/luajit -e '
-local ffi = require("ffi")
-ffi.cdef[[
-typedef struct sqlite3 sqlite3;
-int sqlite3_open_v2(const char *, sqlite3 **, int, const char *);
-int sqlite3_exec(sqlite3 *, const char *, void *, void *, char **);
-int sqlite3_busy_timeout(sqlite3 *, int); int sqlite3_close(sqlite3 *);
-]]
-local lib = ffi.load("/mnt/onboard/.adds/koreader/libs/libsqlite3.so.0")
-local pdb = ffi.new("sqlite3 *[1]")
-if lib.sqlite3_open_v2(os.getenv("WR_DB"), pdb, 2, nil) ~= 0 then os.exit(1) end
-local db = pdb[0]; lib.sqlite3_busy_timeout(db, 5000)
-lib.sqlite3_exec(db, "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;", nil, nil, nil)
-lib.sqlite3_close(db)
-' 2>/dev/null && {
-                        chown "$wr_own" "$wr_db" "${wr_db}-wal" "${wr_db}-shm" 2>/dev/null || true
-                        chmod "$wr_mod" "$wr_db" 2>/dev/null || true
-                        mkdir -p "$SYS/data/local/tmp" 2>/dev/null || true
-                        touch "$wr_stamp" 2>/dev/null || true
-                        t "container: SQLite maint $wr_name (wal=${wr_wal_sz}B -> truncated + optimize)"
-                    } || true
-                fi
-                continue
-            fi
-            wr_own=$(stat -c '%u:%g' "$wr_db" 2>/dev/null || echo "10010:10010")
-            wr_mod=$(stat -c '%a' "$wr_db" 2>/dev/null || echo "600")
-            wr_bk="$SYS/data/local/tmp/wal-backup/$(basename "$wr_db")"
-            if [ ! -f "$wr_bk" ]; then
-                mkdir -p "$SYS/data/local/tmp/wal-backup" 2>/dev/null || true
-                cp "$wr_db" "$wr_bk.tmp" 2>/dev/null && mv -f "$wr_bk.tmp" "$wr_bk" || true
-            fi
-            wr_res=$(WR_DB="$wr_db" LD_LIBRARY_PATH=/mnt/onboard/.adds/koreader/libs /mnt/onboard/.adds/koreader/luajit -e '
-local ffi = require("ffi")
-ffi.cdef[[
-typedef struct sqlite3 sqlite3; typedef struct sqlite3_stmt sqlite3_stmt;
-int sqlite3_open_v2(const char *, sqlite3 **, int, const char *);
-int sqlite3_prepare_v2(sqlite3 *, const char *, int, sqlite3_stmt **, const char **);
-int sqlite3_step(sqlite3_stmt *); const unsigned char *sqlite3_column_text(sqlite3_stmt *, int);
-int sqlite3_finalize(sqlite3_stmt *); int sqlite3_close(sqlite3 *);
-int sqlite3_busy_timeout(sqlite3 *, int);
-]]
-local lib = ffi.load("/mnt/onboard/.adds/koreader/libs/libsqlite3.so.0")
-local pdb = ffi.new("sqlite3 *[1]")
-if lib.sqlite3_open_v2(os.getenv("WR_DB"), pdb, 2, nil) ~= 0 then os.exit(1) end
-local db = pdb[0]; lib.sqlite3_busy_timeout(db, 5000)
-local function one(sql)
-  local st = ffi.new("sqlite3_stmt *[1]")
-  if lib.sqlite3_prepare_v2(db, sql, -1, st, nil) ~= 0 then os.exit(2) end
-  local rc, v = lib.sqlite3_step(st[0]), ""
-  if rc == 100 then local t = lib.sqlite3_column_text(st[0], 0); v = t ~= nil and ffi.string(t) or "" end
-  lib.sqlite3_finalize(st[0]); return v
-end
-if one("PRAGMA quick_check") ~= "ok" then lib.sqlite3_close(db); os.exit(3) end
-one("PRAGMA journal_mode=wal")
-local m = one("PRAGMA journal_mode")
-lib.sqlite3_close(db)
-io.write(m)
-' 2>/dev/null || true)
-            chown "$wr_own" "$wr_db" 2>/dev/null || true
-            chmod "$wr_mod" "$wr_db" 2>/dev/null || true
-            rm -f "${wr_db}-wal" "${wr_db}-shm" 2>/dev/null || true
-            t "container: SQLite WAL $(basename "$wr_db") -> ${wr_res:-failed}"
-        done
-    fi
+    # WeRead SQLite WAL conversion & periodic checkpoint run inside run_in_ns() using Android's
+    # built-in /system/xbin/sqlite3 (no dependency on KOReader luajit).
     if [ -f "$SYS/data/system/uiderrors.txt" ]; then
         wc -l < "$SYS/data/system/uiderrors.txt" 2>/dev/null | tr -d ' ' > "$W/uiderr.lines"
     else
@@ -494,7 +464,8 @@ run_in_ns() {
     mount -t proc proc "$R/proc" || exit 1
     [ -f "$W/cmdline" ] && mount --bind "$W/cmdline" "$R/proc/cmdline"
     mkdir -p "$R/acct" 2>/dev/null || true
-    mount -t tmpfs -o size=4m,mode=755 tmpfs "$R/acct" 2>/dev/null || true
+    # Only mount /acct tmpfs when kernel has cgroups; Kobo 4.1.15 has CONFIG_CGROUPS=n.
+    [ -f /proc/cgroups ] && mount -t tmpfs -o size=4m,mode=755 tmpfs "$R/acct" 2>/dev/null || true
 
     mount -t sysfs -o ro sysfs "$R/sys" || exit 1
     for d in sys/fs/selinux sys/fs/bpf sys/fs/pstore sys/kernel/tracing; do
@@ -555,7 +526,55 @@ run_in_ns() {
 
     sysfont_mount
     alarmfix_mount
+    onepage_mount
     nocap_mount
+
+    # Switch WeRead WRBook & WRReader SQLite DBs to WAL mode and run periodic offline checkpoint
+    # using Android's built-in /system/xbin/sqlite3 (no KOReader dependency).
+    if [ -x "$R/system/xbin/sqlite3" ]; then
+        for wr_db in "$R"/data/data/com.tencent.weread.eink/databases/[0-9]*/WRBook \
+                     "$R"/data/data/com.tencent.weread.eink/databases/[0-9]*/WRReader; do
+            [ -f "$wr_db" ] || continue
+            wr_rel=${wr_db#$R}
+            wr_name=${wr_db##*/}
+            wr_jm=$(dd if="$wr_db" bs=1 skip=18 count=1 2>/dev/null | od -An -tu1 | tr -d ' \n')
+            if [ "$wr_jm" = 2 ]; then
+                wr_wal_sz=0
+                [ -f "${wr_db}-wal" ] && wr_wal_sz=$(wc -c < "${wr_db}-wal" 2>/dev/null || echo 0)
+                wr_stamp="$R/data/local/tmp/kobo-db-maint.$wr_name.stamp"
+                wr_now=$(date +%s 2>/dev/null || echo 0)
+                wr_last=$(stat -c %Y "$wr_stamp" 2>/dev/null || echo 0)
+                if [ "${wr_wal_sz:-0}" -ge 2097152 ] 2>/dev/null || [ $((wr_now - wr_last)) -ge 604800 ] 2>/dev/null; then
+                    wr_own=$(stat -c '%u:%g' "$wr_db" 2>/dev/null || echo "10010:10010")
+                    wr_mod=$(stat -c '%a' "$wr_db" 2>/dev/null || echo "600")
+                    if chroot "$R" /system/bin/sh -c "LD_PRELOAD=/system/lib/libvdshim.so:/system/lib/libkobo_madvise.so /system/xbin/sqlite3 -cmd '.timeout 5000' \"$wr_rel\" 'PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;'" >/dev/null 2>&1; then
+                        chown "$wr_own" "$wr_db" "${wr_db}-wal" "${wr_db}-shm" 2>/dev/null || true
+                        chmod "$wr_mod" "$wr_db" 2>/dev/null || true
+                        mkdir -p "$R/data/local/tmp" 2>/dev/null || true
+                        touch "$wr_stamp" 2>/dev/null || true
+                        t "container: SQLite maint $wr_name (wal=${wr_wal_sz}B -> truncated + optimize)"
+                    fi
+                fi
+                continue
+            fi
+            wr_own=$(stat -c '%u:%g' "$wr_db" 2>/dev/null || echo "10010:10010")
+            wr_mod=$(stat -c '%a' "$wr_db" 2>/dev/null || echo "600")
+            wr_bk="$R/data/local/tmp/wal-backup/$wr_name"
+            if [ ! -f "$wr_bk" ]; then
+                mkdir -p "$R/data/local/tmp/wal-backup" 2>/dev/null || true
+                cp "$wr_db" "$wr_bk.tmp" 2>/dev/null && mv -f "$wr_bk.tmp" "$wr_bk" || true
+            fi
+            wr_qc=$(chroot "$R" /system/bin/sh -c "LD_PRELOAD=/system/lib/libvdshim.so:/system/lib/libkobo_madvise.so /system/xbin/sqlite3 -cmd '.timeout 5000' \"$wr_rel\" 'PRAGMA quick_check;'" 2>/dev/null | tr -d '\r\n')
+            wr_res=failed
+            if [ "$wr_qc" = ok ]; then
+                wr_res=$(chroot "$R" /system/bin/sh -c "LD_PRELOAD=/system/lib/libvdshim.so:/system/lib/libkobo_madvise.so /system/xbin/sqlite3 -cmd '.timeout 5000' \"$wr_rel\" 'PRAGMA journal_mode=wal;'" 2>/dev/null | tr -d '\r\n')
+            fi
+            chown "$wr_own" "$wr_db" 2>/dev/null || true
+            chmod "$wr_mod" "$wr_db" 2>/dev/null || true
+            rm -f "${wr_db}-wal" "${wr_db}-shm" 2>/dev/null || true
+            t "container: SQLite WAL $wr_name -> ${wr_res:-failed}"
+        done
+    fi
 
     # Optional rebuilt non-debuggable boot image (tools/kobo/compile-boot-nodebug.sh):
     # bind-mount over /system/framework/arm/boot*.{art,oat} unless disabled.

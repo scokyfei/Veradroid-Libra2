@@ -225,6 +225,15 @@ final class Books {
     }
 
     private static boolean wanted(String n) {
+        // Kobo Libra 2 built-in CJK & regular reading fonts (/usr/local/Trolltech/QtEmbedded-4.6.2-arm/lib/fonts)
+        if (n.equals("ub_arudjingxihei.ttf") || n.equals("kbj-tsukuminpr6n-rb.ttf")
+                || n.equals("kbj-udkakugopr6n-m.ttf") || n.equals("gothic mb101.otf")
+                || n.equals("ryumin.otf") || n.equals("kobonickel.ttf")
+                || n.equals("caecilia.ttf") || n.equals("amasis.ttf")
+                || n.equals("avenir.ttf") || n.equals("georgia.ttf")
+                || n.equals("malabar.ttf") || n.equals("rakutenserifapp-regular.ttf")
+                || n.equals("rakutensansuiapp-regular.ttf")) return true;
+        // Legacy / user-placed CJK & Kindle font names
         if (n.contains("stsong") || n.contains("stheiti")) return true;
         if (n.contains("wenkai") || n.contains("kaiti") || n.contains("kai")) return true;
         if (n.startsWith("bookerly-regular") || n.startsWith("baskerville-regular")) return true;
@@ -238,6 +247,19 @@ final class Books {
 
     private static String label(String file) {
         String n = file.toLowerCase(Locale.US);
+        if (n.equals("ub_arudjingxihei.ttf")) return "晶熙黑体（Kobo）";
+        if (n.equals("kbj-tsukuminpr6n-rb.ttf")) return "筑紫明朝（Kobo）";
+        if (n.equals("kbj-udkakugopr6n-m.ttf")) return "UD 角黑（Kobo）";
+        if (n.equals("gothic mb101.otf")) return "Gothic MB101（Kobo）";
+        if (n.equals("ryumin.otf")) return "丽明朝（Kobo）";
+        if (n.equals("kobonickel.ttf")) return "Kobo Nickel";
+        if (n.equals("caecilia.ttf")) return "Caecilia（英文）";
+        if (n.equals("amasis.ttf")) return "Amasis（英文）";
+        if (n.equals("avenir.ttf")) return "Avenir（英文）";
+        if (n.equals("georgia.ttf")) return "Georgia（英文）";
+        if (n.equals("malabar.ttf")) return "Malabar（英文）";
+        if (n.equals("rakutenserifapp-regular.ttf")) return "Rakuten Serif（英文）";
+        if (n.equals("rakutensansuiapp-regular.ttf")) return "Rakuten Sans（英文）";
         if (n.contains("stsong")) return n.contains("tc") ? "宋体（繁）" : "宋体（Kobo）";
         if (n.contains("stheiti")) return n.contains("tc") ? "黑体（繁）" : "黑体（Kobo）";
         if (n.contains("wenkai")) return "楷书（霞鹜文楷）";

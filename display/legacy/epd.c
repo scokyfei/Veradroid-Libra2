@@ -830,7 +830,22 @@ static void rgba_to_y8_rot(const uint8_t *src, int x, int y, int w, int h, uint8
         for (int j = 0; j < h; j++) {
             const uint8_t *p = src + (size_t)(y + j) * stride + (size_t)x * 4;
             uint8_t *o = dst + (size_t)(H - 1 - (y + j)) * W + (VW - 1 - x);
-            for (int i = 0; i < w; i++, p += 4)
+            int i = 0;
+#ifdef __ARM_NEON
+            const uint8x8_t cr = vdup_n_u8(77), cg = vdup_n_u8(151), cb = vdup_n_u8(28);
+            for (; i + 16 <= w; i += 16, p += 64, o -= 16) {
+                uint8x16x4_t v = vld4q_u8(p);
+                uint16x8_t lo = vmull_u8(vget_low_u8(v.val[0]), cr), hi = vmull_u8(vget_high_u8(v.val[0]), cr);
+                lo = vmlal_u8(lo, vget_low_u8(v.val[1]), cg); hi = vmlal_u8(hi, vget_high_u8(v.val[1]), cg);
+                lo = vmlal_u8(lo, vget_low_u8(v.val[2]), cb); hi = vmlal_u8(hi, vget_high_u8(v.val[2]), cb);
+                uint8x8_t ylo = vrev64_u8(vshrn_n_u16(lo, 8));
+                uint8x8_t yhi = vrev64_u8(vshrn_n_u16(hi, 8));
+                uint8_t *d = o - 15;
+                vst1q_u8(d, vcombine_u8(yhi, ylo));
+                if (!lut_is_id) for (int k = 0; k < 16; k++) d[k] = lut[d[k]];
+            }
+#endif
+            for (; i < w; i++, p += 4)
                 *o-- = lut[(77u * p[0] + 151u * p[1] + 28u * p[2]) >> 8];
         }
         return;

@@ -39,6 +39,7 @@ extern int __system_property_read(const struct prop_info *, char *, char *);
 #define RTLD_LAZY       1
 #define PRIO_PROCESS    0
 #define ARM_NR_MADVISE  220L
+#define ERR_EBADF       9
 #define ERR_ENOSYS      38
 #define O_RDWR_CLOEXEC  (2 | 02000000)
 
@@ -54,13 +55,21 @@ struct kobo_madv_req {
 static void maybe_init_weread_opt(void);
 static int is_weread_proc(void);
 
+static volatile int madv_nosys = 0;
+static volatile int madv_fd = -1;
+static volatile int madv_fd_pid = 0;
+static volatile int madv_lock = 0;
+
 int madvise(void *addr, size_t length, int advice)
 {
     maybe_init_weread_opt();
     int saved_errno = *__errno();
-    int rc = (int)syscall(ARM_NR_MADVISE, addr, length, advice);
-    if (rc == 0 || *__errno() != ERR_ENOSYS) {
-        return rc;
+    if (!madv_nosys) {
+        int rc = (int)syscall(ARM_NR_MADVISE, addr, length, advice);
+        if (rc == 0 || *__errno() != ERR_ENOSYS) {
+            return rc;
+        }
+        madv_nosys = 1;
     }
 
     if (advice == 4 || (advice >= 0 && advice <= 2)) {
@@ -68,12 +77,50 @@ int madvise(void *addr, size_t length, int advice)
         req.start = (uint32_t)(uintptr_t)addr;
         req.length = (uint32_t)length;
         req.advice = (uint32_t)advice;
+        unsigned long cmd = (advice == 4) ? KOBO_IOCTL_DISCARD : KOBO_IOCTL_HINT;
+
+        /* Cache /dev/kobo_madvise fd per non-root PID (excludes zygote & init which run as uid 0,
+           so zygote never leaks an unexpected open fd across fork). Cuts 4 syscalls -> 1 ioctl. */
+        int pid = getpid();
+        if (__builtin_expect(madv_fd_pid == pid, 1)) {
+            int cfd = madv_fd;
+            if (__builtin_expect(cfd >= 0, 1)) {
+                int rc = ioctl(cfd, cmd, &req);
+                if (__builtin_expect(rc == 0 || *__errno() != ERR_EBADF, 1)) {
+                    int ioctl_errno = *__errno();
+                    *__errno() = (rc == 0) ? saved_errno : ioctl_errno;
+                    return rc;
+                }
+            }
+        }
+
+        if (getuid() > 0 && __sync_lock_test_and_set(&madv_lock, 1) == 0) {
+            int cfd = (madv_fd_pid == pid) ? madv_fd : -1;
+            if (cfd < 0) {
+                cfd = open("/dev/kobo_madvise", O_RDWR_CLOEXEC);
+                if (cfd >= 0) {
+                    madv_fd = cfd;
+                    __sync_synchronize();
+                    madv_fd_pid = pid;
+                }
+            }
+            __sync_lock_release(&madv_lock);
+            if (cfd >= 0) {
+                int rc = ioctl(cfd, cmd, &req);
+                if (rc == 0 || *__errno() != ERR_EBADF) {
+                    int ioctl_errno = *__errno();
+                    *__errno() = (rc == 0) ? saved_errno : ioctl_errno;
+                    return rc;
+                }
+                /* Fall through to transient open if app closed cached fd */
+            }
+        }
 
         int fd = open("/dev/kobo_madvise", O_RDWR_CLOEXEC);
         if (fd < 0) {
             return -1;
         }
-        rc = ioctl(fd, advice == 4 ? KOBO_IOCTL_DISCARD : KOBO_IOCTL_HINT, &req);
+        int rc = ioctl(fd, cmd, &req);
         int ioctl_errno = *__errno();
         close(fd);
         *__errno() = (rc == 0) ? saved_errno : ioctl_errno;
@@ -608,6 +655,8 @@ static void *weread_seg_opt_thread(void *unused)
                 const char *r = load_weread_opt_jar(env, app, "com.tencent.weread.eink:seg");
                 if (say) say(4, "KoboWeRead", "SEG_OPT_JAR result=%s", r);
             }
+            /* Detach from ART so we do not hold a permanent JNI thread/stack while sleeping. */
+            ((int (*)(JavaVMPtr))((*vm)[5]))(vm);
         }
     }
     if (say) say(4, "KoboWeRead", "SEG_OPT ready env=%p", (void *)env);
@@ -615,7 +664,7 @@ static void *weread_seg_opt_thread(void *unused)
     int ticks = 0;
     for (;;) {
         lower_all_threads_nice8();
-        int step = (ticks < 20) ? 2 : 10;
+        int step = (ticks < 10) ? 2 : (ticks < 40) ? 10 : 60;
         usleep((unsigned int)step * 1000000u);
         ticks += step;
     }
@@ -941,10 +990,10 @@ int __system_property_get(const char *name, char *value)
     const char *setting = NULL;
     if (name && value) {
         if (is_weread_proc()) {
-            if (str_eq(name, "dalvik.vm.gctype")) setting = "MS";
-            else if (str_eq(name, "dalvik.vm.heapminfree")) setting = "4m";
-            else if (str_eq(name, "dalvik.vm.heapmaxfree")) setting = "8m";
-            else if (str_eq(name, "dalvik.vm.heaptargetutilization")) setting = "0.75";
+            if (str_eq(name, "dalvik.vm.gctype")) setting = "CMS";
+            else if (str_eq(name, "dalvik.vm.heapminfree")) setting = "10m";
+            else if (str_eq(name, "dalvik.vm.heapmaxfree")) setting = "20m";
+            else if (str_eq(name, "dalvik.vm.heaptargetutilization")) setting = "0.62";
             else if (str_eq(name, "dalvik.vm.heapgrowthlimit")) setting = "96m";
             else if (str_eq(name, "dalvik.vm.usejit")) setting = "true";
             else if (str_eq(name, "dalvik.vm.usejitprofiles")) setting = "true";
@@ -1001,9 +1050,9 @@ static void configure_weread_art_heap(const char *proc, int (*say)(int, const ch
     }
 }
 
-static void *other_app_skia_opt_thread(void *unused)
+static void *other_app_skia_opt_thread(void *arg)
 {
-    (void)unused;
+    int boost_cache = (arg != NULL);
     usleep(400000);
     void *log = dlopen("liblog.so", RTLD_LAZY);
     int (*say)(int, const char *, const char *, ...) =
@@ -1014,13 +1063,17 @@ static void *other_app_skia_opt_thread(void *unused)
         install_neon_blit(skia, say);
         install_neon_color(skia, say);
 #endif
-        unsigned (*set_lim)(unsigned) = (unsigned (*)(unsigned))dlsym(skia, "_ZN10SkGraphics17SetFontCacheLimitEj");
-        int (*set_cnt)(int) = (int (*)(int))dlsym(skia, "_ZN10SkGraphics22SetFontCacheCountLimitEi");
-        unsigned (*get_lim)(void) = (unsigned (*)(void))dlsym(skia, "_ZN10SkGraphics17GetFontCacheLimitEv");
-        if (set_lim) set_lim(8u << 20);
-        if (set_cnt) set_cnt(4096);
-        if (say && get_lim)
-            say(4, "KoboWeRead", "SKIA_ALL_APP limit=%u count_limit=4096", get_lim());
+        if (boost_cache) {
+            unsigned (*set_lim)(unsigned) = (unsigned (*)(unsigned))dlsym(skia, "_ZN10SkGraphics17SetFontCacheLimitEj");
+            int (*set_cnt)(int) = (int (*)(int))dlsym(skia, "_ZN10SkGraphics22SetFontCacheCountLimitEi");
+            unsigned (*get_lim)(void) = (unsigned (*)(void))dlsym(skia, "_ZN10SkGraphics17GetFontCacheLimitEv");
+            if (set_lim) set_lim(8u << 20);
+            if (set_cnt) set_cnt(4096);
+            if (say && get_lim)
+                say(4, "KoboWeRead", "SKIA_ALL_APP limit=%u count_limit=4096", get_lim());
+        } else if (say) {
+            say(4, "KoboWeRead", "SKIA_SYS_APP neon_only=1");
+        }
     }
     return NULL;
 }
@@ -1085,6 +1138,8 @@ static void *weread_opt_thread(void *unused)
             } else if (say) {
                 say(4, "KoboWeRead", "WEBVIEW_POOL skipped=no_app");
             }
+            /* Detach from ART so we do not hold a permanent JNI thread/stack while sleeping. */
+            ((int (*)(JavaVMPtr))((*vm)[5]))(vm);
         }
     } else if (say) {
         say(4, "KoboWeRead", "WEBVIEW_POOL skipped=no_vm get_vms=%p nvms=%d", (void *)get_vms, nvms);
@@ -1097,7 +1152,7 @@ static void *weread_opt_thread(void *unused)
 #ifdef __ARM_NEON
         refresh_font_gamma();
 #endif
-        int step = (ticks < 30) ? 2 : 15;
+        int step = (ticks < 20) ? 2 : (ticks < 60) ? 10 : 60;
         usleep((unsigned int)step * 1000000u);
         ticks += step;
     }
@@ -1153,8 +1208,11 @@ static void maybe_init_weread_opt(void)
         int fd = open("/data/local/tmp/kobo-skia-all", 0);
         if (fd >= 0) {
             close(fd);
+            /* Keep NEON blitting for all apps, but avoid inflating Skia glyph cache to 8 MB
+               in resident system/launcher/IME processes on 512 MB RAM. */
+            int is_sys = str_starts(cmd, "com.veradroid.") || str_starts(cmd, "com.android.") || str_starts(cmd, "android.");
             long tid = 0;
-            if (pthread_create(&tid, NULL, other_app_skia_opt_thread, NULL) == 0)
+            if (pthread_create(&tid, NULL, other_app_skia_opt_thread, is_sys ? NULL : (void *)1) == 0)
                 pthread_detach(tid);
         }
     }

@@ -48,6 +48,7 @@ input_touch_start() {
         --flag "$W/nogestures" --inject "$W/inject" \
         --gconf "$W/gestures" --fg "$X/fg" \
         --epd-fifo "$X/epd.fifo" --sleep-flag "$X/ctl/sleep" \
+        --touch-stamp "$W/lastinput" \
         --rt "${INPUT_RT:-5}" $(input_cpufreq_arg) $(rot_args) $extra >"$W/input.err" 2>&1 &
     echo $! > "$W/input.pid"
 

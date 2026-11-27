@@ -339,8 +339,9 @@ compile_nocode() { # pkg
     return 1
 }
 compile_app_uid() { awk -v p="$1" '$1 == p { print $2; exit }' $SYS/data/system/packages.list 2>/dev/null; }
-compile_app_running() { # pkg
-    car_u=$(compile_app_uid "$1"); [ -n "$car_u" ] || return 1
+compile_app_running() { # pkg [cached_uid]
+    pidof "$1" >/dev/null 2>&1 && return 0
+    car_u=${2:-$(compile_app_uid "$1")}; [ -n "$car_u" ] || return 1
     # 经 cat 读：busybox awk 打不开已退出进程的 status 时会提前中止导致误判
     cat /proc/[0-9]*/status 2>/dev/null | awk -v u="$car_u" '/^Uid:/ { if ($2 == u) { f = 1; exit } } END { exit !f }'
 }
@@ -399,6 +400,8 @@ compile_babysit_stop() { # 原因 包 日志
 # 编译失败只是应用继续用解释执行，总比让 lowmemorykiller 杀前台应用或让机器换页卡死好。
 compile_babysit() { # cmd 的 pid [包]
     killed=; cbs_miss=; active_s=0; last_t=$(cut -d. -f1 /proc/uptime)
+    cbs_uid=; [ -n "$2" ] && cbs_uid=$(compile_app_uid "$2")
+    cbs_ionice=0; command -v ionice >/dev/null 2>&1 && cbs_ionice=1
     # 没有能用代码的应用（compile_nocode，开始编之前判断：-f 一开始就把旧 odex 删了）：到了前台 / 起了进程也不停
     nocode=; [ -n "$2" ] && [ -f $W/compile.nocode_now ] && nocode=1
     while kill -0 "$1" 2>/dev/null; do
@@ -412,7 +415,7 @@ compile_babysit() { # cmd 的 pid [包]
             continue
         fi
         # 单轮最多累计 10s，避免刚解冻瞬间把整段冻结间隔算进有效编译时间
-        [ "$dt" -gt 10 ] && dt=2
+        [ "$dt" -gt 10 ] && dt=3
         active_s=$((active_s + dt))
         # 已经决定停：cmd 还没返回时每一轮都再停一次这个包的 dex2oat / patchoat，不记日志
         [ -n "$2" ] && [ -n "$killed" ] && [ "$killed" != memory ] && compile_preempt_pkg "$2"
@@ -421,7 +424,7 @@ compile_babysit() { # cmd 的 pid [包]
             compile_babysit_stop foreground "$2" "compile: $2 came to the foreground, stopping its dexopt (will finish after it leaves the foreground)"
         fi
         # 编着的时候这个应用起了进程（点开了 / 后台服务被拉起）：它拿到的是没写完的 odex，停掉，等它退出再编
-        if [ -n "$2" ] && [ -z "$killed" ] && [ -z "$nocode" ] && compile_app_running "$2"; then
+        if [ -n "$2" ] && [ -z "$killed" ] && [ -z "$nocode" ] && compile_app_running "$2" "$cbs_uid"; then
             compile_babysit_stop running "$2" "compile: $2 started while it was being compiled, stopping its dexopt (will finish after it exits)"
         fi
         # 用户在用、内存紧：停掉，等空闲再编（无可用 odex 的轻量恢复编译不被中途打断）
@@ -443,14 +446,14 @@ compile_babysit() { # cmd 的 pid [包]
             for tk in /proc/$p/task/*; do
                 tid=${tk##*/}
                 renice -n 19 -p "$tid" >/dev/null 2>&1
-                command -v ionice >/dev/null 2>&1 && ionice -c 3 -p "$tid" >/dev/null 2>&1
+                [ "$cbs_ionice" = 1 ] && ionice -c 3 -p "$tid" >/dev/null 2>&1
             done
             if [ "$(mem_avail_mb)" -lt "${COMPILE_ABORT_MB:-40}" ] && [ -z "$killed" ]; then
                 t "compile: memory critically low ($(mem_avail_mb) MB available), aborting dex2oat $p"
                 kill -9 "$p" 2>/dev/null && { killed=memory; echo memory > $W/compile.abort; }
             fi
         done
-        sleep 2
+        sleep 3
     done
 }
 # 编译期间硬链接保住原来的 odex / art，避免后台编译时打开应用触发 ClassNotFoundException 或退回解释执行
@@ -487,7 +490,12 @@ compile_keep_guard() { # cmd 的 pid  oat 目录  输出文件
     while kill -0 "$1" 2>/dev/null; do
         compile_keep_divert "$2" odex; compile_keep_divert "$2" art
         [ -f "$2/.vd-new.odex" ] && [ ! -f "$2/base.odex" ] && compile_keep_put "$2" odex
-        usleep 200000 2>/dev/null || sleep 1
+        # Poll fast (200ms) only until new odex is diverted, then back off to 1s to spare single-core CPU.
+        if [ -f "$2/.vd-new.odex" ] && [ "$2/base.odex" -ef "$2/.vd-keep.odex" ]; then
+            sleep 1
+        else
+            usleep 200000 2>/dev/null || sleep 1
+        fi
     done
     compile_keep_end "$2" "$3"
 }

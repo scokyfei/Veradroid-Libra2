@@ -36,11 +36,12 @@ echo "[2/5] veradroid-input & vdbtkeys"
 $CC "$TOP/input/legacy/vinput.c" -lm -o "$OUT/veradroid-input"
 $CC "$TOP/bluetooth/vdbtkeys.c" -o "$OUT/vdbtkeys"
 
-echo "[3/5] pivot_init, vdlmk, vdloopdio, vdmkswap, vdsqueeze, vdnocap"
+echo "[3/5] pivot_init, vdlmk, vdloopdio, vdmkswap, vdsqueeze, vdnocap, vdwdhold"
 for p in pivot_init vdlmk vdloopdio vdmkswap vdsqueeze; do
     $CC "$TOP/tools/src/$p.c" -o "$OUT/$p"
 done
 $CC "$TOP/tools/vdnocap/vdnocap.c" -o "$OUT/vdnocap"
+$CC "$TOP/tools/kobo/vdwdhold.c" -o "$OUT/vdwdhold"
 
 if [ -n "${BIONIC_LIBC:-}" ] && [ -f "$BIONIC_LIBC" ]; then
     echo "[3b/5] libkobo_madvise.so (Bionic LD_PRELOAD shim)"

@@ -132,10 +132,17 @@ static int FAST_DRAG = 1;
    -8, urgent display). 0 = leave the priority alone. */
 static int RT_PRIO = 0;
 static void logf_(const char *fmt, ...);
+#ifndef SCHED_RESET_ON_FORK
+#define SCHED_RESET_ON_FORK 0x40000000
+#endif
 static void rt_setup(void)
 {
     if (RT_PRIO <= 0) return;
     struct sched_param sp; memset(&sp, 0, sizeof(sp)); sp.sched_priority = RT_PRIO > 20 ? 20 : RT_PRIO;
+    if (sched_setscheduler(0, SCHED_FIFO | SCHED_RESET_ON_FORK, &sp) == 0) {
+        logf_("priority: SCHED_FIFO %d (reset-on-fork)", sp.sched_priority);
+        return;
+    }
     if (sched_setscheduler(0, SCHED_FIFO, &sp) == 0) { logf_("priority: SCHED_FIFO %d", sp.sched_priority); return; }
     int e = errno;
     if (setpriority(PRIO_PROCESS, 0, -10) == 0) logf_("priority: SCHED_FIFO refused (%s), nice -10", strerror(e));
@@ -418,6 +425,11 @@ static void action(const char *name, const char *arg)
     if (!ACT[0]) return;
     pid_t p = fork();
     if (p == 0) {
+        /* Never let shell/action helpers inherit SCHED_FIFO real-time priority on single-core e-readers. */
+        struct sched_param sp0;
+        memset(&sp0, 0, sizeof(sp0));
+        sched_setscheduler(0, SCHED_OTHER, &sp0);
+        setpriority(PRIO_PROCESS, 0, 0);
         setsid();
         execlp("sh", "sh", ACT, name, arg ? arg : "", (char *)NULL);
         _exit(127);

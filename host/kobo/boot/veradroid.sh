@@ -182,6 +182,9 @@ fi
 rm -f "$SYS/settings.app" "$W/appprof.pkg"
 
 storage_mount || { t "storage_mount failed"; splash "VeraDroid：系统镜像挂载失败" 36; sleep 4; framework_paused && framework_start; exit 1; }
+vd_art_stack
+settings_load
+APP=${1:-$SYSTEM_APP}
 kmod_load     || { t "kmod_load failed"; splash "VeraDroid：内核模块加载失败 ($(uname -r))" 34; sleep 4; framework_paused && framework_start; exit 1; }
 [ -d "$R" ] && [ -e "$R/init" ] || { t "no Android rootfs at $R"; splash "VeraDroid：未找到 Android 系统镜像，请使用完整安装包" 34; sleep 4; framework_paused && framework_start; exit 1; }
 

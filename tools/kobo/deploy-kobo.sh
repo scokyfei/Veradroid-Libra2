@@ -42,6 +42,7 @@ for b in veradroid-epd veradroid-input pivot_init vdlmk vdloopdio vdmkswap vdnoc
     cp "$BIN_DIR/$b" "$STAGE/bin/$b"
 done
 [ -x "$BIN_DIR/resize2fs" ] && cp "$BIN_DIR/resize2fs" "$STAGE/bin/resize2fs"
+[ -x "$BIN_DIR/vdwdhold" ] && cp "$BIN_DIR/vdwdhold" "$STAGE/bin/vdwdhold"
 [ -x "$BIN_DIR/kobo-sdcard" ] && cp "$BIN_DIR/kobo-sdcard" "$STAGE/bin/kobo-sdcard"
 [ -x "$BIN_DIR/fbink-img" ] && cp "$BIN_DIR/fbink-img" "$STAGE/bin/fbink-img"
 [ -f "$BIN_DIR/libkobo_madvise.so" ] && cp "$BIN_DIR/libkobo_madvise.so" "$STAGE/bin/libkobo_madvise.so"

@@ -63,8 +63,8 @@ public class StatusBarService extends Service {
     };
     private boolean timeReceiverOn;
 
-    /** 时间只显示到分钟：在整分钟后一点点更新。以前固定每 2 分钟一次，时间最多慢 2 分钟（应用里看到 04:13，其实已经 04:14 多）。 */
-    private static long toNextMinute() { return 60000 - System.currentTimeMillis() % 60000 + 300; }
+    /** 时间只显示到分钟：由 ACTION_TIME_TICK 在整分钟准时驱动，Handler 延迟 +2s 仅作兜底避免每分钟重复刷新。 */
+    private static long toNextMinute() { return 60000 - System.currentTimeMillis() % 60000 + 2000; }
 
     public static void start(Context c) { c.startService(new Intent(c, StatusBarService.class)); }
     public static void stop(Context c) { c.stopService(new Intent(c, StatusBarService.class)); }

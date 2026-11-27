@@ -46,6 +46,7 @@ android_freeze() {
     # 进程停住以后不会再有新的脏页，放到后台写，结果一样。
     ( ( sync ) </dev/null >/dev/null 2>&1 & )
     if fz_signal; then
+        wd_release 2>/dev/null
         kill -STOP $(ns_pids) 2>/dev/null
         echo FROZEN > $FZ/state
         cpu_gov_set powersave 2>/dev/null || true
@@ -62,6 +63,7 @@ android_thaw() {
     cpu_gov_restore 2>/dev/null || true
     freezer_setup || return 1
     if fz_signal; then
+        wd_hold_signal
         kill -CONT $(ns_pids) 2>/dev/null
         echo THAWED > $FZ/state
         return 0
@@ -96,8 +98,33 @@ wd_hold() {
         rmdir $FZ/wd 2>/dev/null; return 0
     fi
 }
+# 无 cgroup（Kobo 4.1.15 CONFIG_CGROUPS=n）时的等价保护：用 vdwdhold（PTRACE_SEIZE + PTRACE_INTERRUPT）
+# 在 SIGCONT 之前单独按住 system_server 的 watchdog 线程 4 秒，避免充电屏保超过 60 秒后解冻触发 Watchdog 软重启。
+wd_hold_signal() {
+    case "$0" in *stop.sh) return 0 ;; esac
+    [ -x "${VD:-}/bin/vdwdhold" ] || return 0
+    [ "$(freezer_state)" = FROZEN ] || return 0
+    ss=$(pidof system_server 2>/dev/null | cut -d' ' -f1)
+    [ -n "$ss" ] || return 0
+    wt=; for d in /proc/$ss/task/*; do
+        [ "$(cat "$d/comm" 2>/dev/null)" = watchdog ] && { wt=${d##*/}; break; }
+    done
+    [ -n "$wt" ] || return 0
+    if "$VD/bin/vdwdhold" "$wt" 4 "$W/wdhold.pid" 2>/dev/null; then
+        t "thaw: system_server watchdog thread $wt held 4s (ptrace)"
+    fi
+    return 0
+}
 # 把 wd 子组里的线程放回 $FZ（随父组状态：父组已解冻就解冻，又被冻上就保持冻结），删掉子组
 wd_release() {
+    if [ -f "$W/wdhold.pid" ]; then
+        whp=$(cat "$W/wdhold.pid" 2>/dev/null)
+        if [ -n "$whp" ] && kill -0 "$whp" 2>/dev/null; then
+            kill -TERM "$whp" 2>/dev/null || true
+            _wi=0; while kill -0 "$whp" 2>/dev/null && [ $_wi -lt 10 ]; do usleep 20000; _wi=$((_wi + 1)); done
+        fi
+        rm -f "$W/wdhold.pid"
+    fi
     [ -d $FZ/wd ] || return 0
     for x in $(cat $FZ/wd/tasks 2>/dev/null); do echo $x > $FZ/tasks 2>/dev/null; done
     echo THAWED > $FZ/wd/freezer.state 2>/dev/null

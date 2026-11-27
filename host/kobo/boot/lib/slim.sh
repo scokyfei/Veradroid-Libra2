@@ -72,16 +72,22 @@ RC_DBG
 slim_initrc_patch() {
     _si_mode=$1   # on | off
     if [ -w "$R/init.rc" ]; then
-        if [ "$_si_mode" = on ] && [ ! -f "$VD/debugboot" ]; then
-            if grep -q '^[ 	]*start debuggerd' "$R/init.rc" 2>/dev/null; then
+        if [ "$_si_mode" = on ]; then
+            if [ ! -f "$VD/debugboot" ] && grep -q '^[ 	]*start debuggerd' "$R/init.rc" 2>/dev/null; then
                 sed -i -e 's|^[ 	]*start debuggerd$|# disabled by vd-slim: &|' \
                        -e 's|^[ 	]*start debuggerd64$|# disabled by vd-slim: &|' "$R/init.rc" \
                     && t "slim: disabled explicit start debuggerd in init.rc"
             fi
+            # Host usb.sh owns Kobo ConfigFS MTP gadget; disable Android USB gadget / adbd rc imports.
+            if grep -qE '^[ 	]*import /init\.usb(\.configfs)?\.rc$' "$R/init.rc" 2>/dev/null; then
+                sed -i -e 's|^[ 	]*import /init\.usb\.rc$|# disabled by vd-slim: &|' \
+                       -e 's|^[ 	]*import /init\.usb\.configfs\.rc$|# disabled by vd-slim: &|' "$R/init.rc" \
+                    && t "slim: disabled unused init.usb*.rc imports in init.rc"
+            fi
         else
             if grep -q '^# disabled by vd-slim: ' "$R/init.rc" 2>/dev/null; then
                 sed -i 's|^# disabled by vd-slim: ||' "$R/init.rc" \
-                    && t "slim: restored start debuggerd in init.rc"
+                    && t "slim: restored init.rc entries"
             fi
         fi
     fi
@@ -129,7 +135,7 @@ slim_block_set() {
 # 不能动的（模拟器实测：缺了 system_server 开机就崩、无限重启）：StatementService（PackageManager 要求“至少有一个 intent filter verifier”）；
 #   按源码同理的：ExtServices / ExtShared（要求这两个共享库存在）、PackageInstaller（要求恰好一个安装器）；
 #   DefaultContainerService（安装 APK）、DownloadProvider / MediaProvider（应用下载、媒体库）、Shell、SettingsProvider、InputDevices、webview。
-SLIM_PRUNE="app/CtsShimPrebuilt priv-app/CtsShimPrivPrebuilt app/WallpaperBackup priv-app/BackupRestoreConfirmation"
+SLIM_PRUNE="app/CtsShimPrebuilt priv-app/CtsShimPrivPrebuilt app/WallpaperBackup priv-app/BackupRestoreConfirmation app/HTMLViewer"
 slim_prune() {
     # 以前的版本挪走、现在不在名单里的：先放回去（名单只会因为“发现它其实不能动”而变短）
     for d in "$SYS"/slim-removed/app/* "$SYS"/slim-removed/priv-app/*; do
@@ -181,14 +187,15 @@ slim_apply() {
 # 开机后只做一次的部分（写进 PackageManager 的状态，之后一直有效）；afterboot.sh 的 AB_ONCE 段里调。
 #   MediaScannerReceiver：每次开机和每次“存储已挂载”都把整个 /sdcard（含绑进来的 Kobo 书库）扫进媒体库，开机后白烧 CPU。
 #       关的是这个广播接收器，MediaScannerConnection（应用主动请求扫描某个文件）走服务，不受影响。
-#   DownloadIdleService：空闲下载清理任务，会反复拉起 10–18 MB 的 android.process.media 常驻进程。
+#   DownloadIdleService：保留启用（禁用会导致 DownloadReceiver 在 BOOT_COMPLETED 调 JobScheduler.schedule 抛异常崩溃）；
+#       空闲时的 android.process.media 进程已由 bgnice.sh 在 90s 后温和回收。
 #   bmgr：无 Google 云端备份传输层，关闭可避免 KeyValueBackupJob 周期调度。
 slim_after_boot() {
     if [ "${SLIM:-1}" = 1 ]; then
-        adb_sh 'pm disable com.android.providers.media/com.android.providers.media.MediaScannerReceiver; pm disable com.android.providers.downloads/com.android.providers.downloads.DownloadIdleService; bmgr enable false; settings put secure backup_enabled 0' >/dev/null 2>&1
+        adb_sh 'pm disable com.android.providers.media/com.android.providers.media.MediaScannerReceiver; pm enable com.android.providers.downloads/com.android.providers.downloads.DownloadIdleService; bmgr enable false; settings put secure backup_enabled 0' >/dev/null 2>&1
         mp=$(pidof android.process.media 2>/dev/null)
         [ -n "$mp" ] && kill $mp 2>/dev/null || true
-        t "slim: boot media scan, DownloadIdleService, and cloud backup disabled"
+        t "slim: boot media scan and cloud backup disabled (DownloadIdleService kept enabled)"
     else
         adb_sh 'pm enable com.android.providers.media/com.android.providers.media.MediaScannerReceiver; pm enable com.android.providers.downloads/com.android.providers.downloads.DownloadIdleService' >/dev/null 2>&1
     fi

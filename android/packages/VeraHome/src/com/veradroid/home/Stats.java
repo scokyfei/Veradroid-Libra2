@@ -36,8 +36,15 @@ final class Stats {
         SharedPreferences sp = p(c);
         String d = day();
         long now = System.currentTimeMillis();
+        int prevPct = sp.getInt("batt." + d + ".last", -1);
+        long prevTs = sp.getLong("batt." + d + ".lastTs", 0);
+        boolean prevChg = sp.getBoolean("batt." + d + ".charging", !charging);
         int start = sp.getInt("batt." + d + ".start", -1);
         long startTs = sp.getLong("batt." + d + ".startTs", 0);
+        // Avoid rewriting usage_stats.xml every minute when battery % and charging state are unchanged.
+        if (prevPct == pct && prevChg == charging && (charging || start >= 0) && prevTs > 0 && now >= prevTs && (now - prevTs) < 600000L) {
+            return;
+        }
         if (charging) {
             start = -1;
             startTs = 0;
