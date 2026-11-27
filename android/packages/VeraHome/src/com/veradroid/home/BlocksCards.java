@@ -21,6 +21,10 @@ import android.widget.TextView;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.channels.FileLock;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.List;
@@ -83,8 +87,8 @@ final class BlocksCards {
     // ------------------------------------------------------------------ 最近用过的第三方应用：上次的画面
 
     /**
-     * 显示桥的共享缓冲（/dev/kfb/fb，两页 RGBX，Android 的逻辑尺寸）里留着刚离开的那个应用最后画的画面。
-     * 主页恢复时（自己还没画）各页抽稀取一张小灰度图，和离开主页时取的那张比，变了的那一页就是应用的画面。
+     * 显示桥的共享缓冲里留着刚离开的那个应用最后画的画面（Y8 提交帧，或旧的 RGBX 页）。
+     * 主页恢复时（自己还没画）抽稀取一张小灰度图，和离开主页时取的那张比。
      * 只读像素、不碰别的应用的数据。
      */
     private static byte[][] homeSample;
@@ -92,7 +96,7 @@ final class BlocksCards {
     private static java.nio.MappedByteBuffer fbMap;
     private static long fbMapLen;
 
-    private static synchronized java.nio.MappedByteBuffer getFbMap(File f, long mapLen) throws java.io.IOException {
+    private static java.nio.MappedByteBuffer getFbMap(File f, long mapLen) throws java.io.IOException {
         if (fbMap != null && fbMapLen == mapLen) return fbMap;
         java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r");
         try {
@@ -102,40 +106,89 @@ final class BlocksCards {
         } finally { raf.close(); }
     }
 
-    private static byte[][] sampleFb(Context c) {
+    private static void readY8Header(RandomAccessFile fb, ByteBuffer hdr) throws java.io.IOException {
+        fb.seek(0);
+        fb.readFully(hdr.array());
+    }
+
+    private static boolean activeY8(ByteBuffer hdr) {
+        // Little-endian 64-byte prefix of display/vd_y8.h.
+        return hdr.getInt(0) == 0x56445938 && hdr.getInt(4) == 1 && hdr.getInt(48) == 1;
+    }
+
+    private static byte[][] sampleY8(RandomAccessFile fb, ByteBuffer hdr, int w, int h, int step)
+            throws java.io.IOException {
+        ByteBuffer after = ByteBuffer.allocate(64).order(ByteOrder.LITTLE_ENDIAN);
+        byte[] line = new byte[(sampleW - 1) * step + 1];
+        byte[] out = new byte[sampleW * sampleH];
+        long slotBytes = ((long) w * h + 4095) & ~4095L;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            if (attempt != 0) readY8Header(fb, hdr);
+            int seq = hdr.getInt(32), slot = hdr.getInt(36);
+            if (!activeY8(hdr) || seq == 0 || slot < 0 || slot >= 2 || hdr.getInt(60) == slot ||
+                    hdr.getInt(12) != w || hdr.getInt(16) != h || hdr.getInt(20) != w ||
+                    hdr.getInt(24) != slotBytes || hdr.getInt(28) != 2 ||
+                    fb.length() < 4096 + 2 * slotBytes) continue;
+            long offset = 4096 + slot * slotBytes;
+            for (int y = 0; y < sampleH; y++) {
+                fb.seek(offset + (long) y * step * w);
+                fb.readFully(line);
+                for (int x = 0; x < sampleW; x++) out[y * sampleW + x] = line[x * step];
+            }
+            readY8Header(fb, after);
+            if (activeY8(after) && after.getInt(8) == hdr.getInt(8) && after.getInt(32) == seq &&
+                    after.getInt(36) == slot && after.getInt(60) != slot) return new byte[][] { out };
+        }
+        return null;
+    }
+
+    private static synchronized byte[][] sampleFb(Context c) {
         try {
             android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
             ((android.view.WindowManager) c.getSystemService(Context.WINDOW_SERVICE)).getDefaultDisplay().getRealMetrics(dm);
-            int w = dm.widthPixels, h = dm.heightPixels;
-            File f = new File(HostLink.KFB + "fb");
-            long page = (long) w * h * 4;
-            if (f.length() < page * 2) return null;
-            // framework project (KFB_ONEPAGE, docs/framework-project.md): SurfaceFlinger only ever uses page 0. Page 1 is a hole in
-            // the tmpfs file; reading it through a mapping would allocate it (about half a page of RAM with this sampling), so
-            // leave it alone: its sample stays all zero, the same on leaving and on coming back, and page 0 is picked.
-            int pages = new File(HostLink.KFB + "onepage").exists() ? 1 : 2;
-            java.nio.MappedByteBuffer mb = getFbMap(f, page * pages);
-            if (mb == null) return null;
-            int step = Math.max(2, w / 260);
+            int w = dm.widthPixels, h = dm.heightPixels, step = Math.max(2, w / 260);
             sampleW = w / step; sampleH = h / step;
-            byte[][] out = new byte[2][sampleW * sampleH];
-            // 一行一次整块拷出来再取点：以前每个点三次 get()（两页共五十多万次），单核的 PW4 上离开 / 回到主页各卡一两秒
-            byte[] line = new byte[(sampleW - 1) * step * 4 + 3];
-            synchronized (BlocksCards.class) {
-                for (int pg = 0; pg < pages; pg++) {
-                    for (int y = 0; y < sampleH; y++) {
-                        mb.position((int) (pg * page + (long) (y * step) * w * 4));
-                        mb.get(line, 0, line.length);
-                        int base = y * sampleW;
-                        for (int x = 0, o = 0; x < sampleW; x++, o += step * 4) {
-                            int r = line[o] & 255, g = line[o + 1] & 255, b = line[o + 2] & 255;
-                            out[pg][base + x] = (byte) ((r * 77 + g * 150 + b * 29) >> 8);
-                        }
-                    }
+            if (sampleW <= 0 || sampleH <= 0) return null;
+            File y8 = new File(HostLink.KFB + "fb-y8");
+            if (!y8.exists()) return sampleRgbx(w, h, step);
+            try (RandomAccessFile fb = new RandomAccessFile(y8, "r")) {
+                ByteBuffer hdr = ByteBuffer.allocate(64).order(ByteOrder.LITTLE_ENDIAN);
+                // Native HWC takes the exclusive byte-0 lock before switching from RGBX to Y8.
+                try (FileLock lock = fb.getChannel().lock(0, 1, true)) {
+                    if (fb.length() < 64) return sampleRgbx(w, h, step);
+                    readY8Header(fb, hdr);
+                    if (!activeY8(hdr)) return sampleRgbx(w, h, step);
+                }
+                return sampleY8(fb, hdr, w, h, step);
+            }
+        } catch (Throwable t) { return null; }
+    }
+
+    private static byte[][] sampleRgbx(int w, int h, int step) throws java.io.IOException {
+        File f = new File(HostLink.KFB + "fb");
+        long page = (long) w * h * 4;
+        if (f.length() < page * 2) return null;
+        // framework project (KFB_ONEPAGE, docs/framework-project.md): SurfaceFlinger only ever uses page 0. Page 1 is a hole in
+        // the tmpfs file; reading it through a mapping would allocate it (about half a page of RAM with this sampling), so
+        // leave it alone: its sample stays all zero, the same on leaving and on coming back, and page 0 is picked.
+        int pages = new File(HostLink.KFB + "onepage").exists() ? 1 : 2;
+        java.nio.MappedByteBuffer mb = getFbMap(f, page * pages);
+        if (mb == null) return null;
+        byte[][] out = new byte[2][sampleW * sampleH];
+        // 一行一次整块拷出来再取点：以前每个点三次 get()（两页共五十多万次），单核的 PW4 上离开 / 回到主页各卡一两秒
+        byte[] line = new byte[(sampleW - 1) * step * 4 + 3];
+        for (int pg = 0; pg < pages; pg++) {
+            for (int y = 0; y < sampleH; y++) {
+                mb.position((int) (pg * page + (long) (y * step) * w * 4));
+                mb.get(line, 0, line.length);
+                int base = y * sampleW;
+                for (int x = 0, o = 0; x < sampleW; x++, o += step * 4) {
+                    int r = line[o] & 255, g = line[o + 1] & 255, b = line[o + 2] & 255;
+                    out[pg][base + x] = (byte) ((r * 77 + g * 150 + b * 29) >> 8);
                 }
             }
-            return out;
-        } catch (Throwable t) { return null; }
+        }
+        return out;
     }
 
     /** 离开主页去开应用时：记下主页自己的画面（两页），回来时用来认出哪一页是应用画的。 */
@@ -173,9 +226,12 @@ final class BlocksCards {
         if (now == null) return;
         int pick = 0;
         if (homeSample != null && homeSample[0].length == now[0].length) {
-            long d0 = diff(now[0], homeSample[0]), d1 = diff(now[1], homeSample[1]);
-            pick = d1 > d0 ? 1 : 0;
-            if (Math.max(d0, d1) == 0) return;   // 两页都还是主页的画面：应用没画过东西
+            long largest = diff(now[0], homeSample[0]);
+            if (now.length > 1 && homeSample.length > 1) {
+                long d1 = diff(now[1], homeSample[1]);
+                if (d1 > largest) { pick = 1; largest = d1; }
+            }
+            if (largest == 0) return;
         }
         final int w = sampleW, h = sampleH;
         short[] px565 = new short[w * h];

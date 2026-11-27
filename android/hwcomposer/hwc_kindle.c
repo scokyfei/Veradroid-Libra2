@@ -55,6 +55,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -96,6 +97,7 @@ static off_t vd_fd_size(int fd) { return lseek(fd, 0, SEEK_END); }
 #include <cutils/log.h>
 #include <hardware/hardware.h>
 #include <hardware/hwcomposer.h>
+#include "../../display/vd_y8.h"
 
 #ifndef KFB_DIR
 #define KFB_DIR "/dev/kfb"            /* tests/hwc-test.sh builds the module for the host with another directory */
@@ -110,6 +112,8 @@ static off_t vd_fd_size(int fd) { return lseek(fd, 0, SEEK_END); }
 #define KFB_ONEPAGE KFB_DIR "/onepage"
 #define KFB_DIM  KFB_DIR "/hwc.dim"
 #define KFB_FB2  KFB_DIR "/fb2"
+#define KFB_Y8   KFB_DIR "/fb-y8"
+#define KFB_Y8OFF KFB_DIR "/y8.off"
 #define KFB_FB2OK KFB_DIR "/fb2.ok"
 #define DIM_DEFAULT 51
 
@@ -127,6 +131,8 @@ struct vd_handle {
 #define VD_MAGIC 0x3141592
 #define VD_FLAG_FB 1
 
+struct row_hash { uint64_t a, b; };
+
 struct ctx {
     hwc_composer_device_1_t dev;
     const hwc_procs_t *procs;
@@ -137,7 +143,12 @@ struct ctx {
     int fb2_ok;               /* fb2.ok: the bridge shows page 2 (checked once a second) */
     unsigned long n_leave2;   /* frames that moved the picture from page 2 back to page 0 / 1 */
     size_t page_bytes;
-    int fifo;
+    int fifo, fb_fd, fb_locked, y8_prepared;
+    struct vd_y8_hdr *y8_hdr;
+    int y8_fd;
+    uint32_t y8_epoch, last_y8_slot, y8_seq;
+    struct row_hash *slot_hash[2], *prev_commit_hash;
+    int slot_valid[2], prev_commit_valid, y8_posts, gles_seeded;
     int last_page;            /* the page veradroid-epd was told about last */
     int ovl_since_gles;       /* an overlay frame was drawn since the last GLES frame: the pages differ */
     int overlay;              /* decision of the last prepare() */
@@ -170,28 +181,112 @@ static long long now_ns(void)
     return (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
-static void notify(struct ctx *c, int page, int y0, int y1)
+static void unlock_fb(struct ctx *c)
 {
-    c->last_page = page;
-    if (page != c->page_noted) {          /* for a bridge that is started later: which page holds the picture */
-        int pfd = open(KFB_PAGE, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-        if (pfd >= 0) { char b = (char)('0' + page); if (write(pfd, &b, 1) == 1) c->page_noted = page; close(pfd); }
+    if (c->fb_locked) {
+        flock(c->fb_fd, LOCK_UN);
+        c->fb_locked = 0;
     }
+}
+
+static void send_frame(struct ctx *c, const char *msg, int n)
+{
     if (c->fifo < 0) {
         c->fifo = open(KFB_FIFO, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
-        if (c->fifo < 0) { c->lost = 1; return; }      /* the bridge is not running (yet): drop the update */
+        if (c->fifo < 0) { c->lost = 1; return; }
     }
-    /* the bridge only looks at the rows we name. If an announcement did not get through, the next one names no rows:
-       the bridge then compares the whole page again. */
-    char msg[40];
-    int n = (y1 > y0 && !c->lost) ? snprintf(msg, sizeof(msg), "P %d %d %d\n", page, y0, y1) : snprintf(msg, sizeof(msg), "P %d\n", page);
     if (write(c->fifo, msg, n) != n) {
         c->lost = 1;
         if (errno != EAGAIN) { close(c->fifo); c->fifo = -1; }
     } else c->lost = 0;
 }
 
+static void invalidate_y8(struct ctx *c)
+{
+    c->slot_valid[0] = c->slot_valid[1] = c->prev_commit_valid = 0;
+    c->y8_posts = 0;
+}
+
+static void notify(struct ctx *c, int page, int y0, int y1)
+{
+    if (c->y8_hdr) {
+        __atomic_store_n(&c->y8_hdr->rgbx_page, page, __ATOMIC_RELAXED);
+        __atomic_store_n(&c->y8_hdr->active_format, VD_Y8_FMT_RGBX, __ATOMIC_RELEASE);
+        invalidate_y8(c);
+        c->gles_seeded = 0;
+    }
+    c->last_page = page;
+    if (page != c->page_noted) {          /* for a bridge that is started later: which page holds the picture */
+        int pfd = open(KFB_PAGE, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (pfd >= 0) { char b = (char)('0' + page); if (write(pfd, &b, 1) == 1) c->page_noted = page; close(pfd); }
+    }
+    /* If an announcement was lost, ask the bridge to compare the whole page. */
+    char msg[40];
+    int n = (y1 > y0 && !c->lost) ? snprintf(msg, sizeof(msg), "P %d %d %d\n", page, y0, y1) : snprintf(msg, sizeof(msg), "P %d\n", page);
+    send_frame(c, msg, n);
+}
+
 static size_t page_round(size_t v) { return (v + 4095) & ~(size_t)4095; }
+
+static int y8_map(struct ctx *c)
+{
+    size_t slot_bytes = page_round((size_t)c->w * c->h);
+    size_t bytes = VD_Y8_HEADER_BYTES + 2 * slot_bytes;
+    struct vd_y8_hdr *hdr = c->y8_hdr;
+    int fd = -1;
+    if (!hdr) {
+        fd = open(KFB_Y8, O_RDWR | O_CLOEXEC);
+        if (fd < 0) return 0;
+        off_t size = lseek(fd, 0, SEEK_END);
+        if (size < 0 || (size_t)size < bytes) { close(fd); return 0; }
+        hdr = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (hdr == MAP_FAILED) { close(fd); return 0; }
+    }
+    uint32_t epoch = __atomic_load_n(&hdr->epoch, __ATOMIC_ACQUIRE);
+    if (!epoch || hdr->magic != VD_Y8_MAGIC || hdr->version != VD_Y8_VERSION ||
+        hdr->width != (uint32_t)c->w || hdr->height != (uint32_t)c->h ||
+        hdr->stride != hdr->width || hdr->slot_count != 2 || hdr->slot_bytes != slot_bytes) {
+        if (fd >= 0) { munmap(hdr, bytes); close(fd); }
+        return 0;
+    }
+    if (fd >= 0) {
+        struct row_hash *hash = calloc((size_t)c->h * 3, sizeof(*hash));
+        if (!hash) { munmap(hdr, bytes); close(fd); return 0; }
+        c->slot_hash[0] = hash;
+        c->slot_hash[1] = hash + c->h;
+        c->prev_commit_hash = hash + 2 * (size_t)c->h;
+        c->y8_hdr = hdr;
+        c->y8_fd = fd;
+    }
+    if (c->y8_epoch != epoch) {
+        c->y8_epoch = epoch;
+        c->y8_seq = __atomic_load_n(&hdr->commit_seq, __ATOMIC_ACQUIRE);
+        c->last_y8_slot = __atomic_load_n(&hdr->commit_slot, __ATOMIC_RELAXED) & 1;
+        invalidate_y8(c);
+    }
+    return 1;
+}
+
+static uint8_t *y8_slot(struct ctx *c, uint32_t slot)
+{
+    return (uint8_t *)c->y8_hdr + VD_Y8_HEADER_BYTES + (size_t)slot * c->y8_hdr->slot_bytes;
+}
+
+static uint32_t reserve_y8_slot(struct ctx *c)
+{
+    struct vd_y8_hdr *hdr = c->y8_hdr;
+    uint32_t dst = c->last_y8_slot ^ 1u;
+    for (int attempt = 0; attempt < 4; attempt++, dst ^= 1u) {
+        __atomic_store_n(&hdr->writer_slot, dst, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&hdr->reader_slot, __ATOMIC_SEQ_CST) != dst) return dst;
+        if (attempt == 1) {
+            __atomic_store_n(&hdr->writer_slot, VD_Y8_SLOT_NONE, __ATOMIC_RELEASE);
+            usleep(100);
+        }
+    }
+    __atomic_store_n(&hdr->writer_slot, VD_Y8_SLOT_NONE, __ATOMIC_RELEASE);
+    return VD_Y8_SLOT_NONE;
+}
 
 /* the picture of page 0, 1 or 2 */
 static uint8_t *page_ptr(struct ctx *c, int page) { return page == 2 ? c->fb2 : c->fb + (size_t)(page & 1) * c->page_bytes; }
@@ -222,18 +317,19 @@ static int fb2_map(struct ctx *c)
 /* a WindowManager dim layer: SurfaceFlinger (HWComposer_hwc1 setBuffer(NULL)) gives a layer without a buffer the skip flag
    and no handle; in 7.1 the only visible layers without a buffer are LayerDim (a normal Layer is not visible before its
    first buffer). It is black, premultiplied, its strength is planeAlpha. */
-static int is_dim(const struct ctx *c, const hwc_layer_1_t *l)
+static int is_dim(const struct ctx *c, const hwc_layer_1_t *l, int use_y8)
 {
-    return c->dim_cap >= 0 && !c->onepage && c->fb2_ok && !c->fb2_failed && !l->handle && (l->flags & HWC_SKIP_LAYER) &&
+    return c->dim_cap >= 0 && (use_y8 || (!c->onepage && c->fb2_ok && !c->fb2_failed)) &&
+           !l->handle && (l->flags & HWC_SKIP_LAYER) &&
            l->compositionType == HWC_FRAMEBUFFER && l->blending == HWC_BLENDING_PREMULT &&
            l->displayFrame.right > l->displayFrame.left && l->displayFrame.bottom > l->displayFrame.top;
 }
 
 /* can we copy this layer ourselves? fills the buffer stride (pixels); *bpp = 4 (RGBA / RGBX 8888) or 2 (RGB 565),
    0 for a dim layer (no buffer, *stride = 1) */
-static int layer_ok2(const struct ctx *c, const hwc_layer_1_t *l, int *stride, int *bpp)
+static int layer_ok2(const struct ctx *c, const hwc_layer_1_t *l, int use_y8, int *stride, int *bpp)
 {
-    if (is_dim(c, l)) { *stride = 1; if (bpp) *bpp = 0; return 1; }
+    if (is_dim(c, l, use_y8)) { *stride = 1; if (bpp) *bpp = 0; return 1; }
     if (l->flags & HWC_SKIP_LAYER) return 0;
     if (l->compositionType == HWC_BACKGROUND || l->compositionType == HWC_SIDEBAND) return 0;
     if (!l->handle) return 0;
@@ -275,22 +371,17 @@ static int layer_ok2(const struct ctx *c, const hwc_layer_1_t *l, int *stride, i
     if (bpp) *bpp = b;
     return 1;
 }
-static int layer_ok(const struct ctx *c, const hwc_layer_1_t *l, int *stride) { int b; return layer_ok2(c, l, stride, &b); }
 
-static inline void hash565_row(const uint16_t *s, int w, uint64_t *out_a, uint64_t *out_b)
+static inline void hash_row(const uint8_t *s, size_t bytes, uint64_t *out_a, uint64_t *out_b)
 {
     uint64_t a = 0xcbf29ce484222325ULL, b = 0x9e3779b97f4a7c15ULL;
-    int x = 0;
+    size_t x = 0;
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
     const uint32x4_t prime0 = vdupq_n_u32(0x01000193u), prime1 = vdupq_n_u32(0x27d4eb2du);
     uint32x4_t h0 = vdupq_n_u32(0x811c9dc5u), h1 = vdupq_n_u32(0x9e3779b9u);
-    const int aligned = ((uintptr_t)s & 3u) == 0;
-    for (; x + 16 <= w; x += 16) {
-        /* An odd horizontal offset can leave the row aligned to just two bytes. */
-        uint32x4_t p = aligned ? vld1q_u32((const uint32_t *)(s + x))
-                               : vreinterpretq_u32_u16(vld1q_u16(s + x));
-        uint32x4_t q = aligned ? vld1q_u32((const uint32_t *)(s + x + 8))
-                               : vreinterpretq_u32_u16(vld1q_u16(s + x + 8));
+    for (; x + 32 <= bytes; x += 32) {
+        uint32x4_t p = vreinterpretq_u32_u8(vld1q_u8(s + x));
+        uint32x4_t q = vreinterpretq_u32_u8(vld1q_u8(s + x + 16));
         h0 = vmlaq_u32(p, h0, prime0);
         h1 = vmlaq_u32(q, h1, prime1);
         h0 = veorq_u32(h0, h1);
@@ -301,7 +392,7 @@ static inline void hash565_row(const uint16_t *s, int w, uint64_t *out_a, uint64
     a = vget_lane_u64(vreinterpret_u64_u32(fold0), 0);
     b = vget_lane_u64(vreinterpret_u64_u32(fold1), 0);
 #endif
-    for (; x < w; x++) {
+    for (; x < bytes; x++) {
         a = (a ^ s[x]) * 0x100000001b3ULL;
         b = b * 0x9e3779b185ebca87ULL + s[x];
     }
@@ -334,6 +425,113 @@ static inline void row565(uint32_t *d, const uint16_t *s, int w)
         r = (r << 3) | (r >> 2); g = (g << 2) | (g >> 4); b = (b << 3) | (b >> 2);
         d[x] = 0xff000000u | (b << 16) | (g << 8) | r;          /* bytes R, G, B, X */
     }
+}
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+static inline uint8x8_t luma_neon(uint8x8_t r, uint8x8_t g, uint8x8_t b)
+{
+    uint16x8_t y = vmull_u8(r, vdup_n_u8(77));
+    y = vmlal_u8(y, g, vdup_n_u8(151));
+    return vshrn_n_u16(vmlal_u8(y, b, vdup_n_u8(28)), 8);
+}
+#endif
+
+static void rgb565_row_to_y8_neon(uint8_t *d, const uint16_t *s, int w)
+{
+    int x = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    for (; x + 8 <= w; x += 8) {
+        uint16x8_t p = vld1q_u16(s + x);
+        uint8x8_t r5 = vmovn_u16(vshrq_n_u16(p, 11));
+        uint8x8_t g6 = vmovn_u16(vandq_u16(vshrq_n_u16(p, 5), vdupq_n_u16(63)));
+        uint8x8_t b5 = vmovn_u16(vandq_u16(p, vdupq_n_u16(31)));
+        vst1_u8(d + x, luma_neon(vorr_u8(vshl_n_u8(r5, 3), vshr_n_u8(r5, 2)),
+                                vorr_u8(vshl_n_u8(g6, 2), vshr_n_u8(g6, 4)),
+                                vorr_u8(vshl_n_u8(b5, 3), vshr_n_u8(b5, 2))));
+    }
+#endif
+    for (; x < w; x++) {
+        unsigned r = s[x] >> 11, g = (s[x] >> 5) & 63, b = s[x] & 31;
+        r = (r << 3) | (r >> 2); g = (g << 2) | (g >> 4); b = (b << 3) | (b >> 2);
+        d[x] = (77 * r + 151 * g + 28 * b) >> 8;
+    }
+}
+
+static void rgba_row_to_y8_neon(uint8_t *d, const uint8_t *s, int w)
+{
+    int x = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    for (; x + 8 <= w; x += 8, s += 32) {
+        uint8x8x4_t p = vld4_u8(s);
+        vst1_u8(d + x, luma_neon(p.val[0], p.val[1], p.val[2]));
+    }
+#endif
+    for (; x < w; x++, s += 4) d[x] = (77 * s[0] + 151 * s[1] + 28 * s[2]) >> 8;
+}
+
+static void compose_y8_row(struct ctx *c, uint32_t slot, uint8_t *d, const uint8_t *s,
+                           int bpp, int y, int *y0, int *y1)
+{
+    struct row_hash h;
+    hash_row(s, (size_t)c->w * bpp, &h.a, &h.b);
+    /* Keep RGB565 signatures distinct from signatures of expanded/composited rows. */
+    if (bpp == 2) h.a ^= 0x9e3779b97f4a7c15ULL;
+    struct row_hash *old = &c->slot_hash[slot][y], *prev = &c->prev_commit_hash[y];
+    if (!c->slot_valid[slot] || h.a != old->a || h.b != old->b) {
+        if (bpp == 2) rgb565_row_to_y8_neon(d, (const uint16_t *)s, c->w);
+        else rgba_row_to_y8_neon(d, s, c->w);
+        *old = h;
+    }
+    if (!c->prev_commit_valid || h.a != prev->a || h.b != prev->b) {
+        if (*y0 < 0) *y0 = y;
+        *y1 = y + 1;
+        *prev = h;
+    }
+}
+
+static void publish_y8(struct ctx *c, uint32_t slot, int y0, int y1)
+{
+    struct vd_y8_hdr *hdr = c->y8_hdr;
+    if (y0 < 0 && !c->lost && c->y8_posts >= 3) {
+        /* The destination is complete, but an unchanged wake would extend panel holds. */
+        c->slot_valid[slot] = 1;
+        __atomic_store_n(&hdr->writer_slot, VD_Y8_SLOT_NONE, __ATOMIC_RELEASE);
+        return;
+    }
+    /* Only RGBX -> Y8 needs to wait for an RGBX thumbnail or bridge read to finish.
+       Byte 0 of this file is the advisory format-transition lock. */
+    int transition = __atomic_load_n(&hdr->active_format, __ATOMIC_ACQUIRE) != VD_Y8_FMT_Y8;
+    struct flock lock = { .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_len = 1 };
+    if (transition) {
+        int rc;
+        do { rc = fcntl(c->y8_fd, F_SETLKW, &lock); } while (rc < 0 && errno == EINTR);
+        if (rc < 0) {
+            invalidate_y8(c);
+            __atomic_store_n(&hdr->writer_slot, VD_Y8_SLOT_NONE, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+    if (++c->y8_seq == 0) ++c->y8_seq;
+    if (c->lost) { y0 = 0; y1 = c->h; }
+    if (y0 < 0) y0 = y1 = 0;
+    __atomic_store_n(&hdr->commit_slot, slot, __ATOMIC_RELAXED);
+    hdr->commit_y0 = y0;
+    hdr->commit_y1 = y1;
+    __atomic_store_n(&hdr->active_format, VD_Y8_FMT_Y8, __ATOMIC_RELAXED);
+    __atomic_store_n(&hdr->commit_seq, c->y8_seq, __ATOMIC_RELEASE);
+    __atomic_store_n(&hdr->writer_slot, VD_Y8_SLOT_NONE, __ATOMIC_RELEASE);
+    if (transition) {
+        lock.l_type = F_UNLCK;
+        fcntl(c->y8_fd, F_SETLK, &lock);
+    }
+    c->last_y8_slot = slot;
+    c->gles_seeded = 0;
+    c->slot_valid[slot] = c->prev_commit_valid = 1;
+    char msg[64];
+    int n = snprintf(msg, sizeof(msg), "Y %u %d %d %u\n", slot, y0, y1, c->y8_seq);
+    unlock_fb(c);  /* EPD may attempt the hole punch as soon as the wake arrives. */
+    send_frame(c, msg, n);
+    if (!c->lost && c->y8_posts < 3) c->y8_posts++;
 }
 
 static inline uint32_t blend_px(uint32_t s, uint32_t d)
@@ -461,20 +659,42 @@ static int hwc_prepare(hwc_composer_device_1_t *dev, size_t n, hwc_display_conte
         c->dim_cap = v < 0 ? -1 : v > 255 ? 255 : v;
         c->fb2_ok = access(KFB_FB2OK, F_OK) == 0;
     }
+    if (!c->fb_locked && (c->y8_hdr || access(KFB_Y8, F_OK) == 0)) {
+        int rc;
+        do { rc = flock(c->fb_fd, LOCK_SH); } while (rc < 0 && errno == EINTR);
+        c->fb_locked = rc == 0;
+    }
+    int y8_ready = c->fb_locked && y8_map(c);
+    c->y8_prepared = y8_ready && access(KFB_Y8OFF, F_OK) != 0;
+    int was_y8 = y8_ready &&
+                 __atomic_load_n(&c->y8_hdr->active_format, __ATOMIC_ACQUIRE) == VD_Y8_FMT_Y8;
     size_t nl = list->numHwLayers ? list->numHwLayers - 1 : 0;      /* the last one is the framebuffer target */
     int ok = !c->force_gles && nl > 0 && nl <= 32 && c->fb;
-    int st;
-    for (size_t i = 0; ok && i < nl; i++) ok = layer_ok(c, &list->hwLayers[i], &st);
+    int stride, bpp;
+    for (size_t i = 0; ok && i < nl; i++)
+        ok = layer_ok2(c, &list->hwLayers[i], c->y8_prepared, &stride, &bpp);
     for (size_t i = 0; i < nl; i++) {
         hwc_layer_1_t *l = &list->hwLayers[i];
         if (l->compositionType == HWC_BACKGROUND || l->compositionType == HWC_SIDEBAND) continue;
         /* a dim layer stays FRAMEBUFFER (SurfaceFlinger resets skip layers anyway): it draws it into the framebuffer
            target, which set() ignores in an overlay frame */
-        if (ok && is_dim(c, l)) continue;
+        if (ok && is_dim(c, l, c->y8_prepared)) continue;
         l->compositionType = ok ? HWC_OVERLAY : HWC_FRAMEBUFFER;
     }
+    if (!ok && was_y8 && !c->gles_seeded) {
+        /* GLES can repaint only a subregion. Seed its targets from the last complete output,
+           including in one-page mode, because the old RGBX contents may have been punched. */
+        const uint8_t *src = y8_slot(c, c->last_y8_slot);
+        uint32_t *dst = (uint32_t *)c->fb;
+        for (size_t i = 0; i < c->page_bytes / 4; i++)
+            dst[i] = 0xff000000u | src[i] * 0x00010101u;
+        if (!c->onepage) memcpy(c->fb + c->page_bytes, c->fb, c->page_bytes);
+        c->gles_seeded = 1;
+        c->ovl_since_gles = 0;
+        c->n_sync++;
+    }
     if (!ok) c->row_sig_page = -1;
-    if (!ok && c->ovl_since_gles && c->fb && !c->onepage) {
+    if (!ok && !was_y8 && c->ovl_since_gles && c->fb && !c->onepage) {
         /* GLES draws only what changed and takes the rest of the frame from its previous buffer: both pages must hold
            the picture that is on screen now (both of them when that is page 2) */
         if (c->last_page == 2 && c->fb2) {
@@ -491,7 +711,7 @@ static int hwc_prepare(hwc_composer_device_1_t *dev, size_t n, hwc_display_conte
 static int hwc_set(hwc_composer_device_1_t *dev, size_t n, hwc_display_contents_1_t **disp)
 {
     struct ctx *c = (struct ctx *)dev;
-    if (n < 1 || !disp[0]) return 0;
+    if (n < 1 || !disp[0]) { unlock_fb(c); return 0; }
     hwc_display_contents_1_t *list = disp[0];
     size_t nl = list->numHwLayers ? list->numHwLayers - 1 : 0;
     for (size_t i = 0; i < list->numHwLayers; i++) {
@@ -507,9 +727,15 @@ static int hwc_set(hwc_composer_device_1_t *dev, size_t n, hwc_display_contents_
     list->retireFenceFd = -1;
     if (c->overlay && nl > 0) {
         long long t0 = now_ns();
-        /* in place, into the page that is on screen: only rows that differ are written, so we know what changed */
+        int use_y8 = c->fb_locked && c->y8_prepared;
+        uint32_t slot = use_y8 ? reserve_y8_slot(c) : VD_Y8_SLOT_NONE;
+        if (use_y8 && slot == VD_Y8_SLOT_NONE) {
+            /* Both claims collided in flight. Leave the latest complete commit intact. */
+            c->lost = 1;
+            goto done;
+        }
         int page = c->last_page;
-        uint8_t *dst = page_ptr(c, page);
+        uint8_t *dst = use_y8 ? y8_slot(c, slot) : page_ptr(c, page);
         size_t first = 0;
         for (size_t i = nl; i-- > 0;)
             if (covers_all(c, &list->hwLayers[i])) { first = i; break; }
@@ -517,10 +743,10 @@ static int hwc_set(hwc_composer_device_1_t *dev, size_t n, hwc_display_contents_
         size_t top = nl > 32 ? 32 : nl;       /* prepare() refused more than 32 layers */
         for (size_t i = first; i < top; i++) {
             st[i] = 0; bp[i] = 4;
-            if (!layer_ok2(c, &list->hwLayers[i], &st[i], &bp[i])) st[i] = 0;
+            if (!layer_ok2(c, &list->hwLayers[i], use_y8, &st[i], &bp[i])) st[i] = 0;
             else if (bp[i] == 0) ndim++;
         }
-        if (ndim) {
+        if (ndim && !use_y8) {
             /* SurfaceFlinger draws the dim layer with GLES into the framebuffer target (HWComposer_hwc1 resets skip layers to
                FRAMEBUFFER after prepare()), and the framebuffer target is one of our two pages, a different one every
                frame. Whatever we composed into page 0 / 1 was painted over by the next frame's veil, often before the
@@ -540,7 +766,7 @@ static int hwc_set(hwc_composer_device_1_t *dev, size_t n, hwc_display_contents_
                 }
             }
             c->n_dim++;
-        } else if (page == 2) {
+        } else if (!use_y8 && page == 2) {
             /* the dialog is gone: back to the framebuffer pages at once. Page 2 is only for frames with a dim layer; a
                picture that stays there depends on the bridge reading page 2 for every later frame as well. The page we
                go to holds an old picture, so all of it is announced. */
@@ -549,12 +775,14 @@ static int hwc_set(hwc_composer_device_1_t *dev, size_t n, hwc_display_contents_
         }
         int y0 = -1, y1 = 0;
         const size_t rb = (size_t)c->w * 4;
-        if (whole || page != c->row_sig_page) {
+        int rebuild = !use_y8 && c->y8_hdr &&
+                      __atomic_load_n(&c->y8_hdr->active_format, __ATOMIC_ACQUIRE) == VD_Y8_FMT_Y8;
+        if (!use_y8 && (whole || rebuild || page != c->row_sig_page)) {
             memset(c->row_sig_ok, 0, (size_t)c->h);
             c->row_sig_page = page;
         }
         for (int y = 0; y < c->h; y++) {
-            uint8_t *d = dst + (size_t)y * rb;
+            uint8_t *d = dst + (size_t)y * (use_y8 ? (size_t)c->w : rb);
             const uint8_t *src;
             /* which layers really show on this row, top down: a premultiplied layer whose row is all alpha 0 shows nothing
                (apps keep full-screen translucent windows over the page: 多看 has one over its reader, mostly empty), and a
@@ -590,8 +818,12 @@ static int hwc_set(hwc_composer_device_1_t *dev, size_t n, hwc_display_contents_
                       ((size_t)(y - l->displayFrame.top + l->sourceCropi.top) * st[base] +
                        (size_t)(l->sourceCropi.left - l->displayFrame.left)) * 2);
                 c->n_rows_direct++;
+                if (use_y8) {
+                    compose_y8_row(c, slot, d, (const uint8_t *)s16, 2, y, &y0, &y1);
+                    continue;
+                }
                 uint64_t ha, hb;
-                hash565_row(s16, c->w, &ha, &hb);
+                hash_row((const uint8_t *)s16, (size_t)c->w * 2, &ha, &hb);
                 if (c->row_sig_ok[y]) {
                     if (c->row_sig_a[y] == ha && c->row_sig_b[y] == hb) continue;
                     c->row_sig_a[y] = ha;
@@ -602,7 +834,7 @@ static int hwc_set(hwc_composer_device_1_t *dev, size_t n, hwc_display_contents_
                     continue;
                 }
                 row565(c->rowbuf, s16, c->w);
-                if (memcmp(d, c->rowbuf, rb)) {
+                if (rebuild || memcmp(d, c->rowbuf, rb)) {
                     memcpy(d, c->rowbuf, rb);
                     if (y0 < 0) y0 = y;
                     y1 = y + 1;
@@ -619,14 +851,26 @@ static int hwc_set(hwc_composer_device_1_t *dev, size_t n, hwc_display_contents_
                 src = (const uint8_t *)c->rowbuf;
                 c->n_rows_blend++;
             }
+            if (use_y8) {
+                compose_y8_row(c, slot, d, src, 4, y, &y0, &y1);
+                continue;
+            }
             c->row_sig_ok[y] = 0;
-            if (memcmp(d, src, rb)) {
+            if (rebuild || memcmp(d, src, rb)) {
                 memcpy(d, src, rb);
                 if (y0 < 0) y0 = y;
                 y1 = y + 1;
             }
         }
-        if (whole) { notify(c, page, 0, 0); c->ovl_since_gles = 1; c->n_ovl++; }
+        if (use_y8) {
+            publish_y8(c, slot, y0, y1);
+            c->ovl_since_gles = 1;
+            c->row_sig_page = -1;
+            if (ndim) c->n_dim++;
+            if (y0 < 0) c->n_same++;
+            else c->n_ovl++;
+        }
+        else if (whole || rebuild) { notify(c, page, 0, 0); c->ovl_since_gles = 1; c->n_ovl++; }
         else if (y0 >= 0) { notify(c, page, y0, y1); c->ovl_since_gles = 1; c->n_ovl++; }
         else c->n_same++;
         c->last_us = (long)((now_ns() - t0) / 1000);
@@ -637,10 +881,13 @@ static int hwc_set(hwc_composer_device_1_t *dev, size_t n, hwc_display_contents_
         const hwc_layer_1_t *t = &list->hwLayers[list->numHwLayers - 1];
         const struct vd_handle *h = (const struct vd_handle *)t->handle;
         if (t->compositionType == HWC_FRAMEBUFFER_TARGET && h && h->magic == VD_MAGIC && (h->flags & VD_FLAG_FB)) {
-            notify(c, (int)((size_t)h->offset / c->page_bytes) & 1, 0, 0);
+            notify(c, (int)((size_t)h->offset / c->page_bytes) & 1, 0, c->h);
+            c->ovl_since_gles = 0;
             c->n_gles++;
         }
     }
+done:
+    unlock_fb(c);
     return 0;
 }
 
@@ -762,8 +1009,8 @@ static int hwc_open(const struct hw_module_t *module, const char *name, struct h
     if (fstat(fd, &sb) < 0 || (size_t)sb.st_size < c->page_bytes * 2) { close(fd); free(c); return -ENODEV; }
 #endif
     c->fb = mmap(NULL, c->page_bytes * 2, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    close(fd);
-    if (c->fb == MAP_FAILED) { free(c); return -ENOMEM; }
+    if (c->fb == MAP_FAILED) { close(fd); free(c); return -ENOMEM; }
+    c->fb_fd = fd;
     c->fifo = -1;
     c->page_noted = -1;
     c->onepage = access(KFB_ONEPAGE, F_OK) == 0;
@@ -779,6 +1026,7 @@ static int hwc_open(const struct hw_module_t *module, const char *name, struct h
         free(c->row_sig_b);
         free(c->row_sig_ok);
         munmap(c->fb, c->page_bytes * 2);
+        close(c->fb_fd);
         free(c);
         return -ENOMEM;
     }

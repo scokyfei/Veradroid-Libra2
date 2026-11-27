@@ -61,6 +61,11 @@ hwc_prepare() {
     else
         touch "$X/hwc.off" && chmod 0644 "$X/hwc.off"
     fi
+    if [ "${KFB_Y8:-1}" = 0 ]; then
+        touch "$X/y8.off" && chmod 0644 "$X/y8.off"
+    else
+        rm -f "$X/y8.off"
+    fi
     case "$KFB_HZ" in 60|20|15) echo "$KFB_HZ" > "$X/hz" ;; *) echo 30 > "$X/hz" ;; esac
     case "${KFB_DIM:-20}" in
         off) echo -1 > "$X/hwc.dim" ;;

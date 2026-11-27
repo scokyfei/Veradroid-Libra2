@@ -13,6 +13,7 @@
  *                             from the picture it announced before: only those rows are converted and compared
  *                             n = 2: <dir of shm>/fb2, hwcomposer.kindle's own page for frames with a dim layer. We
  *                             create <dir of shm>/fb2.ok at start; the module uses page 2 only when it sees that file.
+ *     Y slot y0 y1 seq        a complete logical Y8 frame in <shm>-y8 with a dirty-row hint
  *     D x y w h [A|F|D|G|R]   same, but the caller names the damaged rectangle (no diff)
  *     REDRAW                  redraw the whole buffer (no flash), page 0 or the last page posted
  *     FLIPGAP <ms>            large frames closer together than this are one page flip for the KFB_FLASH count (600; 0 = every
@@ -117,6 +118,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <linux/fb.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -126,6 +128,7 @@
 #include <unistd.h>
 
 #include "fbink.h"
+#include "../vd_y8.h"
 #ifdef FBINK_FOR_KOBO
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #define STBIW_WINDOWS_UTF8
@@ -143,6 +146,9 @@ static uint8_t dither = 3;   /* 0 off, anything else on: the MTK / EPDC hardware
 static volatile sig_atomic_t quit = 0;
 static uint8_t *cur_y8 = NULL, *prev_y8 = NULL;   /* what we want / what is on the panel */
 static int prev_valid = 0, last_page = 0;
+static uint32_t last_fmt = VD_Y8_FMT_RGBX, last_y8_seq;
+static struct vd_y8_hdr *y8_hdr;
+static int y8_fd = -1;
 static int need_full = 1;                /* a frame was dropped, LUT changed, or we just started: re-convert every row */
 static int LW = 1272, LH = 1696; /* logical (Android) size: W x H, or H x VW for 90 / 270 */
 /* page 2 = <dir of shm>/fb2, a third picture that only hwcomposer.kindle writes (frames with a dim layer: SurfaceFlinger
@@ -151,19 +157,20 @@ static int LW = 1272, LH = 1696; /* logical (Android) size: W x H, or H x VW for
    start, the Wi-Fi password dialog) every frame went to page 2 and the panel kept page 0, a page with nothing but
    SurfaceFlinger's dim quad, until VeraDroid was restarted. Mapped when first named; one logical page (LW x LH x 4). */
 static const uint8_t *fb2map = NULL;
+static int fb2_fd = -1;
 static char fb2path[600];
 static int fb2_ok(void)
 {
     if (fb2map) return 1;
     if (!fb2path[0]) return 0;
-    int fd = open(fb2path, O_RDONLY | O_CLOEXEC);
+    int fd = open(fb2path, O_RDWR | O_CLOEXEC);
     if (fd < 0) return 0;
     struct stat sb;
     void *m = MAP_FAILED;
     size_t pb = (size_t)LW * LH * 4;
     if (fstat(fd, &sb) == 0 && (size_t)sb.st_size >= pb) m = mmap(NULL, pb, PROT_READ, MAP_SHARED, fd, 0);
-    close(fd);
-    if (m == MAP_FAILED) return 0;
+    if (m == MAP_FAILED) { close(fd); return 0; }
+    fb2_fd = fd;
     fb2map = m;
     return 1;
 }
@@ -176,6 +183,63 @@ static const uint8_t *page_at(const uint8_t *shm, int page, size_t pb)
     if (fb_map_sz > 0 && off + pb > fb_map_sz) off = 0;
     return shm + off;
 }
+struct shared_frame {
+    const uint8_t *pixels;
+    uint32_t fmt, seq;
+    int page;
+};
+
+static uint32_t shared_format(void)
+{
+    return y8_hdr ? __atomic_load_n(&y8_hdr->active_format, __ATOMIC_ACQUIRE) : VD_Y8_FMT_RGBX;
+}
+
+/* The transition lock covers RGBX reads, including Java's thumbnail sampler. */
+static int lock_rgbx(short type)
+{
+    if (y8_fd < 0) return 1;
+    struct flock lock = { .l_type = type, .l_whence = SEEK_SET, .l_len = 1 };
+    return fcntl(y8_fd, F_SETLK, &lock) == 0;
+}
+
+static struct shared_frame pin_frame(const uint8_t *shm, uint32_t fmt, int page)
+{
+    struct shared_frame frame = { .fmt = fmt, .page = page };
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (shared_format() != VD_Y8_FMT_Y8) {
+            if (!lock_rgbx(F_RDLCK)) continue;
+            if (shared_format() == VD_Y8_FMT_Y8) { lock_rgbx(F_UNLCK); continue; }
+            if (y8_hdr && (fmt == VD_Y8_FMT_Y8 || last_fmt == VD_Y8_FMT_Y8))
+                page = __atomic_load_n(&y8_hdr->rgbx_page, __ATOMIC_RELAXED);
+            frame = (struct shared_frame){ page_at(shm, page, (size_t)LW * LH * 4), VD_Y8_FMT_RGBX, 0, page };
+            return frame;
+        }
+        uint32_t seq = __atomic_load_n(&y8_hdr->commit_seq, __ATOMIC_ACQUIRE);
+        uint32_t slot = __atomic_load_n(&y8_hdr->commit_slot, __ATOMIC_RELAXED);
+        if (!seq || slot >= 2) continue;
+        /* Paired with the writer's reservation so either side sees a concurrent claim. */
+        __atomic_store_n(&y8_hdr->reader_slot, slot, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&y8_hdr->writer_slot, __ATOMIC_SEQ_CST) != slot &&
+            seq == __atomic_load_n(&y8_hdr->commit_seq, __ATOMIC_ACQUIRE) &&
+            slot == __atomic_load_n(&y8_hdr->commit_slot, __ATOMIC_RELAXED) &&
+            shared_format() == VD_Y8_FMT_Y8) {
+            const uint8_t *pixels = (const uint8_t *)y8_hdr + VD_Y8_HEADER_BYTES +
+                                    (size_t)slot * y8_hdr->slot_bytes;
+            return (struct shared_frame){ pixels, VD_Y8_FMT_Y8, seq, (int)slot };
+        }
+        __atomic_store_n(&y8_hdr->reader_slot, VD_Y8_SLOT_NONE, __ATOMIC_RELEASE);
+    }
+    return frame;
+}
+
+static void unpin_frame(struct shared_frame frame)
+{
+    if (!frame.pixels) return;
+    if (frame.fmt == VD_Y8_FMT_Y8)
+        __atomic_store_n(&y8_hdr->reader_slot, VD_Y8_SLOT_NONE, __ATOMIC_RELEASE);
+    else lock_rgbx(F_UNLCK);
+}
+
 static double g_gamma = 1.3;
 static int g_invert = 0;      /* 1: invert the picture (white on black) */
 static int g_lightf = 0;      /* 浅色过滤 0 off, 1 weak, 2 medium, 3 strong: light pixels become pure white (build_lut) */
@@ -421,13 +485,14 @@ static void build_dark_lut(void)
 /* Sample cur_y8 on a 16x16 grid (<0.05 ms on Cortex-A9) to classify dark background, heavy image/dark coverage,
    and whether the content area (below the 64px status bar) has any visible non-black content (filters empty
    all-black Android Activity transition surfaces). */
-static void kobo_analyze_frame(const uint8_t *y8, int *out_dark_pct, int *out_mid_pct, int *out_body_vis)
+static uint8_t y8_analysis_pixel(const uint8_t *src, int x, int y);
+static void kobo_analyze_frame(const uint8_t *y8, const uint8_t *raw, int *out_dark_pct, int *out_mid_pct, int *out_body_vis)
 {
     long n = 0, dark = 0, mid = 0, bvis = 0;
     for (int y = 8; y < H; y += 16) {
         const uint8_t *row = y8 + (size_t)y * W;
         for (int x = 8; x < W; x += 16) {
-            uint8_t v = row[x];
+            uint8_t v = raw ? y8_analysis_pixel(raw, x, y) : row[x];
             n++;
             if (v <= 64) dark++;
             if (v >= 40 && v <= 215) mid++;
@@ -706,44 +771,128 @@ static void build_lut(double gamma)
 
 /* Neighbor-aware light filter on converted Y8 rows y0..y1: only bleaches light pixels whose 4-neighbors
    are all >= (threshold - LIGHTF_EDGE), preserving anti-aliased glyph edges next to dark strokes. */
-static void lightf_pass(uint8_t *img, int stride, int w, int h, int y0, int y1)
+static void lightf_row(uint8_t *r, const uint8_t *up, const uint8_t *dn, int w)
 {
-    if (!lf_on || w <= 0) return;
     const uint8_t m = g_invert ? 0xFF : 0;
     const uint8_t ct = lf_ct, cd = lf_cd, white = (uint8_t)(255 ^ m);
 #ifdef __ARM_NEON
     const uint8x16_t vm = vdupq_n_u8(m), vct = vdupq_n_u8(ct), vcd = vdupq_n_u8(cd), vw = vdupq_n_u8(white), v255 = vdupq_n_u8(255);
 #endif
+#define LF_PIX(x) do { uint8_t u_ = r[x] ^ m;                                                                      \
+        if (u_ >= ct && u_ != 255 &&                                                                           \
+            !(((x) > 0 && (uint8_t)(r[(x) - 1] ^ m) < cd) || ((x) + 1 < w && (uint8_t)(r[(x) + 1] ^ m) < cd) ||   \
+              (up && (uint8_t)(up[x] ^ m) < cd) || (dn && (uint8_t)(dn[x] ^ m) < cd)))                        \
+            r[x] = white;                                                                                      \
+    } while (0)
+    int x = 0;
+    LF_PIX(0);
+    x = 1;
+#ifdef __ARM_NEON
+    for (; x + 17 <= w; x += 16) {
+        uint8x16_t c = vld1q_u8(r + x), u = veorq_u8(c, vm);
+        uint8x16_t cand = vbicq_u8(vcgeq_u8(u, vct), vceqq_u8(u, v255));
+        uint64x2_t t = vreinterpretq_u64_u8(cand);
+        if (!(vgetq_lane_u64(t, 0) | vgetq_lane_u64(t, 1))) continue;
+        uint8x16_t dk = vorrq_u8(vcltq_u8(veorq_u8(vld1q_u8(r + x - 1), vm), vcd), vcltq_u8(veorq_u8(vld1q_u8(r + x + 1), vm), vcd));
+        if (up) dk = vorrq_u8(dk, vcltq_u8(veorq_u8(vld1q_u8(up + x), vm), vcd));
+        if (dn) dk = vorrq_u8(dk, vcltq_u8(veorq_u8(vld1q_u8(dn + x), vm), vcd));
+        vst1q_u8(r + x, vbslq_u8(vbicq_u8(cand, dk), vw, c));
+    }
+#endif
+    for (; x < w; x++) LF_PIX(x);
+#undef LF_PIX
+}
+
+static void lightf_pass(uint8_t *img, int stride, int w, int h, int y0, int y1)
+{
+    if (!lf_on || w <= 0) return;
     if (y0 < 0) y0 = 0;
     if (y1 > h) y1 = h;
     for (int y = y0; y < y1; y++) {
         uint8_t *r = img + (size_t)y * stride;
-        const uint8_t *up = y > 0 ? r - stride : NULL, *dn = y + 1 < h ? r + stride : NULL;
-#define LF_PIX(x) do { uint8_t u_ = r[x] ^ m;                                                                      \
-            if (u_ >= ct && u_ != 255 &&                                                                           \
-                !(((x) > 0 && (uint8_t)(r[(x) - 1] ^ m) < cd) || ((x) + 1 < w && (uint8_t)(r[(x) + 1] ^ m) < cd) ||   \
-                  (up && (uint8_t)(up[x] ^ m) < cd) || (dn && (uint8_t)(dn[x] ^ m) < cd)))                        \
-                r[x] = white;                                                                                      \
-        } while (0)
-        int x = 0;
-        LF_PIX(0);
-        x = 1;
-#ifdef __ARM_NEON
-        for (; x + 17 <= w; x += 16) {
-            uint8x16_t c = vld1q_u8(r + x), u = veorq_u8(c, vm);
-            uint8x16_t cand = vbicq_u8(vcgeq_u8(u, vct), vceqq_u8(u, v255));
-            uint64x2_t t = vreinterpretq_u64_u8(cand);
-            if (!(vgetq_lane_u64(t, 0) | vgetq_lane_u64(t, 1))) continue;
-            uint8x16_t dk = vorrq_u8(vcltq_u8(veorq_u8(vld1q_u8(r + x - 1), vm), vcd), vcltq_u8(veorq_u8(vld1q_u8(r + x + 1), vm), vcd));
-            if (up) dk = vorrq_u8(dk, vcltq_u8(veorq_u8(vld1q_u8(up + x), vm), vcd));
-            if (dn) dk = vorrq_u8(dk, vcltq_u8(veorq_u8(vld1q_u8(dn + x), vm), vcd));
-            vst1q_u8(r + x, vbslq_u8(vbicq_u8(cand, dk), vw, c));
-        }
-#endif
-        for (; x < w; x++) LF_PIX(x);
-#undef LF_PIX
+        lightf_row(r, y > 0 ? r - stride : NULL, y + 1 < h ? r + stride : NULL, w);
     }
 }
+
+#ifdef FBINK_FOR_KOBO
+static uint8_t y8_panel_pixel(const uint8_t *src, int x, int y)
+{
+    if (!g_rot) return lut[src[(size_t)y * LW + x]];
+    if (x >= VW) return 255;
+    if (g_rot == 180) return lut[src[(size_t)(H - 1 - y) * LW + VW - 1 - x]];
+    if (g_rot == 90) return lut[src[(size_t)(VW - 1 - x) * LW + y]];
+    return lut[src[(size_t)x * LW + H - 1 - y]];
+}
+
+#endif
+
+static void y8_lut_row(const uint8_t *src, uint8_t *dst, int y)
+{
+    if (!g_rot) {
+        const uint8_t *row = src + (size_t)y * LW;
+        for (int x = 0; x < W; x++) dst[x] = lut[row[x]];
+    } else {
+        const uint8_t *row = src + (size_t)(H - 1 - y) * LW;
+        for (int x = 0; x < VW; x++) dst[x] = lut[row[VW - 1 - x]];
+        memset(dst + VW, 255, W - VW);
+    }
+}
+
+static void conv_y8_rows_to(const uint8_t *src, uint8_t *dst, int fy0, int fy1)
+{
+    if (fy1 <= fy0) return;
+    if (g_rot == 90 || g_rot == 270) {
+        for (int ly0 = 0; ly0 < LH; ly0 += 16) {
+            int ly1 = ly0 + 16 < LH ? ly0 + 16 : LH;
+            for (int lx = 0; lx < LW; lx++) {
+                uint8_t *row = dst + (size_t)(g_rot == 90 ? lx : H - 1 - lx) * W;
+                for (int ly = ly0; ly < ly1; ly++)
+                    row[g_rot == 90 ? VW - 1 - ly : ly] = lut[src[(size_t)ly * LW + lx]];
+            }
+        }
+        for (int y = 0; y < H; y++) memset(dst + (size_t)y * W + VW, 255, W - VW);
+        lightf_pass(dst, W, W, H, 0, H);
+    } else if (!g_rot && lut_is_id && !lf_on) {
+        memcpy(dst + (size_t)fy0 * W, src + (size_t)fy0 * LW, (size_t)(fy1 - fy0) * W);
+    } else if (!lf_on) {
+        for (int y = fy0; y < fy1; y++) y8_lut_row(src, dst + (size_t)y * W, y);
+    } else {
+        /* Neighbors come from this complete commit, even just outside the dirty rows.
+           Keep three LUT rows so the halo never comes from previously polished pixels. */
+        uint8_t rows[3][W];
+        if (fy0 > 0) y8_lut_row(src, rows[(fy0 - 1) % 3], fy0 - 1);
+        y8_lut_row(src, rows[fy0 % 3], fy0);
+        for (int y = fy0; y < fy1; y++) {
+            uint8_t *out = dst + (size_t)y * W;
+            uint8_t *down = y + 1 < H ? rows[(y + 1) % 3] : NULL;
+            if (down) y8_lut_row(src, down, y + 1);
+            memcpy(out, rows[y % 3], W);
+            lightf_row(out, y > 0 ? rows[(y - 1) % 3] : NULL, down, W);
+        }
+    }
+}
+
+static void conv_y8_rows(const uint8_t *src, int fy0, int fy1)
+{
+    conv_y8_rows_to(src, cur_y8, fy0, fy1);
+}
+
+#ifdef FBINK_FOR_KOBO
+/* Match lightf_row at the sparse analysis points, before applying the dark curve. */
+static uint8_t y8_analysis_pixel(const uint8_t *src, int x, int y)
+{
+    uint8_t value = y8_panel_pixel(src, x, y);
+    if (!lf_on) return value;
+    int m = g_invert ? 255 : 0;
+    int u = value ^ m;
+    if (u < lf_ct || u == 255 ||
+        (x > 0 && (y8_panel_pixel(src, x - 1, y) ^ m) < lf_cd) ||
+        (x + 1 < W && (y8_panel_pixel(src, x + 1, y) ^ m) < lf_cd) ||
+        (y > 0 && (y8_panel_pixel(src, x, y - 1) ^ m) < lf_cd) ||
+        (y + 1 < H && (y8_panel_pixel(src, x, y + 1) ^ m) < lf_cd)) return value;
+    return 255 ^ m;
+}
+#endif
 
 static long long now_ms(void)
 {
@@ -1519,9 +1668,22 @@ static int row_sig(const uint8_t *a, const uint8_t *b, int x0, int x1, int phase
 /* returns 0 = drawn (or nothing to draw), 1 = small change, hold it a moment, 2 = PACE: the panel is still busy there */
 static int req_y0 = -1, req_y1 = 0;      /* rows the sender says changed (P n y0 y1); -1 = unknown, look at everything */
 static int pend_y0 = -1, pend_y1 = 0;    /* panel rows converted for a frame that was kept back: still to be compared */
-static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full, int may_hold, int may_pace, int *row0, int *row1);
-static int show_page(const uint8_t *shm, int page, int mode, int force_full, int may_hold, int may_pace)
+static int show_page_rows(struct shared_frame frame, int mode, int force_full, int may_hold, int may_pace, int *row0, int *row1);
+static int show_page(const uint8_t *shm, uint32_t fmt, int page, uint32_t seq,
+                     int mode, int force_full, int may_hold, int may_pace)
 {
+    struct shared_frame frame = pin_frame(shm, fmt, page);
+    if (!frame.pixels) { need_full = 1; return 0; }
+    if (frame.fmt != last_fmt) { need_full = 1; scroll_raw_y8 = 0; }
+    if (frame.fmt == VD_Y8_FMT_Y8) {
+        if (fmt != frame.fmt || frame.page != page || frame.seq != seq ||
+            (frame.seq != last_y8_seq && frame.seq != last_y8_seq + 1u)) need_full = 1;
+        last_y8_seq = frame.seq;
+    } else {
+        if (fmt != frame.fmt) need_full = 1;
+        last_page = frame.page;
+    }
+    last_fmt = frame.fmt;
     int fy0 = 0, fy1 = H;
     if ((!g_rot || (g_rot == 180 && LH == H)) && req_y0 >= 0 && prev_valid && !force_full && !need_full) {
         if (g_rot == 180) {
@@ -1532,6 +1694,11 @@ static int show_page(const uint8_t *shm, int page, int mode, int force_full, int
         fy0 = fy0 < 0 ? 0 : fy0 > H ? H : fy0;
         fy1 = fy1 < 0 ? 0 : fy1 > H ? H : fy1;
         if (fy1 < fy0) fy1 = fy0;
+        /* A changed source row can affect the adjacent output rows' light filter. */
+        if (frame.fmt == VD_Y8_FMT_Y8 && lf_on && fy1 > fy0) {
+            if (fy0 > 0) fy0--;
+            if (fy1 < H) fy1++;
+        }
         if (pend_y0 >= 0) {
             if (pend_y0 < fy0) fy0 = pend_y0;
             if (pend_y1 > fy1) fy1 = pend_y1;
@@ -1543,7 +1710,8 @@ static int show_page(const uint8_t *shm, int page, int mode, int force_full, int
         if (bg_py0 < fy0) fy0 = bg_py0;
         if (bg_py1 > fy1) fy1 = bg_py1;
     }
-    int r = show_page_rows(shm, page, mode, force_full, may_hold, may_pace, &fy0, &fy1);
+    int r = show_page_rows(frame, mode, force_full, may_hold, may_pace, &fy0, &fy1);
+    unpin_frame(frame);
     g_scroll = 0;
     if (r == -1) {
         /* Skipped empty black transition frame modified cur_y8[fy0..fy1); force full re-convert next frame. */
@@ -1560,37 +1728,40 @@ static int show_page(const uint8_t *shm, int page, int mode, int force_full, int
     if (r) { pend_y0 = fy0; pend_y1 = fy1; } else pend_y0 = -1;
     return r;
 }
-static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full, int may_hold, int may_pace, int *row0, int *row1)
+static int show_page_rows(struct shared_frame frame, int mode, int force_full, int may_hold, int may_pace, int *row0, int *row1)
 {
     int fy0 = *row0, fy1 = *row1;
     long long tc0 = now_ms();
-    last_page = page;
-    int fast_scroll = (mode == M_AUTO && scroll_active(tc0) && !force_full && prev_valid && !g_rot);
+    int is_y8 = frame.fmt == VD_Y8_FMT_Y8;
+    const uint8_t *src = frame.pixels;
+    int fast_scroll = (!is_y8 && mode == M_AUTO && scroll_active(tc0) && !force_full && prev_valid && !g_rot);
     if (!fast_scroll && scroll_raw_y8) {
         /* First non-scroll frame after raw scroll: re-convert whole frame with full LUT + lightf_pass */
         scroll_raw_y8 = 0;
         *row0 = fy0 = 0; *row1 = fy1 = H;
     }
-    if (g_rot == 180 && LH == H) {
+    if (is_y8) {
+        if (g_rot == 90 || g_rot == 270) { *row0 = fy0 = 0; *row1 = fy1 = H; }
+    } else if (g_rot == 180 && LH == H) {
         if (fy1 > fy0) {
-            rgba_to_y8_rot(page_at(shm, page, (size_t)LW * LH * 4), 0, H - fy1, VW, fy1 - fy0, cur_y8);
+            rgba_to_y8_rot(src, 0, H - fy1, VW, fy1 - fy0, cur_y8);
             lightf_pass(cur_y8, W, W, H, fy0, fy1);
         }
     } else if (g_rot) {
-        rgba_to_y8_rot(page_at(shm, page, (size_t)LW * LH * 4), 0, 0, g_rot == 180 ? VW : LW, LH, cur_y8);
+        rgba_to_y8_rot(src, 0, 0, g_rot == 180 ? VW : LW, LH, cur_y8);
         lightf_pass(cur_y8, W, W, H, 0, H);
     } else if (fy1 > fy0) {
         if (fast_scroll) {
-            rgba_to_y8_fast(page_at(shm, page, (size_t)W * H * 4), W * 4, 0, fy0, W, fy1 - fy0, cur_y8 + (size_t)fy0 * W);
+            rgba_to_y8_fast(src, W * 4, 0, fy0, W, fy1 - fy0, cur_y8 + (size_t)fy0 * W);
             scroll_raw_y8 = 1;
         } else {
-            rgba_to_y8_opaque(page_at(shm, page, (size_t)W * H * 4), W * 4, 0, fy0, W, fy1 - fy0, cur_y8 + (size_t)fy0 * W);
+            rgba_to_y8_opaque(src, W * 4, 0, fy0, W, fy1 - fy0, cur_y8 + (size_t)fy0 * W);
             lightf_pass(cur_y8, W, W, H, fy0, fy1);
         }
     }
 #ifdef FBINK_FOR_KOBO
     int dark_pct = 0, mid_pct = 0, body_vis = 0, dark_trans = 0;
-    kobo_analyze_frame(cur_y8, &dark_pct, &mid_pct, &body_vis);
+    kobo_analyze_frame(cur_y8, is_y8 ? src : NULL, &dark_pct, &mid_pct, &body_vis);
     /* Suppress empty all-black Android Activity transition surfaces (body below 64px status bar is
        100% black with zero visible text/UI): prevents ugly black screen + spurious GCK16/GC16 double flash
        when opening or closing books while in light mode. */
@@ -1604,15 +1775,18 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
     if (g_dark_known && next_dark != g_dark_page) dark_trans = 1;
     g_dark_page = next_dark;
     g_dark_known = 1;
-    if (dark_trans && (!g_rot || (g_rot == 180 && LH == H)) && (fy0 > 0 || fy1 < H)) {
-        /* Light<->dark mode switch with partial dirty hint: re-convert full frame so dark_lut applies uniformly. */
-        if (g_rot == 180)
-            rgba_to_y8_rot(page_at(shm, page, (size_t)LW * LH * 4), 0, 0, VW, LH, cur_y8);
-        else
-            rgba_to_y8_opaque(page_at(shm, page, (size_t)W * H * 4), W * 4, 0, 0, W, H, cur_y8);
-        lightf_pass(cur_y8, W, W, H, 0, H);
+    if (dark_trans && (fy0 > 0 || fy1 < H)) {
+        /* Light/dark changes rebuild every row before dark_lut is applied. */
+        if (!is_y8) {
+            if (g_rot == 180) rgba_to_y8_rot(src, 0, 0, VW, LH, cur_y8);
+            else rgba_to_y8_opaque(src, W * 4, 0, 0, W, H, cur_y8);
+            lightf_pass(cur_y8, W, W, H, 0, H);
+        }
         *row0 = fy0 = 0; *row1 = fy1 = H;
     }
+#endif
+    if (is_y8) conv_y8_rows(src, fy0, fy1);
+#ifdef FBINK_FOR_KOBO
     if (g_dark_page && g_dark_crush > 0 && fy1 > fy0)
         kobo_polish_dark_y8(cur_y8 + (size_t)fy0 * W, (size_t)(fy1 - fy0) * W);
     cur_has_heavy = g_dark_page ? (mid_pct >= 22) : (mid_pct >= 20 || dark_pct >= 28);
@@ -1704,7 +1878,7 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
         vrows += b1 - b0;
     }
     if (g_tlog)
-        fprintf(stderr, "[%lld] epd: frame page=%d rows=%d-%d changed=%d area=%ld%% visible=%ld%% diff=%lld us (%lld ms)\n", now_ms(), page, fy0, fy1, nc,
+        fprintf(stderr, "[%lld] epd: frame page=%d rows=%d-%d changed=%d area=%ld%% visible=%ld%% diff=%lld us (%lld ms)\n", now_ms(), frame.page, fy0, fy1, nc,
                 total * 100 / ((long)W * H), flip_total * 100 / ((long)W * H),
                 (long long)(td1.tv_sec - td0.tv_sec) * 1000000LL + (td1.tv_nsec - td0.tv_nsec) / 1000, now_ms() - tc0);
     if (nc == 0) return 0;    /* nothing changed */
@@ -2133,25 +2307,29 @@ static unsigned long n_launch_held = 0;
 /* one flat colour, apart from a narrow band (a status bar / the navigation bar drawn into the same buffer): sample every
    4th row and column; a row counts as content when some sample differs from the most common value by more than 24.
    A real screen - even a sparse login page - has content on far more than 6 % of the rows. */
-static int page_blank(const uint8_t *shm, int page)
+static int page_blank(const uint8_t *shm, uint32_t fmt, int page)
 {
     if (g_rot) return 0;
-    const uint8_t *img = page_at(shm, page, (size_t)W * H * 4);
+    struct shared_frame frame = pin_frame(shm, fmt, page);
+    const uint8_t *img = frame.pixels;
+    if (!img) return 0;
+    int bpp = frame.fmt == VD_Y8_FMT_Y8 ? 1 : 4;
     int hist[16] = {0};
     for (int y = 0; y < H; y += 64)
-        for (int x = 0; x < W; x += 64) { const uint8_t *p = img + ((size_t)y * W + x) * 4; hist[((p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8) >> 4]++; }
+        for (int x = 0; x < W; x += 64) { const uint8_t *p = img + ((size_t)y * W + x) * bpp; hist[(bpp == 1 ? p[0] : (p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8) >> 4]++; }
     int bi = 0;
     for (int i = 1; i < 16; i++) if (hist[i] > hist[bi]) bi = i;
     int dom = bi * 16 + 8, rows = 0, crow = 0;
     for (int y = 0; y < H; y += 4) {
         rows++;
-        const uint8_t *r = img + (size_t)y * W * 4;
+        const uint8_t *r = img + (size_t)y * W * bpp;
         for (int x = 0; x < W; x += 4) {
-            const uint8_t *p = r + (size_t)x * 4;
-            int v = (p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8;
+            const uint8_t *p = r + (size_t)x * bpp;
+            int v = bpp == 1 ? p[0] : (p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8;
             if (v - dom > 24 || dom - v > 24) { crow++; break; }
         }
     }
+    unpin_frame(frame);
     launch_rows = rows ? crow * 1000 / rows : 0;
     return crow * 100 < rows * 6;
 }
@@ -2198,16 +2376,21 @@ static void qp_run(long long now)
    was missed shows up as differing rows) */
 static void verify_page(const uint8_t *shm)
 {
-    if ((g_rot != 0 && !(g_rot == 180 && LH == H)) || !prev_valid) { fprintf(stderr, "epd: verify: n/a\n"); return; }
+    if (!prev_valid) { fprintf(stderr, "epd: verify: n/a\n"); return; }
     uint8_t *t = malloc((size_t)W * H);
     if (!t) return;
-    if (g_rot == 180) {
-        memset(t, 0xff, (size_t)W * H);
-        rgba_to_y8_rot(page_at(shm, last_page, (size_t)LW * LH * 4), 0, 0, VW, LH, t);
+    struct shared_frame frame = pin_frame(shm, last_fmt, last_page);
+    if (!frame.pixels) { free(t); return; }
+    if (frame.fmt == VD_Y8_FMT_Y8) {
+        conv_y8_rows_to(frame.pixels, t, 0, H);
     } else {
-        rgba_to_y8_opaque(page_at(shm, last_page, (size_t)W * H * 4), W * 4, 0, 0, W, H, t);
+        if (g_rot) {
+            memset(t, 0xff, (size_t)W * H);
+            rgba_to_y8_rot(frame.pixels, 0, 0, g_rot == 180 ? VW : LW, LH, t);
+        } else rgba_to_y8_opaque(frame.pixels, W * 4, 0, 0, W, H, t);
+        lightf_pass(t, W, W, H, 0, H);
     }
-    lightf_pass(t, W, W, H, 0, H);
+    unpin_frame(frame);
 #ifdef FBINK_FOR_KOBO
     if (g_dark_page && g_dark_crush > 0) kobo_polish_dark_y8(t, (size_t)W * H);
 #endif
@@ -2225,9 +2408,79 @@ static void verify_page(const uint8_t *shm)
     free(t);
 }
 
+static size_t init_y8(const char *shm, int sfd)
+{
+    char path[600], off[600];
+    const char *slash = strrchr(shm, '/');
+    int dir_len = slash ? (int)(slash - shm + 1) : 0;
+    if (snprintf(path, sizeof(path), "%s-y8", shm) >= (int)sizeof(path) ||
+        snprintf(off, sizeof(off), "%.*sy8.off", dir_len, shm) >= (int)sizeof(off)) return 0;
+
+    int enabled = !g_cfa && !g_rawmtk && access(off, F_OK) != 0;
+    int rc;
+    do { rc = flock(sfd, LOCK_EX); } while (rc < 0 && errno == EINTR);
+    if (rc < 0) return 0;
+    y8_fd = open(path, O_RDWR | O_CLOEXEC | (enabled ? O_CREAT : 0), 0666);
+    size_t bytes = 0;
+    if (y8_fd >= 0) {
+        struct flock lock = { .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_len = 1 };
+        do { rc = fcntl(y8_fd, F_SETLKW, &lock); } while (rc < 0 && errno == EINTR);
+        if (rc == 0 && enabled) {
+            size_t slot_bytes = ((size_t)LW * LH + 4095) & ~(size_t)4095;
+            bytes = VD_Y8_HEADER_BYTES + 2 * slot_bytes;
+            if (ftruncate(y8_fd, (off_t)bytes) == 0 && fchmod(y8_fd, 0666) == 0) {
+                void *map = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, y8_fd, 0);
+                if (map != MAP_FAILED) {
+                    y8_hdr = map;
+                    uint32_t epoch = (uint32_t)now_ms() | 1u;
+                    if (epoch == y8_hdr->epoch) epoch += 2;
+                    *y8_hdr = (struct vd_y8_hdr){
+                        .magic = VD_Y8_MAGIC, .version = VD_Y8_VERSION,
+                        .width = LW, .height = LH, .stride = LW,
+                        .slot_bytes = slot_bytes, .slot_count = 2,
+                        .active_format = VD_Y8_FMT_RGBX, .rgbx_page = last_page,
+                        .reader_slot = VD_Y8_SLOT_NONE, .writer_slot = VD_Y8_SLOT_NONE
+                    };
+                    __atomic_store_n(&y8_hdr->epoch, epoch, __ATOMIC_RELEASE);
+                }
+            }
+        }
+        if (!y8_hdr) {
+            /* Keep the inode for an HWC that already mapped it across a restart. */
+            uint32_t disabled = 0;
+            if (rc == 0 && pwrite(y8_fd, &disabled, sizeof(disabled), 0) != sizeof(disabled))
+                perror("epd: disable fb-y8");
+            close(y8_fd);
+            y8_fd = -1;
+            bytes = 0;
+        } else lock_rgbx(F_UNLCK);
+    }
+    flock(sfd, LOCK_UN);
+    return bytes;
+}
+
+static int punch_rgbx(int sfd)
+{
+    /* HWC holds a shared lock from prepare through set, including GLES writes. */
+    if (flock(sfd, LOCK_EX | LOCK_NB) < 0) return errno == EWOULDBLOCK ? -1 : 0;
+    int punched = 0;
+    if (shared_format() == VD_Y8_FMT_Y8) {
+        if (fb2_fd < 0) fb2_ok();
+        int rc = fallocate(sfd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, fb_map_sz);
+        if (fb2_fd >= 0 && fallocate(fb2_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                                      0, (off_t)LW * LH * 4) < 0) rc = -1;
+        if (rc == 0) {
+            punched = 1;
+            fprintf(stderr, "epd: y8 active, punched RGBA fb (%zu KB reclaimed)\n", fb_map_sz / 1024);
+        }
+    }
+    flock(sfd, LOCK_UN);
+    return punched;
+}
+
 static int cmd_run(const char *shm, const char *fifo, const char *ctl)
 {
-    int sfd = open(shm, O_RDWR | O_CREAT, 0666);
+    int sfd = open(shm, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
     if (sfd < 0) { perror("epd: open shm"); return 1; }
     fchmod(sfd, 0666);
     if (ftruncate(sfd, (off_t)W * H * 4 * 2) < 0) perror("epd: ftruncate shm");
@@ -2252,6 +2505,7 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
     if (ffd < 0) { perror("epd: open fifo"); return 1; }
     char sleepf[512];
     snprintf(sleepf, sizeof(sleepf), "%s/sleep", ctl);
+    char fb2_ready[600] = "";
     {   /* started while Android is already running (the bridge was restarted): hwcomposer.kindle notes the page that holds
            the current picture in <dir of shm>/page, so a REDRAW before the next frame shows the right one */
         char pf[600];
@@ -2264,11 +2518,15 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
             if (f) { if (fscanf(f, "%d", &v) == 1) last_page = v == 2 ? 2 : v & 1; fclose(f); }
             strcpy(sl, "/fb2");
             snprintf(fb2path, sizeof(fb2path), "%s", pf);
-            /* tell hwcomposer.kindle that this bridge shows page 2 (without the file it leaves dim frames to GLES) */
             strcpy(sl, "/fb2.ok");
-            int okfd = open(pf, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-            if (okfd >= 0) close(okfd);
+            snprintf(fb2_ready, sizeof(fb2_ready), "%s", pf);
         }
+    }
+    size_t y8_bytes = init_y8(shm, sfd);
+    if (fb2_ready[0]) {
+        /* Tell HWC that this bridge shows RGBX page 2. */
+        int okfd = open(fb2_ready, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (okfd >= 0) close(okfd);
     }
 
     static char tflag[560];
@@ -2281,6 +2539,9 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
        or a frame kept back because the panel is still refreshing that area (held_why 2, until the refresh is reported done;
        held_until is only a safety net) */
     int held_page = -1, held_mode = M_AUTO, held_why = 0;
+    uint32_t held_fmt = VD_Y8_FMT_RGBX, held_seq = 0, announced_seq = 0;
+    int y8_streak = 0, rgba_punched = 0;
+    long long punch_retry_at = -1;
     long long held_until = 0, last_frame_ms = 0, held_t0 = 0;
     if (pipe2(busy_pipe, O_NONBLOCK | O_CLOEXEC) == 0) {
         pthread_t th;
@@ -2335,6 +2596,7 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
         }
         if (bg_on && !bg_is_launch && (deadline < 0 || bg_until < deadline)) deadline = bg_until;
         if (launch_until && (deadline < 0 || launch_until < deadline)) deadline = launch_until;
+        if (punch_retry_at >= 0 && (deadline < 0 || punch_retry_at < deadline)) deadline = punch_retry_at;
 
         int sr;
         if (deadline >= 0) {
@@ -2348,6 +2610,10 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
         if (sr > 0 && pfd >= 0 && FD_ISSET(pfd, &rf)) { char junk[64]; while (read(pfd, junk, sizeof(junk)) > 0) {} panel_event = 1; }
         if (sr == 0 || (panel_event && !FD_ISSET(ffd, &rf))) {
             nowt = now_ms();
+            if (punch_retry_at >= 0 && nowt >= punch_retry_at) {
+                punch_retry_at = -1;
+                rgba_punched = punch_rgbx(sfd) == 1;
+            }
             if (launch_until && nowt >= launch_until) launch_end("timeout");
             if (access(sleepf, F_OK) == 0) { held_page = -1; cl_valid = 0; burst_dirty = 0;
 #ifdef FBINK_FOR_KOBO
@@ -2371,7 +2637,7 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                     if (g_tlog)
                         fprintf(stderr, "[%lld] epd: page-count flash after %lld ms\n", nowt, nowt - flash_t0);
                     req_y0 = -1;
-                    show_page(fbmem, hp, M_FULL, 1, 0, 0);
+                    show_page(fbmem, held_fmt, hp, held_seq, M_FULL, 1, 0, 0);
                     continue;
                 }
                 if (held_why == 6) {    /* SCROLLSTYLE 2: the drag is over and the frames stopped: the newest picture, once */
@@ -2380,7 +2646,7 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                     req_y0 = -1; pend_y0 = -1; need_full = 1;
                     noflip_until = nowt + 1;     /* the end of a scroll is not a page turn for KFB_FLASH */
                     scroll_frames = 0; scroll_dirty = 0;
-                    show_page(fbmem, hp, hm == M_FULL ? M_FULL : M_REAGL, hm == M_FULL, 0, 0);   /* a FULL asked for meanwhile stays FULL */
+                    show_page(fbmem, held_fmt, hp, held_seq, hm == M_FULL ? M_FULL : M_REAGL, hm == M_FULL, 0, 0);   /* a FULL asked for meanwhile stays FULL */
                     continue;
                 }
                 /* held small change: nothing followed, draw it. Paced frame: the panel reported a refresh done, try again
@@ -2388,7 +2654,7 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                 if (pend_y0 < 0) req_y0 = -1;
                 else if (g_rot == 180 && LH == H) { req_y0 = H - pend_y1; req_y1 = H - pend_y0; }
                 else { req_y0 = pend_y0; req_y1 = pend_y1; }
-                if (show_page(fbmem, hp, hm, 0, 0, held_why == 2 && !expired) == 2) {
+                if (show_page(fbmem, held_fmt, hp, held_seq, hm, 0, 0, held_why == 2 && !expired) == 2) {
                     held_page = hp; held_mode = hm; held_why = 2;   /* keep the first deadline */
                 }
             } else if (scroll_dirty && !scroll_active(nowt) && !cl_valid) {
@@ -2405,12 +2671,19 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                 scroll_dirty = 0; scroll_frames = 0; n_scroll_clean++;
                 if (scroll_raw_y8) {
                     scroll_raw_y8 = 0;
-                    if (!g_rot) {
-                        rgba_to_y8_opaque(page_at(fbmem, last_page, (size_t)W * H * 4), W * 4, 0, 0, W, H, cur_y8);
+                    struct shared_frame frame = pin_frame(fbmem, last_fmt, last_page);
+                    if (frame.pixels && frame.fmt == VD_Y8_FMT_RGBX && !g_rot) {
+                        rgba_to_y8_opaque(frame.pixels, W * 4, 0, 0, W, H, cur_y8);
                         lightf_pass(cur_y8, W, W, H, 0, H);
 #ifdef FBINK_FOR_KOBO
                         if (g_dark_page && g_dark_crush > 0) kobo_polish_dark_y8(cur_y8, (size_t)W * H);
 #endif
+                    }
+                    unpin_frame(frame);
+                    if (frame.fmt == VD_Y8_FMT_Y8) {
+                        need_full = 1;
+                        scroll_pwr(0);
+                        continue;
                     }
                 }
                 if (g_tlog) fprintf(stderr, "[%lld] epd: scroll cleanup %dx%d+%d+%d\n", nowt, x1 - x0, y1 - y0, x0, y0);
@@ -2477,6 +2750,7 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
 
         /* coalesce every complete line into one bounding box, strongest mode wins */
         int have = 0, bx0 = 0, by0 = 0, bx1 = 0, by1 = 0, mode = M_AUTO, redraw = 0, full = 0, page = -1;
+        uint32_t fmt = VD_Y8_FMT_RGBX, seq = 0;
         int ry0 = H, ry1 = 0, rall = 0;      /* rows named by "P n y0 y1" lines in this batch; rall: a line without rows */
         long long tstart = 0;
         for (;;) {
@@ -2484,6 +2758,7 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
         while ((nl = strchr(line, '\n'))) {
             *nl = 0;
             int x, y, w, h;
+            unsigned slot, yseq;
             char m = 'A';
             if (!strcmp(line, "QUIT")) quit = 1;
             else if (!strcmp(line, "REDRAW")) redraw = 1;
@@ -2494,20 +2769,21 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                 const char *sp = line + 5;
                 while (*sp == ' ') sp++;
                 if (*sp == '/') {
-                    int p = (last_page == 1) ? 1 : 0;
-                    const uint8_t *src = fbmem + (size_t)p * LW * LH * 4;
-                    size_t npx = (size_t)LW * LH;
-                    uint8_t *rgb = malloc(npx * 3);
+                    struct shared_frame frame = pin_frame(fbmem, last_fmt, last_page);
+                    const uint8_t *src = frame.pixels;
                     int ok = 0;
-                    if (rgb) {
-                        for (size_t i = 0; i < npx; i++) {
-                            rgb[i * 3 + 0] = src[i * 4 + 0];
-                            rgb[i * 3 + 1] = src[i * 4 + 1];
-                            rgb[i * 3 + 2] = src[i * 4 + 2];
+                    if (src && frame.fmt == VD_Y8_FMT_Y8) {
+                        ok = stbi_write_png(sp, LW, LH, 1, src, LW);
+                    } else if (src) {
+                        size_t npx = (size_t)LW * LH;
+                        uint8_t *rgb = malloc(npx * 3);
+                        if (rgb) {
+                            for (size_t i = 0; i < npx; i++) memcpy(rgb + i * 3, src + i * 4, 3);
+                            ok = stbi_write_png(sp, LW, LH, 3, rgb, LW * 3);
+                            free(rgb);
                         }
-                        ok = stbi_write_png(sp, LW, LH, 3, rgb, LW * 3);
-                        free(rgb);
                     }
+                    unpin_frame(frame);
                     fprintf(stderr, "epd: shot %s %dx%d -> %s\n", sp, LW, LH, ok ? "ok" : "err");
                 }
             }
@@ -2666,13 +2942,33 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                     anim_next = 1;
                 }
             }
+            else if (sscanf(line, "Y %u %d %d %u", &slot, &x, &y, &yseq) == 4) {
+                if (y8_hdr && slot < 2 && yseq && x >= 0 && y >= x && y <= LH) {
+                    if (page >= 0 && fmt != VD_Y8_FMT_Y8) rall = 1;
+                    fmt = VD_Y8_FMT_Y8;
+                    page = (int)slot;
+                    seq = yseq;
+                    if (x < y) { if (x < ry0) ry0 = x; if (y > ry1) ry1 = y; }
+                    if (seq != announced_seq) {
+                        announced_seq = seq;
+                        if (y8_streak < 3) y8_streak++;
+                    }
+                }
+            }
             else if (sscanf(line, "P %d %c", &x, &m) >= 1) {
+                y8_streak = rgba_punched = 0;
+                punch_retry_at = -1;
+                if (fmt == VD_Y8_FMT_Y8 || last_fmt == VD_Y8_FMT_Y8) rall = 1;
+                fmt = VD_Y8_FMT_RGBX;
+                seq = 0;
                 page = x == 2 ? (fb2_ok() ? 2 : last_page) : x & 1;
                 { int a, b; if (sscanf(line, "P %*d %d %d", &a, &b) == 2 && b > a) { if (a < ry0) ry0 = a; if (b > ry1) ry1 = b; } else rall = 1; }
                 int mm = (sscanf(line, "P %*d %c", &m) == 1) ? (m == 'F' ? M_FULL : m == 'D' ? M_DU : m == 'G' ? M_GC16 : m == 'R' ? M_REAGL : M_AUTO) : M_AUTO;
                 if (mm == M_FULL || mode == M_AUTO) mode = mm;
             }
             else if (sscanf(line, "D %d %d %d %d %c", &x, &y, &w, &h, &m) >= 4) {
+                y8_streak = rgba_punched = 0;
+                punch_retry_at = -1;
                 if (!have) { bx0 = x; by0 = y; bx1 = x + w; by1 = y + h; have = 1; }
                 else {
                     if (x < bx0) bx0 = x;
@@ -2711,8 +3007,13 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
         }
         }
 
+        if (y8_streak >= 3 && !rgba_punched && shared_format() == VD_Y8_FMT_Y8) {
+            int rc = punch_rgbx(sfd);
+            rgba_punched = rc == 1;
+            punch_retry_at = rc < 0 ? now_ms() + 30 : -1;
+        }
         if (access(sleepf, F_OK) == 0) {   /* screensaver / boot splash: drop, but remember which page is the newest */
-            if (page >= 0) last_page = page;
+            if (page >= 0 && fmt == VD_Y8_FMT_RGBX && shared_format() == VD_Y8_FMT_RGBX) last_page = page;
             held_page = -1; cl_valid = 0; burst_dirty = 0; need_full = 1; pend_y0 = -1; qp_valid = 0; scroll_dirty = 0; scroll_frames = 0; scroll_on = 0; scroll_raw_y8 = 0;
             continue;
         }
@@ -2724,15 +3025,18 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
         long long tframe = now_ms();
         if (page >= 0 || have) last_frame_ms = tframe;
         if (full || redraw || have) last_draw_ms = tframe;
-        if (full) { if (page >= 0) last_page = page; held_page = -1; prev_valid = 0; cl_valid = 0; req_y0 = -1; show_page(fbmem, last_page, M_FULL, 1, 0, 0); }
-        else if (redraw) { if (page >= 0) last_page = page; held_page = -1; prev_valid = 0; cl_valid = 0; req_y0 = -1; show_page(fbmem, last_page, M_REAGL, 1, 0, 0); }
+        if (full || redraw) {
+            held_page = -1; prev_valid = 0; cl_valid = 0; req_y0 = -1;
+            show_page(fbmem, page >= 0 ? fmt : last_fmt, page >= 0 ? page : last_page, seq,
+                      full ? M_FULL : M_REAGL, 1, 0, 0);
+        }
         else if (page >= 0) {
             /* a frame that arrives while a small change is held is drawn at once, whatever its size: it already waited.
                A frame that arrives while another one waits for the panel replaces it (newest picture wins) and keeps
                that one's safety deadline. */
             long long nowt2 = now_ms();
             if (launch_until) {
-                int blank = nowt2 < launch_until && mode != M_FULL && prev_valid && page_blank(fbmem, page);
+                int blank = nowt2 < launch_until && mode != M_FULL && prev_valid && page_blank(fbmem, fmt, page);
                 if (g_tlog) fprintf(stderr, "[%lld] epd: launch frame: content rows %d.%d%% -> %s\n", nowt2, launch_rows / 10, launch_rows % 10, blank ? "blank" : "content");
                 /* content in the first moments after LAUNCH, before any flat frame, is still the old picture being
                    redrawn (the icon that was pressed, the previous app's last frame): keep waiting for the app */
@@ -2741,9 +3045,9 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                     if (!launch_t0) { launch_t0 = nowt2; fprintf(stderr, "[%lld] epd: launch hold: blank frame kept off the panel\n", nowt2); }
                     n_launch_held++;
                     need_full = 1;      /* the rows the next frame names are relative to this blank frame, not to the panel */
-                    held_page = page; held_mode = mode; held_why = 4;
+                    held_page = page; held_fmt = fmt; held_seq = seq; held_mode = mode; held_why = 4;
                     held_until = launch_badged ? launch_until : launch_t0 + 600 < launch_until ? launch_t0 + 600 : launch_until;
-                    last_page = page;
+                    if (fmt == VD_Y8_FMT_RGBX && shared_format() == VD_Y8_FMT_RGBX) last_page = page;
                     continue;
                 }
                 launch_end(nowt2 >= launch_until ? "timeout" : "content");
@@ -2753,7 +3057,7 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
             if (scroll_style == 2 && scroll_delay_ms > 0 && mode != M_FULL && (scroll_on || (held_page >= 0 && held_why == 6))) {
                 /* SCROLLSTYLE 2: nothing reaches the panel during the drag; the newest picture waits for the end */
                 if (held_page < 0 || held_why != 6) { n_scroll_held = 0; held_mode = M_AUTO; }
-                held_page = page; if (mode == M_FULL) held_mode = M_FULL; held_why = 6; last_page = page; need_full = 1; n_scroll_held++;
+                held_page = page; held_fmt = fmt; held_seq = seq; if (mode == M_FULL) held_mode = M_FULL; held_why = 6; need_full = 1; n_scroll_held++;
                 if (scroll_on) held_until = nowt2 + SCROLL_MAX_DRAG;
                 else { held_until = nowt2 + 180; if (held_until > scroll_t_off + 1200) held_until = scroll_t_off + 1200; }
                 continue;
@@ -2763,7 +3067,7 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
             if (held_page >= 0 && max_defer_ms > 0 && (held_why == 1 || held_why == 2) && nowt2 - held_t0 >= max_defer_ms) {
                 if (g_tlog) fprintf(stderr, "[%lld] epd: hold %d overdue after %lld ms: drawing\n", nowt2, held_why, nowt2 - held_t0);
                 held_page = -1; req_y0 = -1; pend_y0 = -1; need_full = 1;
-                show_page(fbmem, page, mode, 0, 0, 0); last_draw_ms = tframe;
+                show_page(fbmem, fmt, page, seq, mode, 0, 0, 0); last_draw_ms = tframe;
                 continue;
             }
             int was_hold = held_page >= 0 && held_why == 1, was_paced = held_page >= 0 && held_why == 2;
@@ -2774,30 +3078,45 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
 #ifdef FBINK_FOR_KOBO
                 if (g_reader_mode && !g_scroll && fq > 60) fq = 60;
 #endif
-                held_page = page;
+                held_page = page; held_fmt = fmt; held_seq = seq;
                 held_until = nowt2 + fq;
                 if (held_until > flash_t0 + flash_max_ms) held_until = flash_t0 + flash_max_ms;
                 continue;
             }
             held_page = -1;
-            if (rall || ry1 <= ry0) req_y0 = -1; else { req_y0 = ry0; req_y1 = ry1; }
-            int r = show_page(fbmem, page, mode, mode == M_FULL, !was_hold && !was_paced, !(was_paced && nowt2 >= held_until));
+            if (rall || (ry1 <= ry0 && fmt == VD_Y8_FMT_RGBX)) req_y0 = -1;
+            else if (ry1 <= ry0) req_y0 = req_y1 = 0;
+            else { req_y0 = ry0; req_y1 = ry1; }
+            int r = show_page(fbmem, fmt, page, seq, mode, mode == M_FULL, !was_hold && !was_paced, !(was_paced && nowt2 >= held_until));
             if (r && !was_hold && !was_paced) held_t0 = nowt2;
-            if (r == 1) { held_page = page; held_mode = mode; held_why = 1; held_until = nowt2 + hold_ms; }
+            if (r == 1) { held_page = page; held_fmt = fmt; held_seq = seq; held_mode = mode; held_why = 1; held_until = nowt2 + hold_ms; }
             if (r == 3) {
                 int fq = flash_quiet_ms;
 #ifdef FBINK_FOR_KOBO
                 if (g_reader_mode && !g_scroll && fq > 60) fq = 60;
 #endif
-                held_page = page; held_mode = M_FULL; held_why = 3; flash_t0 = nowt2; held_until = nowt2 + fq;
+                held_page = page; held_fmt = fmt; held_seq = seq; held_mode = M_FULL; held_why = 3; flash_t0 = nowt2; held_until = nowt2 + fq;
             }
             if (r && g_tlog)
                 fprintf(stderr, "[%lld] epd: kept back (%s)\n", now_ms(), r == 1 ? "small change" : r == 3 ? "page-count flash, waiting for the picture to settle" : "panel busy");
-            if (r == 2) { held_page = page; held_mode = mode; held_why = 2; if (!was_paced) held_until = nowt2 + 700; }
+            if (r == 2) { held_page = page; held_fmt = fmt; held_seq = seq; held_mode = mode; held_why = 2; if (!was_paced) held_until = nowt2 + 700; }
             if (n_sent != sent0) last_draw_ms = tframe;
         }
-        else if (have) push(fbmem, bx0, by0, bx1 - bx0, by1 - by0, mode);
+        else if (have) {
+            if (shared_format() == VD_Y8_FMT_Y8 || last_fmt == VD_Y8_FMT_Y8) {
+                req_y0 = -1;
+                show_page(fbmem, last_fmt, last_page, last_y8_seq, mode, mode == M_FULL, 0, 0);
+            } else if (lock_rgbx(F_RDLCK)) {
+                if (shared_format() == VD_Y8_FMT_RGBX) push(fbmem, bx0, by0, bx1 - bx0, by1 - by0, mode);
+                lock_rgbx(F_UNLCK);
+            }
+        }
     }
+    if (y8_hdr) { munmap(y8_hdr, y8_bytes); close(y8_fd); }
+    if (fb2_fd >= 0) close(fb2_fd);
+    munmap(fbmem, fb_map_sz);
+    close(sfd);
+    close(ffd);
     return 0;
 }
 
