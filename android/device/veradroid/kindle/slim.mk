@@ -11,10 +11,13 @@ PRODUCT_COPY_FILES := \
     device/veradroid/kindle/slim/init.kindle.slim.rc:root/init.kindle.slim.rc
 
 # system_server services with a switch in SystemServer.java (7.1.1) that a reader never uses, and no EGL preload in zygote.
-# The host scripts (boot/lib/slim.sh) add the same to an image that was built without them and see ro.vd.slim to skip that.
+# The host script adds these settings on older images that lack them.
 PRODUCT_PROPERTY_OVERRIDES += \
     ro.vd.slim=1 \
     ro.zygote.disable_gl_preload=true \
+    logd.logpersistd.enable=false \
+    dalvik.vm.lockprof.threshold=0 \
+    ro.config.nocheckin=1 \
     config.disable_rtt=true \
     config.disable_mediaproj=true \
     config.disable_serial=true \

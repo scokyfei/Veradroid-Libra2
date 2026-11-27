@@ -39,9 +39,6 @@ settings_load
 
 if [ "$1" = "--in-chroot" ]; then HOSTNS=1 run_in_ns "$2" "$3" "$4" "$5"; exit 1; fi
 
-[ -f "$LOG" ] && [ "$(wc -c < "$LOG" 2>/dev/null || echo 0)" -gt 1048576 ] && {
-    tail -c 524288 "$LOG" > "$LOG.tmp" 2>/dev/null && mv -f "$LOG.tmp" "$LOG"
-}
 exec >>"$LOG" 2>&1
 
 if [ -z "${VERADROID_DETACHED:-}" ]; then
@@ -94,7 +91,16 @@ if ! mkdir "$W/starting" 2>/dev/null; then
     t "stale start lock (pid ${op:-?}), taking over"
 fi
 echo $$ > "$W/starting/pid"
-trap 'rm -f "$W/starting/pid"; rmdir "$W/starting" 2>/dev/null' EXIT
+trap '
+    boot_rc=$?
+    if [ "$boot_rc" -ne 0 ]; then log_persist; fi
+    rm -f "$W/starting/pid"
+    rmdir "$W/starting" 2>/dev/null
+    exit "$boot_rc"
+' 0
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 if type st_locked_by_other >/dev/null 2>&1 && st_locked_by_other; then
     t "storage: offline resize is in progress"
     exit 1
@@ -119,7 +125,7 @@ if [ -z "${VERADROID_NO_AUTOUPDATE:-}" ] && [ -f "$VD/boot/lib/localupdate.sh" ]
         if sh "$VD/boot/lib/localupdate.sh" install $_upf --quiet; then
             t "update: applied successfully, re-executing updated veradroid.sh"
             rm -f "$W/starting/pid"; rmdir "$W/starting" 2>/dev/null || true
-            trap - EXIT
+            trap - 0
             exec env -i VERADROID_DETACHED=1 VERADROID_NO_AUTOUPDATE=1 VD="$VD" PATH="$PATH" sh "$VD/boot/veradroid.sh" "$@"
         fi
         break

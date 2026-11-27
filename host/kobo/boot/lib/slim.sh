@@ -119,8 +119,13 @@ slim_initrc_patch() {
     fi
 }
 
+slim_production_props() {
+    printf '%s\n' logd.logpersistd.enable=false dalvik.vm.lockprof.threshold=0 ro.config.nocheckin=1
+}
+
 slim_prop_block() {
     echo "ro.zygote.disable_gl_preload=true"
+    slim_production_props
     for k in rtt mediaproj serial samplingprof networktime otadexopt; do echo "config.disable_$k=true"; done
     # 有蓝牙应用的镜像（PW6 蓝牙版）不能关
     [ -d "$R/system/app/Bluetooth" ] || [ -d "$R/system/priv-app/Bluetooth" ] || echo "config.disable_bluetooth=true"
@@ -179,9 +184,19 @@ slim_unprune() {
 slim_apply() {
     [ -f "$R/init.kindle.rc" ] && [ -f "$R/system/build.prop" ] || return 0
     if [ "${SLIM:-1}" = 1 ]; then
-        # 用 slim 产品编出来的镜像（ro.vd.slim=1）自带这两处，不用再加
+        # Older slim images may still need the production properties.
         if grep -q '^ro.vd.slim=1' "$R/system/build.prop"; then
-            : | slim_block_set "$R/init.kindle.rc"; : | slim_block_set "$R/system/build.prop"
+            : | slim_block_set "$R/init.kindle.rc" || true
+            slim_production_props | awk '
+                FNR == NR {
+                    if (/^# >>> vd-slim/) in_block = 1
+                    if (!in_block) present[$0] = 1
+                    if (/^# <<< vd-slim/) in_block = 0
+                    next
+                }
+                !($0 in present)
+            ' "$R/system/build.prop" - | slim_block_set "$R/system/build.prop" &&
+                t "slim: production build.prop settings updated"
         else
             slim_rc_block | slim_block_set "$R/init.kindle.rc" && t "slim: init.kindle.rc updated (media helpers + gatekeeperd + bootanim off)"
             slim_prop_block | slim_block_set "$R/system/build.prop" && t "slim: build.prop updated ($(slim_prop_block | wc -l | tr -d ' ') props)"

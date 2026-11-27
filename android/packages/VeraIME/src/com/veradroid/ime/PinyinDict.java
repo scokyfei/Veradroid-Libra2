@@ -1,12 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package com.veradroid.ime;
 
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.Reader;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.Locale;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.TreeSet;
 
 /**
- * The phrase dictionary (assets/pinyin.dat, written by tools/ime/gen_pinyin_dict.py), read in place: the buffer is
- * a read-only mapping of the file inside the APK, so nothing but the syllable names is copied to the heap.
+ * The phrase dictionary. VPY1 word and bigram records are read from the mapped APK asset.
+ * A TSV fallback builds the same trie and packed word records in memory, with no bigrams.
  * Plain Java (no Android classes): the same code runs in the JVM tests.
  *
  * A trie over syllable ids; a node at depth L holds the words of L characters with exactly those syllables, cheapest
@@ -56,6 +67,167 @@ final class PinyinDict {
         lenOff = new int[maxLen + 2];
         for (int i = 0; i < maxLen + 2; i++) { lenFirst[i] = b.getInt(oLen + 8 * i); lenOff[i] = b.getInt(oLen + 8 * i + 4); }
         start = nWords;
+    }
+
+    private static final class TsvNode {
+        final String syllable;
+        final int depth;
+        final TreeMap<String, TsvNode> children = new TreeMap<String, TsvNode>();
+        final Map<String, Integer> words = new LinkedHashMap<String, Integer>();
+
+        TsvNode(String syllable, int depth) {
+            this.syllable = syllable;
+            this.depth = depth;
+        }
+
+        TsvNode child(String syllable) {
+            TsvNode node = children.get(syllable);
+            if (node == null) {
+                node = new TsvNode(syllable, depth + 1);
+                children.put(syllable, node);
+            }
+            return node;
+        }
+    }
+
+    static PinyinDict fromTsv(Reader input) throws IOException {
+        TsvNode root = new TsvNode("", 0);
+        ArrayList<String[]> phrases = new ArrayList<String[]>();
+        BufferedReader reader = new BufferedReader(input);
+        for (String line; (line = reader.readLine()) != null; ) {
+            if (line.startsWith("\uFEFF")) line = line.substring(1);
+            if (line.startsWith("#")) continue;
+            String[] fields = line.split("\t", -1);
+            if (fields.length != 3) continue;
+            // The Kobo asset contains C rows of ranked characters and W rows of ranked phrases.
+            if ("C".equals(fields[0]) && validSyllable(fields[1]) && !fields[2].isEmpty()) {
+                String chars = fields[2];
+                for (int i = 0; i < chars.length(); i++)
+                    root.child(fields[1]).words.put(chars.substring(i, i + 1), -i);
+            } else if ("W".equals(fields[0])) {
+                phrases.add(fields);
+            } else {
+                addTsvEntry(root, fields);
+            }
+        }
+
+        for (String[] row : phrases) {
+            String[] words = row[2].split("\\|");
+            for (int rank = 0; rank < words.length; rank++) {
+                String word = words[rank];
+                if (word.length() < 2 || word.length() > 8) continue;
+                String[] reading = new String[word.length()];
+                // First prefer character readings in the C rows. Those rows are capped,
+                // so retry with any known syllable when a character's reading was omitted.
+                if (splitReading(root, row[1], word, 0, 0, reading, true)
+                    || splitReading(root, row[1], word, 0, 0, reading, false))
+                    addTsvWord(root, reading, word, -rank);
+            }
+        }
+        if (root.children.isEmpty()) throw new IOException("empty pinyin TSV dictionary");
+        return new PinyinDict(root);
+    }
+
+    private static boolean validSyllable(String syllable) {
+        if (syllable.isEmpty() || syllable.length() > 6) return false;
+        for (int i = 0; i < syllable.length(); i++)
+            if (syllable.charAt(i) < 'a' || syllable.charAt(i) > 'z') return false;
+        return true;
+    }
+
+    private static boolean splitReading(TsvNode root, String key, String word, int pos,
+                                        int depth, String[] reading, boolean matchChar) {
+        if (depth == word.length()) return pos == key.length();
+        int remaining = word.length() - depth - 1;
+        int longest = Math.min(6, key.length() - pos - remaining);
+        int shortest = Math.max(1, key.length() - pos - 6 * remaining);
+        for (int len = longest; len >= shortest; len--) {
+            String syllable = key.substring(pos, pos + len);
+            TsvNode node = root.children.get(syllable);
+            if (node == null || (matchChar && !node.words.containsKey(word.substring(depth, depth + 1)))) continue;
+            reading[depth] = syllable;
+            if (splitReading(root, key, word, pos + len, depth + 1, reading, matchChar)) return true;
+        }
+        return false;
+    }
+
+    private static void addTsvEntry(TsvNode root, String[] fields) {
+        String word = fields[1].trim();
+        if (word.isEmpty() || word.length() > 8) return;
+        int weight;
+        try { weight = Integer.parseInt(fields[2].trim()); }
+        catch (NumberFormatException e) { return; }
+        String[] reading = fields[0].trim().toLowerCase(Locale.ROOT).split("[ ']+");
+        if (reading.length != word.length()) return;
+        for (String syllable : reading) if (!validSyllable(syllable)) return;
+        addTsvWord(root, reading, word, weight);
+    }
+
+    private static void addTsvWord(TsvNode node, String[] reading, String word, int weight) {
+        for (String syllable : reading) node = node.child(syllable);
+        Integer previous = node.words.get(word);
+        if (previous == null || weight > previous) node.words.put(word, weight);
+    }
+
+    private PinyinDict(TsvNode root) {
+        ArrayList<TsvNode> nodes = new ArrayList<TsvNode>();
+        TreeSet<String> syllables = new TreeSet<String>();
+        nodes.add(root);
+        int wordCount = 0, wordBytes = 0;
+        for (int i = 0; i < nodes.size(); i++) {
+            TsvNode node = nodes.get(i);
+            nodes.addAll(node.children.values());
+            syllables.addAll(node.children.keySet());
+            wordCount += node.words.size();
+            wordBytes += node.words.size() * (2 * node.depth + 3);
+        }
+        nSyl = syllables.size();
+        syl = new char[nSyl][];
+        int sid = 0;
+        for (String syllable : syllables) syl[sid++] = syllable.toCharArray();
+
+        nNodes = nodes.size();
+        nWords = start = wordCount;
+        maxLen = nodes.get(nNodes - 1).depth;
+        nBi = nBiA = oWords = oBi = oBiA = oBiOff = 0;
+        nodeSyl = new char[nNodes];
+        nodeChild = new int[nNodes + 1];
+        nodeWord = new int[nNodes + 1];
+        lenFirst = new int[maxLen + 2];
+        lenOff = new int[maxLen + 2];
+        b = ByteBuffer.allocate(wordBytes).order(ByteOrder.LITTLE_ENDIAN);
+        Comparator<Map.Entry<String, Integer>> byWeight = new Comparator<Map.Entry<String, Integer>>() {
+            @Override public int compare(Map.Entry<String, Integer> a, Map.Entry<String, Integer> b) {
+                return Integer.compare(b.getValue(), a.getValue());
+            }
+        };
+        int nextChild = 1, nextWord = 0, nextLen = 0;
+        for (int i = 0; i < nNodes; i++) {
+            TsvNode node = nodes.get(i);
+            if (i != 0) nodeSyl[i] = (char) syllable(node.syllable);
+            nodeChild[i] = nextChild;
+            nextChild += node.children.size();
+            nodeWord[i] = nextWord;
+            while (nextLen <= node.depth) {
+                lenFirst[nextLen] = nextWord;
+                lenOff[nextLen++] = b.position();
+            }
+            if (node.words.isEmpty()) continue;
+            ArrayList<Map.Entry<String, Integer>> ranked =
+                new ArrayList<Map.Entry<String, Integer>>(node.words.entrySet());
+            Collections.sort(ranked, byWeight);
+            int rank = 0;
+            for (Map.Entry<String, Integer> entry : ranked) {
+                String word = entry.getKey();
+                for (int j = 0; j < word.length(); j++) b.putChar(word.charAt(j));
+                // TSV supplies an order, not model probabilities.
+                b.put((byte) (60 + Math.min(195, rank++))).put((byte) 0).put((byte) 0);
+                nextWord++;
+            }
+        }
+        nodeChild[nNodes] = nNodes;
+        nodeWord[nNodes] = lenFirst[nextLen] = nWords;
+        lenOff[nextLen] = b.position();
     }
 
     // ---------------------------------------------------------------- syllables

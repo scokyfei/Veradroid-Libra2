@@ -42,7 +42,7 @@ home_aot() {
         adb_sh "cmd package compile -m speed -f ${ap#*:}" > $W/aot.out 2>&1 &
         ac=$!
         # 和应用的预编译一样：dex2oat 调成 nice 19 + IO 空闲、内存危险时停掉（compile.sh）
-        type compile_babysit >/dev/null 2>&1 && compile_babysit $ac   # 不带包名：桌面本来就在前台，带了会被当成“到了前台”停掉
+        type compile_babysit >/dev/null 2>&1 && compile_babysit "$ac" "${ap#*:}" "${ap%%:*}"
         wait $ac; rm -f $W/aot.pid
         r=$(tr -d '\r' < $W/aot.out | tail -1)
         t "aot: ${ap#*:} ${f:-?} -> speed: $r ($(awk -v a=$a0 -v b=$(cut -d' ' -f1 /proc/uptime) 'BEGIN{printf "%.0f", b-a}') s)"
@@ -409,13 +409,17 @@ weread_boot_prefetch() {
 lmk_tune() {
     mt=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)
     [ -n "$mt" ] && [ "$mt" -lt 700000 ] || return 0
+    if [ ! -e /sys/module/lowmemorykiller/parameters/minfree ] && [ ! -d /sys/fs/cgroup/memory ]; then
+        t "lmk: kernel LMK and memcg absent; relying on zram + AM proc_limit=${PROC_LIMIT:-2} + bgtrim"
+        return 0
+    fi
     [ -x "$VD/bin/vdlmk" ] || { t "lmk: vdlmk missing"; return 0; }
     s=/proc/$P/root/dev/socket/lmkd
     i=0; while [ ! -S "$s" ] && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done
     if [ -S "$s" ]; then
         "$VD/bin/vdlmk" "$s" 2048:0 3072:100 4096:200 5120:300 6144:900 8192:906 >>$LOG 2>&1 \
-            && t "lmk: lmkd thresholds set" || t "lmk: vdlmk failed"
+            && t "lmk: targets sent to lmkd" || t "lmk: vdlmk failed"
     else
-        t "lmk: lmkd socket missing, kernel minfree only"
+        t "lmk: lmkd socket missing; targets could not be sent"
     fi
 }

@@ -3,6 +3,7 @@
 #   $X/ctl/exit 返回 Kindle   $X/ctl/stop 关机   $X/ctl/restart 只重启系统   $X/ctl/diag 存诊断日志
 # 诊断日志：存进 Android 存储的 Diagnostics/<时间>/，不含书的文件
 diag_save() {
+    log_persist || t "diagnostics: could not persist $LOG"
     d=$SYS/data/media/0/Diagnostics/$(date +%Y%m%d-%H%M%S)
     mkdir -p $d && chmod 777 $SYS/data/media/0/Diagnostics $d 2>/dev/null
     {
@@ -18,11 +19,10 @@ diag_save() {
         echo "fb=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null)"
         echo "battery=$(kobo_batt_cap 2>/dev/null)"
     } > $d/README.txt 2>/dev/null
-    cp $LOG $d/veradroid.log 2>/dev/null
+    [ ! -f "$LOG" ] || tail -c 262144 "$LOG" > "$d/veradroid.log" 2>/dev/null
     cp $W/epd.log $d/epd.log 2>/dev/null
     cp $W/input.log $d/input.log 2>/dev/null
-    # 停止 / 安装的记录不在 veradroid.log 里：用户诊断 里更新后有一次“启动后 10 秒被停掉、再点启动 20 分钟没反应”，
-    # 当时 stop.sh 和安装器写了什么没有带上来
+    # Include the separate stop and installer logs from older installations.
     tail -c 65536 /tmp/veradroid-stop.log > $d/stop.log 2>/dev/null
     # 诊断包里的文件名照旧（veradroid-install.log 等）：新位置 veradroid/logs/ 没有就取根目录老版本写的那份   (root-legacy: 只是诊断包里的名字)
     for f in install install-detail uninstall autoupdate fsck localupdate; do
@@ -114,6 +114,7 @@ diag_save() {
 # Compact one-tap diagnostic archive written directly to /mnt/onboard/veradroid-diag-YYYYMMDD-HHMMSS.tar.gz
 # so users can grab it over USB MTP (Kobo Onboard root) without needing SSH.
 diag_export() {
+    log_persist || t "diagnostics: could not persist $LOG"
     _ts=$(date +%Y%m%d-%H%M%S)
     _name="veradroid-diag-${_ts}"
     _stage="/tmp/${_name}"
@@ -132,7 +133,8 @@ diag_export() {
         echo "uptime=$(cat /proc/uptime 2>/dev/null)"
         echo "battery=$(kobo_battery 2>/dev/null)% charging=$(kobo_is_charging && echo 1 || echo 0)"
     } > "$_stage/README.txt" 2>/dev/null
-    for _f in "$LOG" "$VD/logs/last-stop.log" "$VD/logs/fsck.log" "$VD/logs/resize.log" "$VD/logs/localupdate.log" /tmp/veradroid-stop.log; do
+    [ ! -f "$LOG" ] || tail -c 262144 "$LOG" > "$_stage/veradroid.log" 2>/dev/null
+    for _f in "$VD/logs/last-stop.log" "$VD/logs/fsck.log" "$VD/logs/resize.log" "$VD/logs/localupdate.log" /tmp/veradroid-stop.log; do
         [ -f "$_f" ] && tail -c 131072 "$_f" > "$_stage/${_f##*/}" 2>/dev/null || true
     done
     for _f in "$W/epd.log" "$W/input.log" "$W/input.err" "$W/umtprd.log" "$W/bt.log" "$W/bt-hci.log" "$W/bluetoothd.log" "$W/bt-pair.log" "$W/bt-audio.log" "$W/bluealsa.log" "$W/bt.state" "$X/ctl/status" "$X/ctl/bt.list" "$X/settings" "$X/gestures" "$SYS/settings.conf"; do
@@ -189,9 +191,6 @@ do_exit() {
     log_release; sh $VD/boot/stop.sh >/dev/null 2>&1
     exit 0
 }
-# 调 stop.sh 之前先把自己的输出从系统盘上的 veradroid.log 挪开：stop.sh 不杀调用自己的进程，
-# 这个打开的文件会让 loop 系统盘卸不掉。
-log_release() { t "releasing the log on the system image (stop follows)"; exec >>/tmp/veradroid-stop.log 2>&1; }
 do_stop() { t "stop requested"; log_release; sh $VD/boot/stop.sh >/dev/null 2>&1; exit 0; }
 do_restart() {
     t "restart requested"; touch $W/restarting
@@ -302,7 +301,12 @@ watchdog() {
         if [ -f "$W/saver_frozen" ] || [ -f "$W/frozen" ]; then sleep_for=60; else sleep_for=30; fi
         sleep "$sleep_for"
         _wt=$((_wt + 1))
-        kill -0 "$P" 2>/dev/null || { t "system exited"; log_release; sh "$VD/boot/stop.sh" >/dev/null 2>&1; break; }
+        _log_size=$(stat -c %s "$LOG" 2>/dev/null)
+        if [ "${_log_size:-0}" -gt 262144 ]; then
+            tail -c 131072 "$LOG" > "$LOG.trim" && cat "$LOG.trim" > "$LOG"
+            rm -f "$LOG.trim"
+        fi
+        pid_alive "$P" || { t "system exited"; sh "$VD/boot/stop.sh" >/dev/null 2>&1; break; }
         if [ -f "$SYS/settings.conf" ] && { [ ! -f "$W/settings.seen" ] || [ "$SYS/settings.conf" -nt "$W/settings.seen" ]; }; then
             touch -r "$SYS/settings.conf" "$W/settings.seen" 2>/dev/null || true
             type settings_load >/dev/null 2>&1 && settings_load 2>/dev/null || true
@@ -324,7 +328,7 @@ watchdog() {
                     _prev_ss=
                     [ -r "$W/ss.pid" ] && read -r _prev_ss < "$W/ss.pid" 2>/dev/null || true
                     if [ -n "$_prev_ss" ] && [ "$ss" != "$_prev_ss" ] && [ -f "$W/booted" ]; then
-                        t "system_server restarted ($_prev_ss -> $ss): re-tuning lmkd"
+                        t "system_server restarted ($_prev_ss -> $ss): refreshing post-boot settings"
                         ( ( sleep 20; lmk_tune; i=0; while [ $i -lt 30 ] && [ "$(adb_sh 'getprop sys.boot_completed' 2>/dev/null | tr -d '\r\n')" != 1 ]; do sleep 5; i=$((i+1)); done; trust_unlock ) </dev/null >>"$LOG" 2>&1 & )
                     fi
                     echo "$ss" > "$W/ss.pid"
@@ -332,7 +336,9 @@ watchdog() {
                 fi
             fi
             [ -f "$X/ctl/settings.new" ] && settings_apply
-            type wifi_ps_tick >/dev/null 2>&1 && wifi_ps_tick
+            if type wifi_ps_tick >/dev/null 2>&1 && wifi_ps_tick && [ "$_wifi_ps_changed" = 1 ]; then
+                type status_write >/dev/null 2>&1 && status_write 2>/dev/null || true
+            fi
             if [ $((_wt % 2)) -eq 0 ]; then
                 type dedup_tick >/dev/null 2>&1 && dedup_tick
                 [ -f "$W/booted" ] && type compile_watch >/dev/null 2>&1 && compile_watch

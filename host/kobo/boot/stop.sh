@@ -12,7 +12,9 @@ cd / 2>/dev/null || true
 
 STALE=; [ "$1" = "--stale" ] && STALE=1
 RS=; [ -f "$W/restarting" ] && RS=1
-[ -n "$STALE" ] || echo "[$(date +%H:%M:%S)] stop.sh called (parent $PPID)" >> "$LOG"
+if [ -z "$STALE" ] && [ -f "$LOG" ]; then
+    echo "[$(date +%H:%M:%S)] stop.sh called (parent $PPID)" >> "$LOG"
+fi
 
 # Collect full ancestor PID chain up to PID 1 so stop.sh never kills its own caller/grandparent mid-stop.
 ANCESTORS=" $$ $PPID "
@@ -100,7 +102,13 @@ while grep -q " $R " /proc/mounts; do umount -l "$R" || break; done
 rm -f "$W/mode"
 
 freezer_cleanup
-[ -f "$VD/boot/lib/appprof.sh" ] && . "$VD/boot/lib/appprof.sh" && appprof_density_scrub >> "$LOG" 2>&1 || true
+if [ -f "$VD/boot/lib/appprof.sh" ] && . "$VD/boot/lib/appprof.sh"; then
+    if [ -f "$LOG" ]; then
+        appprof_density_scrub >> "$LOG" 2>&1 || true
+    else
+        appprof_density_scrub || true
+    fi
+fi
 
 if [ -n "$STALE" ]; then
     rm -rf "$W/kfb"
@@ -121,6 +129,7 @@ sys_holders_kill
 storage_rc=0
 storage_umount || storage_rc=$?
 [ -z "$RS" ] && userstore_check stop || true
+log_persist || t "stop: could not persist $LOG"
 sync
 
 if [ -n "$RS" ]; then

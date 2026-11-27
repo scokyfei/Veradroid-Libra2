@@ -13,10 +13,11 @@ wifi_ps_state() {
     d=$(wifi_dev)
     if [ -r "/proc/net/rtl8723ds/$d/ps_info" ]; then
         while IFS= read -r _psl; do
-            case "$_psl" in *"LPS mode: NO LPS"*) echo off; return 0 ;; esac
+            case "$_psl" in
+                *"LPS mode: NO LPS"*) echo off; return 0 ;;
+                *"LPS mode:"*) echo on; return 0 ;;
+            esac
         done < "/proc/net/rtl8723ds/$d/ps_info" 2>/dev/null
-        echo on
-        return 0
     fi
     iwconfig "$d" 2>/dev/null | sed -n 's/.*Power Management:\(o[nf]*\).*/\1/p'
 }
@@ -51,18 +52,32 @@ wifi_ssh_active() {
     return 1
 }
 
+wifi_ps_apply() { # target [current readback]
+    _wifi_ps_before=${2-$(wifi_ps_state)}
+    wifi_ps_set "$1"
+    _wifi_ps_actual=$(wifi_ps_state)
+    [ "$_wifi_ps_before" != "$_wifi_ps_actual" ] || return 0
+    case "$1:$_wifi_ps_actual" in
+        off:off) t "wifi: power saving off" ;;
+        lps:on)  t "wifi: power saving enabled (awake LPS)" ;;
+        on:on)   t "wifi: power saving restored" ;;
+    esac
+    return 0
+}
+
 wifi_ps_off() {
-    if [ -f "$W/wifi.ps" ] && [ "$(wifi_ps_state)" = off ]; then
-        return 0
-    fi
-    wifi_ps_set off
-    touch "$W/wifi.ps"
-    t "wifi: power saving off"
+    _wifi_ps_actual=${1-$(wifi_ps_state)}
+    [ -f "$W/wifi.ps" ] && [ "$_wifi_ps_actual" = off ] && return 0
+    wifi_ps_apply off "$_wifi_ps_actual"
+    [ "$_wifi_ps_actual" != off ] || : > "$W/wifi.ps"
     return 0
 }
 
 wifi_ps_restore() {
-    [ -f "$W/wifi.ps" ] && rm -f "$W/wifi.ps" && wifi_ps_set on && t "wifi: power saving restored"
+    if [ -f "$W/wifi.ps" ]; then
+        wifi_ps_apply on
+        [ "$_wifi_ps_actual" != on ] || rm -f "$W/wifi.ps"
+    fi
     if [ ! -f "$W/sleeping" ] && [ -f "$W/net.rmem.state" ]; then
         read -r rm wm < "$W/net.rmem.state"
         [ -n "$rm" ] && echo "$rm" > /proc/sys/net/core/rmem_max 2>/dev/null || true
@@ -73,29 +88,57 @@ wifi_ps_restore() {
 }
 
 wifi_ps_tick() {
+    _wifi_ps_changed=0
+    _wifi_ps_start=$(wifi_ps_state)
+    _wifi_ps_actual=$_wifi_ps_start
     case "${WIFI_PS:-auto}" in
-        on)  wifi_ps_restore; return 0 ;;
-        off) [ -f "$W/sleeping" ] || [ -f "$W/saver_frozen" ] || wifi_ps_off; return 0 ;;
+        on)
+            _wifi_ps_rx_hold=0
+            [ ! -f "$W/wifi.ps" ] || rm -f "$W/wifi.ps"
+            if [ "$_wifi_ps_start" = off ]; then
+                if [ -f "$W/sleeping" ] || [ -f "$W/saver_frozen" ]; then
+                    wifi_ps_apply on "$_wifi_ps_start"
+                else
+                    wifi_ps_apply lps "$_wifi_ps_start"
+                fi
+            fi
+            wifi_ps_restore ;;
+        off)
+            _wifi_ps_rx_hold=0
+            [ -f "$W/sleeping" ] || [ -f "$W/saver_frozen" ] || wifi_ps_off "$_wifi_ps_start" ;;
+        *)
+            if [ ! -f "$W/sleeping" ] && [ ! -f "$W/saver_frozen" ]; then
+                # Keep LPS off for the burst and one quiet tick that follows it.
+                _wifi_ps_dev=$(wifi_dev)
+                _wifi_ps_rx=0
+                if [ -r "/sys/class/net/$_wifi_ps_dev/statistics/rx_bytes" ]; then
+                    read -r _wifi_ps_rx < "/sys/class/net/$_wifi_ps_dev/statistics/rx_bytes" 2>/dev/null || _wifi_ps_rx=0
+                fi
+                _wifi_ps_prev=$_wifi_ps_rx
+                if [ -r "$W/wifi.rx" ]; then
+                    read -r _wifi_ps_prev < "$W/wifi.rx" 2>/dev/null || _wifi_ps_prev=$_wifi_ps_rx
+                fi
+                echo "$_wifi_ps_rx" > "$W/wifi.rx"
+                _wifi_ps_busy=${_wifi_ps_rx_hold:-0}
+                _wifi_ps_rx_hold=0
+                if [ $((_wifi_ps_rx - _wifi_ps_prev)) -gt 65536 ]; then
+                    _wifi_ps_busy=1
+                    _wifi_ps_rx_hold=1
+                fi
+                if [ "$_wifi_ps_busy" = 1 ] || { type kobo_is_charging >/dev/null 2>&1 && kobo_is_charging; } ||
+                    wifi_ssh_active || [ -f "$W/fwd.id" ] || alive "$W/installing"; then
+                    wifi_ps_off "$_wifi_ps_start"
+                elif [ -f "$W/wifi.ps" ] || [ "$_wifi_ps_start" = off ]; then
+                    wifi_ps_apply lps "$_wifi_ps_start"
+                    [ "$_wifi_ps_actual" != on ] || rm -f "$W/wifi.ps"
+                fi
+            fi ;;
     esac
-    [ -f "$W/sleeping" ] || [ -f "$W/saver_frozen" ] && return 0
-    # Adaptive Wi-Fi power saving on RTL8723DS:
-    # Keep LPS=0 while charging, using SSH or forwarding, installing, or receiving >64 KB/tick.
-    # Use LPS=2 (saves ~70-80 mA) during normal reading on battery.
-    d=$(wifi_dev)
-    rx=0; [ -r "/sys/class/net/$d/statistics/rx_bytes" ] && read -r rx < "/sys/class/net/$d/statistics/rx_bytes" 2>/dev/null || true
-    prev=$rx; [ -r "$W/wifi.rx" ] && read -r prev < "$W/wifi.rx" 2>/dev/null || true
-    echo "$rx" > "$W/wifi.rx"
-    delta=$((rx - prev))
-    if { type kobo_is_charging >/dev/null 2>&1 && kobo_is_charging; } || wifi_ssh_active \
-        || [ -f "$W/fwd.id" ] || alive "$W/installing" || [ "$delta" -gt 65536 ]; then
-        wifi_ps_off
-    else
-        if [ -f "$W/wifi.ps" ] || [ "$(wifi_ps_state)" = off ]; then
-            rm -f "$W/wifi.ps"
-            wifi_ps_set lps
-            t "wifi: power saving -> LPS=2 (ips=0)"
-        fi
+    if [ "$_wifi_ps_start" != "$_wifi_ps_actual" ] ||
+        [ "${_wifi_ps_last-$_wifi_ps_start}" != "$_wifi_ps_actual" ]; then
+        _wifi_ps_changed=1
     fi
+    _wifi_ps_last=$_wifi_ps_actual
     return 0
 }
 

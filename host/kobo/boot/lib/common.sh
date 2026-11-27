@@ -98,7 +98,7 @@ W=/tmp/veradroid
 R=$SYS/rootfs
 X=$W/kfb
 FZ=$W/freezer/vd
-LOG=$VD/logs/veradroid.log
+LOG=$W/veradroid.log
 FB=/sys/class/graphics/fb0
 DOCS_DIR=/mnt/onboard/Documents
 KLIB_MP=/kindle_library
@@ -275,6 +275,14 @@ pid_alive() {
     return 0
 }
 log_release() { :; }
+
+log_persist() (
+    [ -f "$LOG" ] || exit 0
+    mkdir -p "$VD/logs" || exit 1
+    lp_tmp=$(mktemp "$VD/logs/veradroid.log.XXXXXX") || exit 1
+    trap 'rm -f "$lp_tmp"' 0
+    tail -c 262144 "$LOG" > "$lp_tmp" && mv -f "$lp_tmp" "$VD/logs/veradroid.log"
+)
 
 vd_timeout_init() {
     if [ -z "${VD_TMO_STYLE:-}" ]; then

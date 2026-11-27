@@ -28,9 +28,11 @@ import android.widget.TextView;
 import android.content.SharedPreferences;
 import android.content.res.AssetFileDescriptor;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
@@ -40,10 +42,14 @@ import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * A small black-and-white IME for the e-ink panel: English QWERTY, and a pinyin mode that decodes whole phrases
- * and sentences (PinyinDecoder over assets/pinyin.dat), suggests the next word after a commit (联想) and learns
+ * and sentences (PinyinDecoder over the bundled dictionary), suggests the next word after a commit (联想) and learns
  * what the user types (UserDict, files/userdict.txt).  It deliberately has no animations, no popups and no glossy
  * graphics: every key press is one local e-ink refresh, and the candidate bar is one view that redraws only itself.
  */
@@ -322,77 +328,133 @@ public class VeraImeService extends InputMethodService {
 
     // ------------------------------------------------------------------ dictionary
 
-    /**
-     * Map assets/pinyin.dat (stored uncompressed in the APK: aapt -0 .dat) read-only: the dictionary costs no heap and
-     * only the pages a lookup touches count towards the process' memory.  Then the user's own dictionary.
-     */
+    /** Map the uncompressed VPY1 asset directly out of the APK when possible. */
+    private PinyinDict openBinaryDictionary() throws IOException {
+        AssetFileDescriptor fd;
+        try { fd = getAssets().openFd("pinyin.dat"); }
+        catch (IOException unavailable) { fd = null; }
+        if (fd != null) {
+            try (FileInputStream in = fd.createInputStream()) {
+                return new PinyinDict(in.getChannel().map(
+                    FileChannel.MapMode.READ_ONLY, fd.getStartOffset(), fd.getLength()));
+            }
+        }
+        // openFd also fails for compressed assets. Try the stream before falling back to TSV.
+        try (InputStream in = getAssets().open("pinyin.dat")) {
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream(65536);
+            byte[] chunk = new byte[65536];
+            for (int n; (n = in.read(chunk)) != -1; ) bytes.write(chunk, 0, n);
+            ByteBuffer buf = ByteBuffer.allocateDirect(bytes.size());
+            buf.put(bytes.toByteArray()).flip();
+            return new PinyinDict(buf);
+        }
+    }
+
     private void openEngine() {
         long t0 = SystemClock.uptimeMillis();
+        String source = "VPY1";
         try {
-            ByteBuffer buf;
-            AssetFileDescriptor fd = null;
-            try { fd = getAssets().openFd("pinyin.dat"); } catch (Exception compressed) { }
-            if (fd != null) {
-                FileInputStream in = fd.createInputStream();
-                buf = in.getChannel().map(FileChannel.MapMode.READ_ONLY, fd.getStartOffset(), fd.getLength());
-                in.close();
-            } else {                            // stored compressed after all: read it once into native memory
-                InputStream in = getAssets().open("pinyin.dat");
-                java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream(1 << 22);
-                byte[] b = new byte[65536];
-                for (int n; (n = in.read(b)) > 0; ) o.write(b, 0, n);
-                in.close();
-                buf = ByteBuffer.allocateDirect(o.size());
-                buf.put(o.toByteArray()).flip();
+            dict = openBinaryDictionary();
+        } catch (IOException | RuntimeException binaryError) {
+            source = "TSV";
+            try (InputStreamReader in = new InputStreamReader(getAssets().open("pinyin.tsv"), "UTF-8")) {
+                dict = PinyinDict.fromTsv(in);
+            } catch (IOException | RuntimeException tsvError) {
+                Log.w(TAG, "pinyin dictionary unavailable (VPY1: " + binaryError + ")", tsvError);
+                return;
             }
-            dict = new PinyinDict(buf);
-            decoder = new PinyinDecoder(dict);
+        }
+        decoder = new PinyinDecoder(dict);
+        user = new UserDict(dict);
+        decoder.setUser(user);
+        final File file = userFile();
+        final UserDict loadedUser = user;
+        try {
+            // A recreated service must read after any writes or clears queued by its predecessor.
+            USER_DISK.submit(new Callable<Void>() {
+                @Override public Void call() throws IOException {
+                    if (file.exists()) {
+                        try (InputStreamReader in = new InputStreamReader(new FileInputStream(file), "UTF-8")) {
+                            loadedUser.load(in);
+                        }
+                    }
+                    return null;
+                }
+            }).get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             user = new UserDict(dict);
             decoder.setUser(user);
-            File f = userFile();
-            if (f.exists()) {
-                InputStreamReader r = new InputStreamReader(new FileInputStream(f), "UTF-8");
-                try { user.load(r); } finally { r.close(); }
-            }
-            Log.i(TAG, "pinyin: " + dict.nWords + " words, " + dict.nBi + " bigrams, user " + user.phraseCount() + "/"
-                + user.pairCount() + ", " + (SystemClock.uptimeMillis() - t0) + " ms" + (fd == null ? " (compressed asset)" : ""));
-        } catch (Throwable t) {
-            Log.e(TAG, "pinyin dictionary not usable, letters are committed as typed", t);
-            dict = null; decoder = null;
+        } catch (Exception e) {
+            Log.w(TAG, "userdict: read failed", e);
         }
+        Log.i(TAG, "pinyin " + source + ": " + dict.nWords + " words, " + dict.nBi + " bigrams, user "
+            + user.phraseCount() + "/" + user.pairCount() + ", " + (SystemClock.uptimeMillis() - t0) + " ms");
     }
 
     private File userFile() { return new File(getFilesDir(), "userdict.txt"); }
 
-    /** Write the user dictionary if it changed: built on this thread (small), written by another, atomically. */
+    // File operations share one queue across service instances. Clear invalidates older snapshots.
+    private static final ExecutorService USER_DISK = Executors.newSingleThreadExecutor();
+    private static final AtomicInteger USER_GENERATION = new AtomicInteger();
+    private int userRevision;
+    private int savingRevision = -1;
     private long lastSave;
 
     private void saveUser() {
-        if (user == null || !user.dirty) return;
+        if (user == null || !user.dirty || savingRevision == userRevision) return;
+        StringWriter snapshot = new StringWriter();
+        try { user.save(snapshot); }
+        catch (IOException e) { Log.w(TAG, "userdict: snapshot failed", e); return; }
+        queueUserWrite(snapshot.toString());
+    }
+
+    private void queueUserWrite(final String snapshot) {
+        final int generation = USER_GENERATION.get();
+        final int revision = userRevision;
+        savingRevision = revision;
         lastSave = SystemClock.uptimeMillis();
-        final StringWriter w = new StringWriter();
-        try { user.save(w); } catch (Exception e) { return; }
-        user.dirty = false;
-        final File f = userFile(), tmp = new File(f.getPath() + ".tmp");
-        new Thread("VeraIME-save") {
+        final File file = userFile();
+        USER_DISK.execute(new Runnable() {
             @Override public void run() {
-                synchronized (VeraImeService.class) {
+                boolean success = false;
+                if (generation == USER_GENERATION.get()) {
+                    File tmp = new File(file.getPath() + ".tmp");
                     try {
-                        Writer o = new OutputStreamWriter(new FileOutputStream(tmp), "UTF-8");
-                        try { o.write(w.toString()); } finally { o.close(); }
-                        if (!tmp.renameTo(f)) Log.w(TAG, "userdict: rename failed");
-                    } catch (Exception e) { Log.w(TAG, "userdict: " + e); }
+                        if (snapshot.isEmpty()) {
+                            if (!file.delete() && file.exists()) throw new IOException("delete failed");
+                        } else {
+                            try (Writer out = new OutputStreamWriter(new FileOutputStream(tmp), "UTF-8")) {
+                                out.write(snapshot);
+                            }
+                            if (generation == USER_GENERATION.get() && !tmp.renameTo(file))
+                                throw new IOException("rename failed");
+                        }
+                        success = generation == USER_GENERATION.get();
+                    } catch (IOException | SecurityException e) {
+                        Log.w(TAG, "userdict: write failed", e);
+                    } finally {
+                        if (tmp.exists() && !tmp.delete()) Log.w(TAG, "userdict: temp cleanup failed");
+                    }
                 }
+                final boolean written = success;
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        if (savingRevision == revision) savingRevision = -1;
+                        if (written && user != null && revision == userRevision
+                            && generation == USER_GENERATION.get()) user.dirty = false;
+                    }
+                });
             }
-        }.start();
+        });
     }
 
     private void clearUser() {
+        USER_GENERATION.incrementAndGet();
+        userRevision++;
         if (user != null) user.clear();
         clearContext();
-        synchronized (VeraImeService.class) { userFile().delete(); }
-        if (user != null) user.dirty = false;
-        Log.i(TAG, "userdict cleared");
+        queueUserWrite("");
     }
 
     // ------------------------------------------------------------------ candidates
@@ -417,6 +479,11 @@ public class VeraImeService extends InputMethodService {
             bar.setSource(null);
             return;
         }
+        if (decoder == null) {
+            composing.setText(pinyin.length() == 0 ? "拼音词库不可用" : "拼音词库不可用 · " + pinyin);
+            bar.setSource(null);
+            return;
+        }
         if (!composingNow()) {
             final List<PinyinDecoder.Cand> p = predictions;
             composing.setText(p != null ? "联想" : "拼音输入");
@@ -432,7 +499,6 @@ public class VeraImeService extends InputMethodService {
         if (line.length() > 0 && pinyin.length() > 0) line.append(' ');
         line.append(pinyin);
         composing.setText(line);
-        if (decoder == null) { bar.setSource(null); return; }
         long t0 = SystemClock.uptimeMillis();
         decoder.decode(pinyin.toString(), contextId());
         final PinyinDecoder dec = decoder;
@@ -452,7 +518,10 @@ public class VeraImeService extends InputMethodService {
             PinyinDecoder.Cand c = p.get(index);
             String prev = ctxText;
             commitRaw(c.text);
-            if (learnOn && user != null) user.learnPair(prev, c.text);
+            if (learnOn && user != null) {
+                user.learnPair(prev, c.text);
+                userRevision++;
+            }
             ctxId = c.lastId();
             ctxText = c.text;
             suggest();
@@ -499,6 +568,7 @@ public class VeraImeService extends InputMethodService {
                 user.learn(syl, text);
             }
             user.learnPair(ctxText, text);
+            userRevision++;
         }
         int last = picks.isEmpty() ? -1 : picks.get(picks.size() - 1).cand.lastId();
         if (last < 0 && decoder != null && !picks.isEmpty() && text.length() > 0) {

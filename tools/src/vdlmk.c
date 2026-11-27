@@ -33,6 +33,11 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: %s <lmkd socket> <minfree_pages>:<oom_adj> ... (1-%d pairs)\n", argv[0], MAX_TARGETS);
         return 2;
     }
+    if (access("/sys/module/lowmemorykiller/parameters/minfree", F_OK) != 0 &&
+        access("/sys/fs/cgroup/memory", F_OK) != 0) {
+        fprintf(stderr, "lmk: kernel LMK and memcg absent\n");
+        return 1;
+    }
     int buf[1 + 2 * MAX_TARGETS], n = 0;
     buf[n++] = htonl(LMK_TARGET);
     for (int i = 2; i < argc; i++) {
@@ -55,6 +60,6 @@ int main(int argc, char **argv)
     if (w != (ssize_t)(n * sizeof(int))) { perror("write"); return 1; }
     usleep(200000);   /* let lmkd read it before we disconnect */
     close(fd);
-    printf("lmkd targets set (%d)\n", (argc - 2));
+    printf("lmkd targets sent (%d)\n", (argc - 2));
     return 0;
 }

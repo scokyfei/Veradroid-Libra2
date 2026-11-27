@@ -4,6 +4,14 @@
 import sys, os
 SRC = sys.argv[1]
 PATCHES = [
+    # Subscribe only to kernel kobject uevents. Host udevd rebroadcasts on group 2,
+    # which libsysutils rejects because those datagrams have a userspace sender.
+    ("system/vold/NetlinkManager.cpp",
+     "nladdr.nl_groups = 0xffffffff;",
+     "nladdr.nl_groups = 1;  // VeraDroid: kernel kobject uevents only"),
+    ("system/netd/server/NetlinkManager.cpp",
+     "0xffffffff, NetlinkListener::NETLINK_FORMAT_ASCII",
+     "1 /* kernel kobject uevents */, NetlinkListener::NETLINK_FORMAT_ASCII"),
     # 没有 GPU：所有应用用 CPU 绘制（不走 hwui 的 GLES2），系统界面合成用 libagl（GLES1 软件）
     ("frameworks/base/core/java/android/view/ThreadedRenderer.java",
      "    public static boolean isAvailable() {\n        return DisplayListCanvas.isAvailable();\n    }",

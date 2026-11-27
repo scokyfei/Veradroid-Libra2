@@ -9,7 +9,7 @@
 #   state=idle|running|waiting|paused   pkg=<正在编的包>   index=<第几个>   total=<这一批共几个>
 #   reason=battery|memory|frozen|off|foreground|busy（waiting / paused 时）；foreground / busy 时 reason 直接是中文（老桌面原样显示），机器读 code=   last=<包> ok|fail <秒>
 #   msg=<给用户看的一句话>（有就直接显示；老桌面不认 foreground / busy，新桌面优先用它）
-# 设置 APP_COMPILE=auto|speed|off（settings.sh）：auto = 957 MB 的机型 speed，512 MB 机型见 compile_mode。
+# 设置 APP_COMPILE=auto|speed|off（settings.sh）：auto 默认选 speed，有 ART profile 时选 speed-profile。
 #
 # 什么时候编（0.89 用户诊断：系统更新后微信读书的 odex 失效，宿主在用户正读书时给微信读书本身重编 357 秒——dex2oat 173 MB
 # + 微信读书 221 MB，MemAvailable 掉到 zram 换页、system_server lowmem、微信读书的 :seg 服务 ANR、WindowManager 锁等了 8.9 秒）：
@@ -20,9 +20,7 @@
 #   （200 / 100）以下就停掉重排，之后等用户不用了（空闲）再开始。
 # - 充电 + 空闲：dex2oat 用系统默认线程数（最快）；其余情况一律单线程。
 # - 屏保时 Android 冻着，编不了（sleep.sh 冻结整个容器）；不为编译去解冻或推迟屏保，醒来后接着编。
-# 过滤器仍用 speed（不是 speed-profile）：7.1 的 speed-profile 只编 JIT 记下的热点方法，odex 小、编得快，但更新后刚启动的应用
-# 还没有档案（profile），编出来几乎等于 interpret-only；阅读类应用翻页 / 打开书的耗时 speed 实测更好。
-# 代价（编得久、内存大）由上面的调度挡住，不在过滤器上省。
+# auto uses speed-profile when ART has a profile for the package, or speed otherwise.
 #
 # 是否已经编好：直接在宿主上读 odex 的 OAT 头（key-value 区里的 compiler-filter），不用为一次查询起 JVM，冻结时也能读。
 CQ=$W/compile.queue
@@ -69,10 +67,6 @@ data_pkgs() {
 compile_mode() {
     case "${APP_COMPILE:-auto}" in
         off) echo "" ;;
-        speed) echo speed ;;
-        # auto：机型文件可以给更省的过滤器（COMPILE_FILTER=space / interpret-only：单核 A9 + 512 MB 上 speed 编大应用
-        # 要很久、dex2oat 占 150–250 MB）
-        auto) case "$COMPILE_FILTER" in space|interpret-only|balanced|speed) echo "$COMPILE_FILTER" ;; *) echo speed ;; esac ;;
         *) echo speed ;;
     esac
 }
@@ -96,7 +90,19 @@ compile_dex_mb() { # pkg -> MB（读不出来返回 1）；按安装目录 + bas
 }
 compile_big() { cb_m=$(compile_dex_mb "$1") && [ "$cb_m" -ge ${COMPILE_BIG_DEX_MB:-120} ]; }
 compile_low_big() { [ "${COMPILE_BIG_LOW:-on}" != off ] && lowmem_ram && compile_big "$1"; }
-compile_pkg_mode() { if compile_low_big "$1"; then echo verify-at-runtime; else echo "$2"; fi; }   # pkg mode
+compile_has_profile() {
+    [ -s "$SYS/data/misc/profiles/cur/0/$1/primary.prof" ] ||
+        [ -s "$SYS/data/misc/profiles/ref/$1/primary.prof" ]
+}
+compile_pkg_mode() { # pkg mode
+    if [ "${APP_COMPILE:-auto}" = auto ]; then
+        if compile_has_profile "$1"; then echo speed-profile; else echo speed; fi
+    elif compile_low_big "$1"; then
+        echo verify-at-runtime
+    else
+        echo "$2"
+    fi
+}
 # 这个包要不要编（$2=force 时只要装着就编）
 compile_needed() { # pkg [force]
     case "$1" in com.veradroid.home|com.veradroid.ime) [ "$2" = force ] || return 1 ;; esac
@@ -377,33 +383,54 @@ compile_mem_need() {
 compile_mem_ok() { [ "$(mem_avail_mb)" -ge "$(compile_mem_need)" ]; }
 # 编着的时候用户在用、可用内存掉到这以下：停掉，等空闲再编
 compile_active_abort_mb() { if lowmem_ram; then echo ${COMPILE_ACTIVE_ABORT_MB_LOW:-100}; else echo ${COMPILE_ACTIVE_ABORT_MB:-200}; fi; }
-# 只停给某一个包编译的 dex2oat / patchoat。返回 0 = 真的停掉了至少一个；1 = 一个也没找到 / 没杀掉
-compile_preempt_pkg() { # pkg
-    cpp_r=1
-    for p in $(pgrep dex2oat 2>/dev/null) $(pgrep patchoat 2>/dev/null); do
-        pk=$( { tr '\0' '\n' < /proc/$p/cmdline; for fd in /proc/$p/fd/*; do readlink "$fd"; done; } 2>/dev/null |
-              sed -n 's#.*/data/app/\([A-Za-z0-9._]*\)-[0-9][0-9]*/.*#\1#p' | head -n 1)
-        [ "$pk" = "$1" ] && kill -9 "$p" 2>/dev/null && cpp_r=0
+compile_dexopt_pids() { # package [system APK basename]
+    [ -n "$1" ] || return 0
+    for cdp_p in $(pgrep -x dex2oat 2>/dev/null) $(pgrep -x patchoat 2>/dev/null); do
+        # patchoat can pass only file descriptors. Check their targets as well as argv.
+        {
+            tr '\0' '\n' < "/proc/$cdp_p/cmdline"
+            for cdp_fd in "/proc/$cdp_p/fd/"*; do readlink "$cdp_fd"; done
+        } 2>/dev/null | awk -v pkg="$1" -v apk="${2:-}" '
+            {
+                path = $0
+                if (sub(/^.*\/data\/app\//, "", path)) {
+                    dir = path
+                    if (sub(/-[0-9]+\/.*$/, "", dir) && dir == pkg) found = 1
+                }
+                if (apk != "") {
+                    if (index(path, "/system/app/" apk "/" apk ".apk") ||
+                        index(path, "/system/priv-app/" apk "/" apk ".apk") ||
+                        index(path, "/system@app@" apk "@" apk ".apk@") ||
+                        index(path, "/system@priv-app@" apk "@" apk ".apk@")) found = 1
+                }
+            }
+            END { exit !found }' && echo "$cdp_p"
     done
-    return $cpp_r
+    return 0
+}
+# Return success only if a compiler for the requested package was stopped.
+compile_preempt_pkg() { # package [system APK basename]
+    cpp_r=1
+    for cpp_p in $(compile_dexopt_pids "$1" "${2:-}"); do
+        kill -9 "$cpp_p" 2>/dev/null && cpp_r=0
+    done
+    return "$cpp_r"
 }
 # babysit 决定停掉这个包的编译：停到了才记原因（compile.abort）、算 killed；没停到下一轮再试
-compile_babysit_stop() { # 原因 包 日志
-    if compile_preempt_pkg "$2"; then
+compile_babysit_stop() { # reason, package, message, optional system APK basename
+    if compile_preempt_pkg "$2" "${4:-}"; then
         t "$3"; echo "$1" > $W/compile.abort; killed=$1
     elif [ "$cbs_miss" != "$1" ]; then
         cbs_miss=$1; t "compile: wanted to stop dexopt of $2 ($1) but found no dex2oat / patchoat for it yet, retrying"
     fi
 }
-# dex2oat 是 Android 的 installd 起的，不是我们的子进程：自己的 nice 管不到它。编译期间每 2 秒把所有
-# dex2oat 线程调成 nice 19 + IO 空闲（ionice -c3；没有 ionice 就只调 nice）。内存低到危险时直接杀掉 dex2oat：
-# 编译失败只是应用继续用解释执行，总比让 lowmemorykiller 杀前台应用或让机器换页卡死好。
-compile_babysit() { # cmd 的 pid [包]
+# installd starts dexopt outside the shell job. Resolve its processes by the APK paths they use.
+compile_babysit() { # cmd PID, package, optional system APK basename
     killed=; cbs_miss=; active_s=0; last_t=$(cut -d. -f1 /proc/uptime)
     cbs_uid=; [ -n "$2" ] && cbs_uid=$(compile_app_uid "$2")
     cbs_ionice=0; command -v ionice >/dev/null 2>&1 && cbs_ionice=1
     # 没有能用代码的应用（compile_nocode，开始编之前判断：-f 一开始就把旧 odex 删了）：到了前台 / 起了进程也不停
-    nocode=; [ -n "$2" ] && [ -f $W/compile.nocode_now ] && nocode=1
+    nocode=; { [ -n "${3:-}" ] || [ -f $W/compile.nocode_now ]; } && nocode=1
     while kill -0 "$1" 2>/dev/null; do
         now_t=$(cut -d. -f1 /proc/uptime)
         dt=$((now_t - last_t))
@@ -418,7 +445,7 @@ compile_babysit() { # cmd 的 pid [包]
         [ "$dt" -gt 10 ] && dt=3
         active_s=$((active_s + dt))
         # 已经决定停：cmd 还没返回时每一轮都再停一次这个包的 dex2oat / patchoat，不记日志
-        [ -n "$2" ] && [ -n "$killed" ] && [ "$killed" != memory ] && compile_preempt_pkg "$2"
+        [ -n "$killed" ] && compile_preempt_pkg "$2" "${3:-}"
         # 正在编的应用被打开到了前台：停掉，等它离开前台再编（compile_one 重新排队）
         if [ -n "$2" ] && [ -z "$killed" ] && [ -z "$nocode" ] && [ "$(compile_fg)" = "$2" ]; then
             compile_babysit_stop foreground "$2" "compile: $2 came to the foreground, stopping its dexopt (will finish after it leaves the foreground)"
@@ -431,28 +458,27 @@ compile_babysit() { # cmd 的 pid [包]
         if [ -n "$2" ] && [ -z "$killed" ] && [ -z "$nocode" ] && compile_user_active && [ "$(mem_avail_mb)" -lt "$(compile_active_abort_mb)" ]; then
             compile_babysit_stop busy "$2" "compile: device in use and only $(mem_avail_mb) MB available, stopping dexopt of $2 (will retry when idle)"
         fi
-        # 自己的超时（默认 540 秒有效编译时间，小于 PackageManager 10 分钟看门狗）：超时后无论前面有没有停过都强杀
-        if [ "$active_s" -ge "${COMPILE_MAX_S:-540}" ]; then
-            cbs_k=
-            for p in $(pgrep dex2oat 2>/dev/null) $(pgrep patchoat 2>/dev/null); do kill -9 "$p" 2>/dev/null && cbs_k=1; done
-            if [ -z "$killed" ]; then
-                t "compile: still running after ${active_s}s active (limit ${COMPILE_MAX_S:-540}s), aborting dex2oat"
-                killed=timeout; echo timeout > $W/compile.abort
-            elif [ -n "$cbs_k" ] && [ "$cbs_miss" != timeout ]; then
-                cbs_miss=timeout; t "compile: dex2oat still running ${active_s}s active although stopped ($killed), killed again"
+        if [ -z "$killed" ]; then
+            if [ "$active_s" -ge "${COMPILE_MAX_S:-540}" ]; then
+                compile_babysit_stop timeout "$2" \
+                    "compile: $2 still running after ${active_s}s active, aborting its dexopt" "${3:-}"
+            else
+                cbs_mem=$(mem_avail_mb)
+                if [ "$cbs_mem" -lt "${COMPILE_ABORT_MB:-40}" ]; then
+                    compile_babysit_stop memory "$2" \
+                        "compile: memory critically low ($cbs_mem MB available), aborting dexopt of $2" "${3:-}"
+                fi
             fi
         fi
-        for p in $(pgrep dex2oat 2>/dev/null); do
-            for tk in /proc/$p/task/*; do
-                tid=${tk##*/}
-                renice -n 19 -p "$tid" >/dev/null 2>&1
-                [ "$cbs_ionice" = 1 ] && ionice -c 3 -p "$tid" >/dev/null 2>&1
+        if [ -z "$killed" ]; then
+            for cbs_pid in $(compile_dexopt_pids "$2" "${3:-}"); do
+                for cbs_task in /proc/$cbs_pid/task/*; do
+                    cbs_tid=${cbs_task##*/}
+                    renice -n 19 -p "$cbs_tid" >/dev/null 2>&1
+                    [ "$cbs_ionice" = 1 ] && ionice -c 3 -p "$cbs_tid" >/dev/null 2>&1
+                done
             done
-            if [ "$(mem_avail_mb)" -lt "${COMPILE_ABORT_MB:-40}" ] && [ -z "$killed" ]; then
-                t "compile: memory critically low ($(mem_avail_mb) MB available), aborting dex2oat $p"
-                kill -9 "$p" 2>/dev/null && { killed=memory; echo memory > $W/compile.abort; }
-            fi
-        done
+        fi
         sleep 3
     done
 }
@@ -546,7 +572,7 @@ compile_dex2oat_for() { # pkg
 }
 compile_light() { # pkg [timeout]
     rf=interpret-only
-    [ "$2" = timeout ] && [ -s "$SYS/data/misc/profiles/cur/0/$1/primary.prof" ] && rf=speed-profile
+    [ "$2" = timeout ] && compile_has_profile "$1" && rf=speed-profile
     compile_low_big "$1" && rf=verify-at-runtime
     compile_pm_start "$1" $W/compile.light.out -m $rf -f "$1"
     compile_babysit $cp_ "$1"; compile_pm_wait
@@ -609,8 +635,12 @@ compile_one() { # pkg mode force
     else r=fail; fi
     case "$oflags" in *--no-watch-dog*) ;; *) adb_sh "setprop dalvik.vm.dex2oat-flags '$oflags'" >/dev/null 2>&1 ;; esac
     if { [ $r = fail ] || [ $r = timeout ]; } && ! compile_held && { [ -n "$nocode" ] || ! compile_app_running "$pkg"; } &&
-       { [ -z "$f" ] || { [ $r = timeout ] && [ "$f" != speed-profile ] && [ -s "$SYS/data/misc/profiles/cur/0/$pkg/primary.prof" ]; }; }; then
-        compile_light "$pkg" $r
+       { [ -z "$f" ] || { [ $r = timeout ] && [ "$mode" != speed-profile ] && [ "$f" != speed-profile ] && compile_has_profile "$pkg"; }; }; then
+        if [ "$mode" = speed-profile ]; then
+            compile_light "$pkg"
+        else
+            compile_light "$pkg" "$r"
+        fi
         t "compile: $pkg restored to $(odex_filter "$pkg") ($rf)"
     fi
     case "$ab" in foreground|running|busy)
