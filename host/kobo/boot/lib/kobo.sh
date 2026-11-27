@@ -19,21 +19,26 @@ kobo_firmware() {
 }
 
 # Battery capacity (0..100) and charging state (returns 0 if charging/external power).
+# Fast-path uses shell builtin read (zero forks) for mc13892_bat on Kobo Libra 2.
 kobo_battery() {
-    for p in /sys/class/power_supply/mc13892_bat/capacity /sys/class/power_supply/battery/capacity /sys/class/power_supply/*/capacity; do
-        [ -r "$p" ] || continue
-        v=$(cat "$p" 2>/dev/null | tr -cd '0-9')
-        [ -n "$v" ] && { echo "$v"; return 0; }
+    if [ -r /sys/class/power_supply/mc13892_bat/capacity ] && read -r _kb_v < /sys/class/power_supply/mc13892_bat/capacity 2>/dev/null; then
+        case "$_kb_v" in ''|*[!0-9]*) ;; *) echo "$_kb_v"; return 0 ;; esac
+    fi
+    for p in /sys/class/power_supply/battery/capacity /sys/class/power_supply/*/capacity; do
+        [ -r "$p" ] && read -r _kb_v < "$p" 2>/dev/null || continue
+        case "$_kb_v" in ''|*[!0-9]*) ;; *) echo "$_kb_v"; return 0 ;; esac
     done
     echo 0
 }
 
 kobo_is_charging() {
-    st=$(cat /sys/class/power_supply/mc13892_bat/status 2>/dev/null)
-    case "$st" in Charging|Full) return 0 ;; esac
+    if [ -r /sys/class/power_supply/mc13892_bat/status ] && read -r _kc_st < /sys/class/power_supply/mc13892_bat/status 2>/dev/null; then
+        case "$_kc_st" in Charging|Full) return 0 ;; esac
+    fi
     for p in /sys/class/power_supply/acpwr/online /sys/class/power_supply/usbpwr/online; do
-        v=$(cat "$p" 2>/dev/null | tr -cd '0-9')
-        [ -n "$v" ] && [ "$v" -gt 0 ] 2>/dev/null && return 0
+        [ -r "$p" ] && read -r _kc_v < "$p" 2>/dev/null || continue
+        case "$_kc_v" in ''|*[!0-9]*) continue ;; esac
+        [ "$_kc_v" -gt 0 ] && return 0
     done
     return 1
 }

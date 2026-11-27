@@ -259,95 +259,118 @@ helpers_supervise() {
 # 10-min CLOCK_BOOTTIME_ALARM wakeups and relies solely on uevents. Poke change every 60s while
 # awake (and right after thaw) so Android's BatteryService stays fresh without wakeup alarms.
 bat_poke_tick() {
-    bp_now=$(cut -d. -f1 ${BAT_UPTIME:-/proc/uptime})
+    read -r bp_now _ < "${BAT_UPTIME:-/proc/uptime}" 2>/dev/null || bp_now=0
+    bp_now=${bp_now%%.*}
     [ $((bp_now - ${BAT_POKE_T:-0})) -ge ${BAT_POKE_S:-60} ] || return 0
     BAT_POKE_T=$bp_now
     for bp_d in ${BAT_PS_DIR:-/sys/class/power_supply}/*; do
-        [ "$(cat $bp_d/type 2>/dev/null)" = Battery ] && [ -w $bp_d/uevent ] && echo change > $bp_d/uevent 2>/dev/null
+        [ -r "$bp_d/type" ] || continue
+        read -r _bpt < "$bp_d/type" 2>/dev/null || continue
+        [ "$_bpt" = Battery ] && [ -w "$bp_d/uevent" ] && echo change > "$bp_d/uevent" 2>/dev/null
     done
     return 0
 }
 
 # Protect tiny host daemon processes from being picked by OOM/LMK alongside Android foreground apps.
+# Pure-shell read (zero forks when scores are already set).
 host_oom_protect() {
     [ -n "${HOST_OOM_ADJ--800}" ] || return 0
     for ho_n in cmd watchdog sleep input epd umtprd bt bluealsa; do
-        ho_p=$(cat $W/$ho_n.pid 2>/dev/null)
+        [ -r "$W/$ho_n.pid" ] || continue
+        read -r ho_p < "$W/$ho_n.pid" 2>/dev/null || continue
         case "$ho_p" in ''|*[!0-9]*) continue ;; esac
-        [ "$(cat /proc/$ho_p/oom_score_adj 2>/dev/null)" = "${HOST_OOM_ADJ--800}" ] || echo "${HOST_OOM_ADJ--800}" > /proc/$ho_p/oom_score_adj 2>/dev/null
+        [ -r "/proc/$ho_p/oom_score_adj" ] || continue
+        { read -r ho_cur < "/proc/$ho_p/oom_score_adj"; } 2>/dev/null || continue
+        [ "$ho_cur" = "${HOST_OOM_ADJ--800}" ] || echo "${HOST_OOM_ADJ--800}" > "/proc/$ho_p/oom_score_adj" 2>/dev/null
     done
     return 0
 }
 
 watchdog() {
-    # PERF: poll every 60s while frozen to cut host wakeups. FIFO cmd.sh still handles UI.
+    # PERF: 30s lightweight awake loop (zero-fork fast path for static reading; 60s while frozen).
+    # Heavy housekeeping (log_cap, oom_protect, bgnice, st_auto_tick) runs on staggered 60s/120s cadences.
     # Mutual supervision: sleep_watch restarts watchdog if it dies, eliminating a separate wd_guard shell.
     last_st_bat=
     last_st_chg=
     last_st_ip=
     last_bg_fg=
-    last_bg_t=0
-    last_cfg_sig=$(stat -c '%Y %s' "$SYS/settings.conf" 2>/dev/null || true)
+    last_ss=
+    _wt=0
+    rm -f "$W/ss.pid" 2>/dev/null || true
+    [ -f "$SYS/settings.conf" ] && touch -r "$SYS/settings.conf" "$W/settings.seen" 2>/dev/null || true
     while :; do
-        if [ -f $W/saver_frozen ] || [ -f $W/frozen ]; then sleep_for=60; else sleep_for=20; fi
-        sleep $sleep_for
-        kill -0 $P 2>/dev/null || { t "system exited"; log_release; sh $VD/boot/stop.sh >/dev/null 2>&1; break; }
-        cur_cfg_sig=$(stat -c '%Y %s' "$SYS/settings.conf" 2>/dev/null || true)
-        if [ "$cur_cfg_sig" != "$last_cfg_sig" ]; then
-            last_cfg_sig=$cur_cfg_sig
+        if [ -f "$W/saver_frozen" ] || [ -f "$W/frozen" ]; then sleep_for=60; else sleep_for=30; fi
+        sleep "$sleep_for"
+        _wt=$((_wt + 1))
+        kill -0 "$P" 2>/dev/null || { t "system exited"; log_release; sh "$VD/boot/stop.sh" >/dev/null 2>&1; break; }
+        if [ -f "$SYS/settings.conf" ] && { [ ! -f "$W/settings.seen" ] || [ "$SYS/settings.conf" -nt "$W/settings.seen" ]; }; then
+            touch -r "$SYS/settings.conf" "$W/settings.seen" 2>/dev/null || true
             type settings_load >/dev/null 2>&1 && settings_load 2>/dev/null || true
         fi
-        host_oom_protect
-        log_cap $W/epd.log 262144; log_cap $W/input.log 131072; log_cap $W/input.err 65536; log_cap $W/umtprd.log 131072; log_cap $W/bt.log 65536; log_cap $W/bt-audio.log 65536; log_cap $W/bluealsa.log 65536
-        if [ ! -f $W/saver_frozen ] && [ ! -f $W/frozen ]; then
-            # 命令监听没了（FIFO 建不起来、被杀）：桌面的“返回 Kobo”、设置、手势全都没反应。重新起一个。
-            alive $W/cmd.pid || { t "cmd listener gone, restarting it"; cmd_listen & echo $! > $W/cmd.pid; }
-            alive $W/sleep.pid || { t "sleep_watch gone, restarting it"; sleep_watch & echo $! > $W/sleep.pid; }
-            # 显示桥 / 触摸前端没了（崩溃、被 OOM 杀掉）：自动重启（每次开机各最多 3 次）。
-            helpers_supervise
-            # system_server 重启（Watchdog 杀掉后软重启）以后 ActivityManager 会把 lmkd 的门槛写回原厂的大屏手机档，
-            # 512 MB 机型上前台的微信读书又会被反复杀掉。pid 变了就重新设一次。
-            ss=$(pidof system_server 2>/dev/null | cut -d' ' -f1)
-            if [ -n "$ss" ] && [ "$ss" != "$(cat $W/ss.pid 2>/dev/null)" ]; then
-                [ -f $W/ss.pid ] && [ -f $W/booted ] && { t "system_server restarted ($(cat $W/ss.pid) -> $ss): re-tuning lmkd"; ( ( sleep 20; lmk_tune; i=0; while [ $i -lt 30 ] && [ "$(adb_sh 'getprop sys.boot_completed' 2>/dev/null | tr -d '\r\n')" != 1 ]; do sleep 5; i=$((i+1)); done; trust_unlock ) </dev/null >>"$LOG" 2>&1 & ); }
-                echo "$ss" > $W/ss.pid
-            fi
+        if [ $((_wt % 4)) -eq 0 ]; then
+            host_oom_protect
+            log_cap "$W/epd.log" 262144; log_cap "$W/input.log" 131072; log_cap "$W/input.err" 65536
+            log_cap "$W/umtprd.log" 131072; log_cap "$W/bt.log" 65536; log_cap "$W/bt-audio.log" 65536; log_cap "$W/bluealsa.log" 65536
         fi
-        [ -f $W/saver_frozen ] || [ -f $W/frozen ] || { [ -f $X/ctl/settings.new ] && settings_apply; }
-        # Wi-Fi 省电（network.sh）、缓存去重（memory.sh）、新装 / 更新的应用排队预编译（compile.sh）、电量记录（energy.sh）
-        if [ ! -f $W/saver_frozen ] && [ ! -f $W/frozen ]; then
+        if [ ! -f "$W/saver_frozen" ] && [ ! -f "$W/frozen" ]; then
+            alive "$W/cmd.pid" || { t "cmd listener gone, restarting it"; cmd_listen & echo $! > "$W/cmd.pid"; host_oom_protect; }
+            alive "$W/sleep.pid" || { t "sleep_watch gone, restarting it"; sleep_watch & echo $! > "$W/sleep.pid"; host_oom_protect; }
+            helpers_supervise
+            # Zero-fork fast path while saved system_server PID is still alive; only call pidof if it died/restarted.
+            if [ -z "$last_ss" ] || ! kill -0 "$last_ss" 2>/dev/null; then
+                ss=$(pidof system_server 2>/dev/null || true)
+                ss=${ss%% *}
+                if [ -n "$ss" ]; then
+                    _prev_ss=
+                    [ -r "$W/ss.pid" ] && read -r _prev_ss < "$W/ss.pid" 2>/dev/null || true
+                    if [ -n "$_prev_ss" ] && [ "$ss" != "$_prev_ss" ] && [ -f "$W/booted" ]; then
+                        t "system_server restarted ($_prev_ss -> $ss): re-tuning lmkd"
+                        ( ( sleep 20; lmk_tune; i=0; while [ $i -lt 30 ] && [ "$(adb_sh 'getprop sys.boot_completed' 2>/dev/null | tr -d '\r\n')" != 1 ]; do sleep 5; i=$((i+1)); done; trust_unlock ) </dev/null >>"$LOG" 2>&1 & )
+                    fi
+                    echo "$ss" > "$W/ss.pid"
+                    last_ss=$ss
+                fi
+            fi
+            [ -f "$X/ctl/settings.new" ] && settings_apply
             type wifi_ps_tick >/dev/null 2>&1 && wifi_ps_tick
-            type dedup_tick >/dev/null 2>&1 && dedup_tick
-            if [ -f $W/booted ] && type bgnice_tick >/dev/null 2>&1; then
-                cur_bg_fg=$(cat "$X/fg" 2>/dev/null || true)
-                cur_bg_t=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
-                if [ "$cur_bg_fg" != "$last_bg_fg" ] || [ $((cur_bg_t - last_bg_t)) -ge 60 ]; then
-                    last_bg_fg=$cur_bg_fg; last_bg_t=$cur_bg_t
+            if [ $((_wt % 2)) -eq 0 ]; then
+                type dedup_tick >/dev/null 2>&1 && dedup_tick
+                [ -f "$W/booted" ] && type compile_watch >/dev/null 2>&1 && compile_watch
+            fi
+            if [ -f "$W/booted" ] && type bgnice_tick >/dev/null 2>&1; then
+                cur_bg_fg=
+                [ -r "$X/fg" ] && read -r cur_bg_fg < "$X/fg" 2>/dev/null || true
+                if [ "$cur_bg_fg" != "$last_bg_fg" ] || [ $((_wt % 4)) -eq 0 ]; then
+                    last_bg_fg=$cur_bg_fg
                     bgnice_tick
                 fi
             fi
-            [ -f $W/booted ] && type compile_watch >/dev/null 2>&1 && compile_watch
             cur_st_bat=$(kobo_battery 2>/dev/null)
             kobo_is_charging && cur_st_chg=1 || cur_st_chg=0
-            cur_st_ip=$(kobo_wifi_ip 2>/dev/null)
+            if [ $((_wt % 2)) -eq 0 ] || [ -z "$last_st_ip" ]; then
+                cur_st_ip=$(kobo_wifi_ip 2>/dev/null)
+            else
+                cur_st_ip=$last_st_ip
+            fi
             type usb_mtp_active >/dev/null 2>&1 && usb_mtp_active && cur_st_usb=1 || cur_st_usb=0
             if type bt_is_on >/dev/null 2>&1 && bt_is_on; then
-                # Auto-attach / detach A2DP audio bridge if a paired headset auto-connected or powered off
                 type bt_audio_sync >/dev/null 2>&1 && bt_audio_sync
             fi
-            cur_st_bta=$(cat "$W/bt.audio.name" 2>/dev/null)
+            cur_st_bta=
+            [ -r "$W/bt.audio.name" ] && read -r cur_st_bta < "$W/bt.audio.name" 2>/dev/null || true
             if [ "$cur_st_bat" != "$last_st_bat" ] || [ "$cur_st_chg" != "$last_st_chg" ] || [ "$cur_st_ip" != "$last_st_ip" ] || [ "$cur_st_usb" != "${last_st_usb:-}" ] || [ "$cur_st_bta" != "${last_st_bta:-}" ]; then
                 last_st_bat=$cur_st_bat; last_st_chg=$cur_st_chg; last_st_ip=$cur_st_ip; last_st_usb=$cur_st_usb; last_st_bta=$cur_st_bta
                 type status_write >/dev/null 2>&1 && status_write 2>/dev/null || true
             fi
+            [ $((_wt % 2)) -eq 0 ] && bat_poke_tick
+            [ $((_wt % 4)) -eq 0 ] && { type st_auto_tick >/dev/null 2>&1 && st_auto_tick; }
+        else
+            BAT_POKE_T=0
         fi
-        type bat_log >/dev/null 2>&1 && bat_log
-        if [ -f $W/saver_frozen ] || [ -f $W/frozen ]; then BAT_POKE_T=0; else bat_poke_tick; fi
-        # 系统盘快满了就自动扩（storage.sh）。冻结时不做。
-        [ -f $W/saver_frozen ] || [ -f $W/frozen ] || { type st_auto_tick >/dev/null 2>&1 && st_auto_tick; }
-        if [ -f $X/ctl/diag ]; then rm -f $X/ctl/diag; ( ( diag_save; touch $X/ctl/diag.done ) </dev/null >>"$LOG" 2>&1 & ); fi
-        [ -f $X/ctl/stop ] && { rm -f $X/ctl/stop; do_stop; }
-        [ -f $X/ctl/restart ] && { rm -f $X/ctl/restart; do_restart; }
-        [ -f $X/ctl/exit ] && { rm -f $X/ctl/exit; do_exit; }
+        [ $((_wt % 2)) -eq 0 ] && { type bat_log >/dev/null 2>&1 && bat_log; }
+        if [ -f "$X/ctl/diag" ]; then rm -f "$X/ctl/diag"; ( ( diag_save; touch "$X/ctl/diag.done" ) </dev/null >>"$LOG" 2>&1 & ); fi
+        [ -f "$X/ctl/stop" ] && { rm -f "$X/ctl/stop"; do_stop; }
+        [ -f "$X/ctl/restart" ] && { rm -f "$X/ctl/restart"; do_restart; }
+        [ -f "$X/ctl/exit" ] && { rm -f "$X/ctl/exit"; do_exit; }
     done
 }

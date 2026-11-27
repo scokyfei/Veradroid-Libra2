@@ -12,7 +12,10 @@ wifi_dev() { for d in wlan0 eth0; do [ -d "/sys/class/net/$d" ] && { echo "$d"; 
 wifi_ps_state() {
     d=$(wifi_dev)
     if [ -r "/proc/net/rtl8723ds/$d/ps_info" ]; then
-        grep -q 'LPS mode: NO LPS' "/proc/net/rtl8723ds/$d/ps_info" 2>/dev/null && echo off || echo on
+        while IFS= read -r _psl; do
+            case "$_psl" in *"LPS mode: NO LPS"*) echo off; return 0 ;; esac
+        done < "/proc/net/rtl8723ds/$d/ps_info" 2>/dev/null
+        echo on
         return 0
     fi
     iwconfig "$d" 2>/dev/null | sed -n 's/.*Power Management:\(o[nf]*\).*/\1/p'
@@ -79,8 +82,8 @@ wifi_ps_tick() {
     # Keep LPS=0 while charging, during an active SSH session, active interaction (<15s), or downloads (>64 KB/tick);
     # drop to LPS=2 (saves ~70-80 mA) during battery idle reading pauses (>=15s since last input).
     d=$(wifi_dev)
-    rx=$(cat "/sys/class/net/$d/statistics/rx_bytes" 2>/dev/null || echo 0)
-    prev=$(cat "$W/wifi.rx" 2>/dev/null || echo "$rx")
+    rx=0; [ -r "/sys/class/net/$d/statistics/rx_bytes" ] && read -r rx < "/sys/class/net/$d/statistics/rx_bytes" 2>/dev/null || true
+    prev=$rx; [ -r "$W/wifi.rx" ] && read -r prev < "$W/wifi.rx" 2>/dev/null || true
     echo "$rx" > "$W/wifi.rx"
     delta=$((rx - prev))
     now_s=$(date +%s 2>/dev/null || echo 0)

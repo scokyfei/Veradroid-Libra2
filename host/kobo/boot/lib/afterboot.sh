@@ -161,8 +161,11 @@ after_boot() {
         [ -n "$P" ] && kill -0 "$P" 2>/dev/null || return 0
         # Android was restarted while we waited: the new start has its own after_boot.
         [ -z "$P0" ] || [ "$P" = "$P0" ] || return 0
-        # Do not run settings before boot_completed: every adb_sh is an nsenter+Android shell.
-        [ "$(adb_sh 'getprop sys.boot_completed' 2>/dev/null | tr -d '\r\n')" = 1 ] && break
+        # Share boot_watch's chroot poll while boot_watch is alive (avoids duplicate 2s chroot contention on single-core CPU).
+        [ -f "$W/boot_completed" ] && break
+        if ! alive "$W/boot.pid"; then
+            [ "$(adb_sh 'getprop sys.boot_completed' 2>/dev/null | tr -d '\r\n')" = 1 ] && break
+        fi
         # SLIM=1 已在 init.kindle.rc 中禁用 mediacodec/mediaextractor；仅 SLIM=0 时才需检查无 seccomp 下的崩溃循环。
         if [ "${SLIM:-1}" = 0 ] && [ -z "$MEDIA_STOPPED" ] && ! grep -q '^Seccomp:' /proc/self/status 2>/dev/null &&
            [ -n "$(adb_sh 'getprop init.svc.mediacodec' 2>/dev/null | tr -d '\r\n')" ]; then

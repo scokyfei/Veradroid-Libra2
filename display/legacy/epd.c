@@ -143,6 +143,7 @@ static uint8_t dither = 3;   /* 0 off, anything else on: the MTK / EPDC hardware
 static volatile sig_atomic_t quit = 0;
 static uint8_t *cur_y8 = NULL, *prev_y8 = NULL;   /* what we want / what is on the panel */
 static int prev_valid = 0, last_page = 0;
+static int need_full = 1;                /* a frame was dropped, LUT changed, or we just started: re-convert every row */
 static int LW = 1272, LH = 1696; /* logical (Android) size: W x H, or H x VW for 90 / 270 */
 /* page 2 = <dir of shm>/fb2, a third picture that only hwcomposer.kindle writes (frames with a dim layer: SurfaceFlinger
    draws its own GLES veil into both framebuffer pages, see android/hwcomposer/hwc_kindle.c). Legacy 0.8.10 shipped that
@@ -414,6 +415,7 @@ static void build_dark_lut(void)
             dark_lut[i] = v >= 255.0 ? 255 : (uint8_t)v;
         }
     }
+    need_full = 1;
 }
 
 /* Sample cur_y8 on a 16x16 grid (<0.05 ms on Cortex-A9) to classify dark background, heavy image/dark coverage,
@@ -438,7 +440,8 @@ static void kobo_analyze_frame(const uint8_t *y8, int *out_dark_pct, int *out_mi
 }
 
 /* Tile-level 4x4 Bayer ordered dithering for grayscale illustrations/covers only (pure text tiles stay untouched).
-   Returns a freshly malloc'd buffer if >=1 image tile was dithered, or NULL if the region is pure text/UI. */
+   Reuses a persistent scratch buffer (no per-frame 2.1 MB malloc/munmap page-fault churn on Cortex-A9).
+   Returns pointer to persistent buffer if >=1 image tile was dithered, or NULL if the region is pure text/UI. */
 static uint8_t *kobo_smart_img_dither(const uint8_t *buf, int x, int y, int w, int h)
 {
     static const int8_t bayer4[4][4] = {
@@ -447,6 +450,8 @@ static uint8_t *kobo_smart_img_dither(const uint8_t *buf, int x, int y, int w, i
         { -5,  3, -7,  1 },
         {  7, -1,  5, -3 }
     };
+    static uint8_t *dither_buf = NULL;
+    static size_t dither_cap = 0;
     uint8_t *out = NULL;
     for (int ty = 0; ty < h; ty += 32) {
         int th = (ty + 32 <= h) ? 32 : (h - ty);
@@ -463,9 +468,15 @@ static uint8_t *kobo_smart_img_dither(const uint8_t *buf, int x, int y, int w, i
             }
             if (samp == 0 || mid * 100 < samp * 25) continue;
             if (!out) {
-                out = malloc((size_t)w * h);
-                if (!out) return NULL;
-                memcpy(out, buf, (size_t)w * h);
+                size_t need = (size_t)w * (size_t)h;
+                if (need > dither_cap) {
+                    uint8_t *nb = realloc(dither_buf, need);
+                    if (!nb) return NULL;
+                    dither_buf = nb;
+                    dither_cap = need;
+                }
+                out = dither_buf;
+                memcpy(out, buf, need);
             }
             for (int dy = 0; dy < th; dy++) {
                 uint8_t *row = out + (size_t)(ty + dy) * w + tx;
@@ -690,6 +701,7 @@ static void build_lut(double gamma)
     int id = 1;
     for (int i = 0; i < 256; i++) if (lut[i] != (uint8_t)i) { id = 0; break; }
     lut_is_id = id;
+    need_full = 1;
 }
 
 /* Neighbor-aware light filter on converted Y8 rows y0..y1: only bleaches light pixels whose 4-neighbors
@@ -1345,7 +1357,6 @@ static int push_y8(const uint8_t *buf, int x, int y, int w, int h, int mode)
     } else {
         rc = fbink_print_raw_data(fbfd, (unsigned char *)send_buf, w, h, (size_t)w * h, (short)x, (short)y, &c);
     }
-    free(smart_d);
 #else
     int rc;
     rc = fbink_print_raw_data(fbfd, mono ? mono : buf, w, h, (size_t)w * h, (short)x, (short)y, &c);
@@ -1491,12 +1502,10 @@ static int row_sig(const uint8_t *a, const uint8_t *b, int x0, int x1, int phase
 /* returns 0 = drawn (or nothing to draw), 1 = small change, hold it a moment, 2 = PACE: the panel is still busy there */
 static int req_y0 = -1, req_y1 = 0;      /* rows the sender says changed (P n y0 y1); -1 = unknown, look at everything */
 static int pend_y0 = -1, pend_y1 = 0;    /* rows converted for a frame that was kept back: still to be compared */
-static int need_full = 1;                /* a frame was dropped (screensaver) or we just started: the next one must look at every row */
 static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full, int may_hold, int may_pace, int fy0, int fy1);
 static int show_page(const uint8_t *shm, int page, int mode, int force_full, int may_hold, int may_pace)
 {
     int fy0 = 0, fy1 = H;
-#ifndef FBINK_FOR_KOBO
     if (!g_rot && req_y0 >= 0 && prev_valid && !force_full && !need_full) {
         fy0 = req_y0; fy1 = req_y1;
         if (pend_y0 >= 0) { if (pend_y0 < fy0) fy0 = pend_y0; if (pend_y1 > fy1) fy1 = pend_y1; }
@@ -1504,9 +1513,14 @@ static int show_page(const uint8_t *shm, int page, int mode, int force_full, int
         if (fy1 > H) fy1 = H;
         if (fy1 < fy0) fy1 = fy0;
     }
-#endif
     int r = show_page_rows(shm, page, mode, force_full, may_hold, may_pace, fy0, fy1);
     g_scroll = 0;
+    if (r < 0) {
+        /* Skipped empty black transition frame modified cur_y8[fy0..fy1); force full re-convert next frame. */
+        need_full = 1;
+        pend_y0 = -1;
+        return 0;
+    }
     need_full = 0;
     if (r) { pend_y0 = fy0; pend_y1 = fy1; } else pend_y0 = -1;
     return r;
@@ -1542,14 +1556,21 @@ static int show_page_rows(const uint8_t *shm, int page, int mode, int force_full
     if (!g_invert && !g_dark_page && prev_valid && !force_full && mode == M_AUTO && dark_pct >= 95 && body_vis == 0) {
         if (g_tlog)
             fprintf(stderr, "[%lld] epd: skip empty black transition frame (dark=%d%% body_vis=0)\n", now_ms(), dark_pct);
-        return 0;
+        return -1;
     }
     int want_dark = (dark_pct >= 65) && (g_invert || body_vis > 0);
     int next_dark = g_dark_known ? (g_dark_page ? (dark_pct > 45) : want_dark) : want_dark;
     if (g_dark_known && next_dark != g_dark_page) dark_trans = 1;
     g_dark_page = next_dark;
     g_dark_known = 1;
-    if (g_dark_page && g_dark_crush > 0) kobo_polish_dark_y8(cur_y8, (size_t)W * H);
+    if (dark_trans && !g_rot && (fy0 > 0 || fy1 < H)) {
+        /* Light<->dark mode switch with partial dirty hint: re-convert full frame so dark_lut applies uniformly. */
+        rgba_to_y8_opaque(page_at(shm, page, (size_t)W * H * 4), W * 4, 0, 0, W, H, cur_y8);
+        lightf_pass(cur_y8, W, W, H, 0, H);
+        fy0 = 0; fy1 = H;
+    }
+    if (g_dark_page && g_dark_crush > 0 && fy1 > fy0)
+        kobo_polish_dark_y8(cur_y8 + (size_t)fy0 * W, (size_t)(fy1 - fy0) * W);
     cur_has_heavy = g_dark_page ? (mid_pct >= 22) : (mid_pct >= 20 || dark_pct >= 28);
     if (dark_trans) {
         n_dark_trans++;

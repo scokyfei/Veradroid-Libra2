@@ -77,10 +77,21 @@ kobo_wake_irq_sum() {
 }
 
 sleep_timeout_get() {
-    _to=$(sed -n 's/^SLEEP_TIMEOUT=//p' "$SYS/settings.conf" 2>/dev/null | tail -n 1)
+    if [ -n "${_ST_CACHED:-}" ] && [ -f "$W/sleep.cfg.seen" ] && [ ! "$SYS/settings.conf" -nt "$W/sleep.cfg.seen" ]; then
+        echo "$_ST_CACHED"
+        return 0
+    fi
+    _to=
+    if [ -r "$SYS/settings.conf" ]; then
+        while IFS='=' read -r _sk _sv; do
+            [ "$_sk" = SLEEP_TIMEOUT ] && _to=$_sv
+        done < "$SYS/settings.conf" 2>/dev/null
+        touch -r "$SYS/settings.conf" "$W/sleep.cfg.seen" 2>/dev/null || true
+    fi
     case "$_to" in
         ''|*[!0-9]*) _to=${SLEEP_TIMEOUT:-600} ;;
     esac
+    _ST_CACHED=$_to
     echo "$_to"
 }
 
@@ -354,8 +365,8 @@ sleep_watch() {
     WD_CHK_TICK=0
     WD_RESTARTS=0
     while :; do
-        # Non-blocking check with 15s timeout (FIFO events still wake immediately with 0ms latency)
-        if read -t 15 -r ev <&4 2>/dev/null; then
+        # Non-blocking check with 30s timeout (FIFO events still wake immediately with 0ms latency)
+        if read -t 30 -r ev <&4 2>/dev/null; then
             case "$ev" in
                 toggle|power)
                     if [ -f "$W/sleeping" ] || [ -f "$W/saver_frozen" ]; then
@@ -376,9 +387,9 @@ sleep_watch() {
             continue
         fi
         # Mutual supervision: check watchdog every ~30s while awake (replaces separate wd_guard shell).
-        WD_CHK_TICK=$((WD_CHK_TICK + 1))
-        if [ $((WD_CHK_TICK % 2)) -eq 0 ] && [ ! -f "$W/frozen" ] && [ ! -f "$W/saver_frozen" ] && [ ! -f "$W/restarting" ]; then
-            _sw_stop=$(cat /tmp/veradroid-stop.pid 2>/dev/null)
+        if [ ! -f "$W/frozen" ] && [ ! -f "$W/saver_frozen" ] && [ ! -f "$W/restarting" ]; then
+            _sw_stop=
+            [ -r /tmp/veradroid-stop.pid ] && read -r _sw_stop < /tmp/veradroid-stop.pid 2>/dev/null || true
             if { [ -z "$_sw_stop" ] || ! kill -0 "$_sw_stop" 2>/dev/null; } && kill -0 "$P" 2>/dev/null && ! alive "$W/watchdog.pid"; then
                 if [ "$WD_RESTARTS" -lt 5 ]; then
                     WD_RESTARTS=$((WD_RESTARTS + 1))

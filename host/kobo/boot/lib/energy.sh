@@ -16,9 +16,12 @@ bat_baseline() { # 起算点：uptime 秒 电量
 }
 bat_state() { if [ -f $W/saver_frozen ]; then echo saver; elif [ -f $W/frozen ]; then echo frozen; else echo run; fi; }
 bat_log() {
-    now=$(cut -d. -f1 /proc/uptime)
-    [ $((now - $(cat $W/bat.logt 2>/dev/null || echo -9999))) -ge 600 ] || return 0
-    echo $now > $W/bat.logt
+    read -r now _ < /proc/uptime 2>/dev/null || now=0
+    now=${now%%.*}
+    _bl_prev=-9999
+    [ -r "$W/bat.logt" ] && read -r _bl_prev < "$W/bat.logt" 2>/dev/null || true
+    [ $((now - ${_bl_prev:--9999})) -ge 600 ] || return 0
+    echo "$now" > "$W/bat.logt"
     b=$(bat_level); case "$b" in ''|*[!0-9]*) return 0 ;; esac
     c=0; bat_charging && c=1
     f=$SYS/battery.log

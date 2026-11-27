@@ -21,30 +21,33 @@ boot_stage() {   # $1 = 最后一个 boot_progress 事件名（可为空）→ �
 # （logcat 里 PackageManager.DexOptimizer 的 "Running dexopt … pkg=…"；只在包管理阶段看，过滤到这一个标签，很便宜）
 boot_tick() {
     type splash_tick >/dev/null 2>&1 || return 0
-    if [ "${PCT:-0}" -ge 57 ] 2>/dev/null && [ "${PCT:-0}" -lt 86 ] 2>/dev/null; then
-        dx=$($(vd_in) /system/bin/sh -c 'export PATH=/system/bin; logcat -d -s PackageManager.DexOptimizer 2>/dev/null' 2>/dev/null | grep "Running dexopt")
-        if [ -n "$dx" ]; then
-            dn=$(printf '%s\n' "$dx" | grep -c .); dp=$(printf '%s\n' "$dx" | tail -n 1 | sed -n 's/.* pkg=\([A-Za-z0-9._]*\).*/\1/p')
-            echo "正在优化应用 第 $dn 个 · ${dp:-?}" > $W/splash.dexopt
-        fi
+    if [ -n "${_BW_DX:-}" ]; then
+        dn=$(printf '%s\n' "$_BW_DX" | grep -c .)
+        dp=$(printf '%s\n' "$_BW_DX" | tail -n 1 | sed -n 's/.* pkg=\([A-Za-z0-9._]*\).*/\1/p')
+        echo "正在优化应用 第 $dn 个 · ${dp:-?}" > "$W/splash.dexopt"
     fi
     splash_tick
 }
 boot_watch() {
-    rm -f $W/splash.dexopt
+    rm -f "$W/splash.dexopt" "$W/boot_completed"
     last=0; n=0; lastev=; forced=; es=0
     # TCG/older-PW5 boots are much slower than PW6 hardware; do not abort at 45 s.
     stall=${KFB_BOOT_TIMEOUT:-150}
     while [ $n -lt 180 ]; do
         n=$((n + 1))
         kill -0 "$P" 2>/dev/null || break
-        # tail / sed 在宿主这边做：kindle32 系统镜像的 toybox 没有可用的 tail（PW3 实测 `tail -1` 原样输出全部行），
-        # 结果 ev 永远是第一条事件（preload_start），进度卡在 28–34%
-        out=$($(vd_in) /system/bin/sh -c 'export PATH=/system/bin; logcat -b events -d 2>/dev/null | grep boot_progress; echo "BC=$(getprop sys.boot_completed)"' 2>/dev/null)
-        done_flag=$(echo "$out" | sed -n 's/^BC=//p' | tail -1)
-        ev=$(echo "$out" | grep boot_progress | tail -1 | sed "s/.* I \(boot_progress[a-z_]*\).*/\1/")
+        # Single chroot call per poll with LD_PRELOAD so Bionic jemalloc avoids madvise ENOSYS.
+        # During PMS scan (PCT 57..85), fetch DexOptimizer progress in the same chroot instead of a second fork.
+        _bw_cmd='export PATH=/system/bin LD_PRELOAD=/system/lib/libvdshim.so:/system/lib/libkobo_madvise.so; logcat -b events -d 2>/dev/null | grep boot_progress; echo "BC=$(getprop sys.boot_completed)"'
+        if [ "${PCT:-0}" -ge 57 ] 2>/dev/null && [ "${PCT:-0}" -lt 86 ] 2>/dev/null; then
+            _bw_cmd="$_bw_cmd; logcat -d -s PackageManager.DexOptimizer 2>/dev/null | grep 'Running dexopt' | sed 's/^/DX=/'"
+        fi
+        out=$($(vd_in) /system/bin/sh -c "$_bw_cmd" 2>/dev/null)
+        done_flag=$(printf '%s\n' "$out" | sed -n 's/^BC=//p' | tail -1)
+        ev=$(printf '%s\n' "$out" | grep 'boot_progress' | tail -1 | sed 's/.* I \(boot_progress[a-z_]*\).*/\1/')
+        _BW_DX=$(printf '%s\n' "$out" | sed -n 's/^DX=//p')
         case "$ev" in boot_progress*) ;; *) ev= ;; esac
-        if [ "$done_flag" = 1 ]; then splash_update 100 "启动完成"; rm -f $W/boot.retry; break; fi
+        if [ "$done_flag" = 1 ]; then touch "$W/boot_completed"; splash_update 100 "启动完成"; rm -f "$W/boot.retry"; break; fi
         # 桌面已经亮了（enable_screen），sys.boot_completed 却一直没有（没有 SELinux 的 3.0 内核 + 没打 property_service
         # 补丁的旧系统镜像：setprop 全被 init 拒绝）。亮屏后再等 60 轮还没完成就放开显示，不再干等。
         if [ "$ev" = boot_progress_enable_screen ] && [ -z "$forced" ]; then

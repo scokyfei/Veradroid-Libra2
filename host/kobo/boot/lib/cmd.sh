@@ -186,7 +186,7 @@ cmd_listen() {
             sf="$SYS/data/media/0/Screenshots/screen-$(date +%Y%m%d-%H%M%S).png"
             epd_send SHOT "$sf" && t "screenshot saved: $sf" ;;
         fg)      type appprof_fg >/dev/null 2>&1 && appprof_fg "$a"
-                 type bgnice_tick >/dev/null 2>&1 && ( ( sleep 2; bgnice_tick ) </dev/null >>"$LOG" 2>&1 & ) ;;
+                 type bgnice_tick >/dev/null 2>&1 && bgnice_tick ;;
         appset)  type appprof_set >/dev/null 2>&1 && appprof_set "$a" ;;
         appdisp)
             if [ "$a" = home ] && type appprof_fg >/dev/null 2>&1; then appprof_fg home; continue; fi
@@ -352,29 +352,20 @@ wrmaint_cmd() {
                    "$_wr/files/BusReport"/* \
                    "$_wr/files"/wr.log.* \
                    "$_wr/cache/downloader"/*.zip 2>/dev/null || true
-            _lua=/mnt/onboard/.adds/koreader/luajit
-            _sql=
-            for _cand in /mnt/onboard/.adds/koreader/libs/libsqlite3.so.0 /mnt/onboard/.adds/koreader/libs/libsqlite3.so /usr/lib/libsqlite3.so.0; do
-                [ -f "$_cand" ] && { _sql=$_cand; break; }
-            done
-            if [ -x "$_lua" ] && [ -n "$_sql" ]; then
-                for _f in "$_wr"/databases/WRAccount "$_wr"/databases/*/WRBook "$_wr"/databases/*/WRReader "$_wr"/databases/WRBook "$_wr"/databases/WRReader; do
-                    [ -f "$_f" ] || continue
-                    WR_DB="$_f" "$_lua" -e '
-                        local ffi = require("ffi")
-                        ffi.cdef[[int sqlite3_open(const char*, void**); int sqlite3_exec(void*, const char*, void*, void*, char**); int sqlite3_close(void*);]]
-                        local sq = ffi.load("'"$_sql"'")
-                        local p = ffi.new("void*[1]")
-                        if sq.sqlite3_open(os.getenv("WR_DB"), p) == 0 then
-                            sq.sqlite3_exec(p[0], "PRAGMA busy_timeout=1500; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;", nil, nil, nil)
-                            sq.sqlite3_close(p[0])
-                        end
-                    ' 2>/dev/null || true
+            # Checkpoint WeRead SQLite WAL via Android's built-in /system/xbin/sqlite3 (zero KOReader dependency).
+            adb_sh 'if [ -x /system/xbin/sqlite3 ]; then
+                for f in /data/data/com.tencent.weread.eink/databases/WRAccount \
+                         /data/data/com.tencent.weread.eink/databases/*/WRBook \
+                         /data/data/com.tencent.weread.eink/databases/*/WRReader \
+                         /data/data/com.tencent.weread.eink/databases/WRBook \
+                         /data/data/com.tencent.weread.eink/databases/WRReader; do
+                    [ -f "$f" ] || continue
+                    /system/xbin/sqlite3 "$f" "PRAGMA busy_timeout=1500; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;" >/dev/null 2>&1 || true
                 done
-            fi
+            fi' >/dev/null 2>&1 || true
             wrmaint_status
             echo "✔ 日志/残包清理与数据库 WAL 压缩已完成" >> "$X/wrmaint.txt"
-            [ -p "$X/epd.fifo" ] && echo "BADGE 1200 t clear DONE|微信读书维护完成" > "$X/epd.fifo" 2>/dev/null || true
+            epd_send BADGE 1200 t clear "DONE|微信读书维护完成" >/dev/null 2>&1 || true
             ;;
         profile)
             echo "正在采集热点并刷新微信读书 speed-profile 编译（后台执行约 1–2 分钟）..." > "$X/wrmaint.txt"
@@ -387,7 +378,7 @@ wrmaint_cmd() {
             fi
             wrmaint_status
             echo "✔ 微信读书热点加速编译已刷新" >> "$X/wrmaint.txt"
-            [ -p "$X/epd.fifo" ] && echo "BADGE 1200 t clear DONE|热点编译刷新完成" > "$X/epd.fifo" 2>/dev/null || true
+            epd_send BADGE 1200 t clear "DONE|热点编译刷新完成" >/dev/null 2>&1 || true
             ;;
         *)
             wrmaint_status

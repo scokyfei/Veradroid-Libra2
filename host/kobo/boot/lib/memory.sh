@@ -222,11 +222,12 @@ proc_limit_apply() {
 }
 
 # Drop duplicate vfat backing page cache for veradroid-sys.img on 4.1 kernel.
-# Runs inline inside watchdog() every CACHE_DEDUP_S (default 30s) instead of a dedicated resident shell.
+# Runs inline inside watchdog() every CACHE_DEDUP_S (default 60s) with zero-fork uptime check.
 dedup_tick() {
     [ "${CACHE_DEDUP:-1}" = 1 ] && [ -x "$VD/bin/vdloopdio" ] && [ -f "$SYSTEM_IMG" ] || return 0
-    _dt_now=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
-    [ $((_dt_now - ${DEDUP_LAST_T:-0})) -ge "${CACHE_DEDUP_S:-30}" ] || return 0
+    read -r _dt_now _ < /proc/uptime 2>/dev/null || _dt_now=0
+    _dt_now=${_dt_now%%.*}
+    [ $((_dt_now - ${DEDUP_LAST_T:-0})) -ge "${CACHE_DEDUP_S:-60}" ] || return 0
     DEDUP_LAST_T=$_dt_now
     "$VD/bin/vdloopdio" --drop "$SYSTEM_IMG" 2>/dev/null || true
 }
@@ -234,7 +235,7 @@ dedup_tick() {
 dedup_start() {
     [ "${CACHE_DEDUP:-1}" = 1 ] && [ -x "$VD/bin/vdloopdio" ] && [ -f "$SYSTEM_IMG" ] || return 0
     "$VD/bin/vdloopdio" --drop "$SYSTEM_IMG" 2>/dev/null || true
-    t "cache dedup: active inside watchdog (interval ${CACHE_DEDUP_S:-30}s)"
+    t "cache dedup: active inside watchdog (interval ${CACHE_DEDUP_S:-60}s)"
 }
 
 dedup_stop() {

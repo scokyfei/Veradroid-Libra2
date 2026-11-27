@@ -154,8 +154,15 @@ done
 [ -f "$VD/boot/lib/lock.sh" ] && . "$VD/boot/lib/lock.sh"
 [ -f "$VD/boot/lib/saver.sh" ] && . "$VD/boot/lib/saver.sh"
 
-t() { echo "[$(date +%H:%M:%S) up=$(cut -d' ' -f1 /proc/uptime)] $*"; }
-alive() { [ -f "$1" ] && kill -0 "$(cat "$1" 2>/dev/null)" 2>/dev/null; }
+t() {
+    read -r _tu _ < /proc/uptime 2>/dev/null || _tu=0
+    echo "[$(date +%H:%M:%S) up=$_tu] $*"
+}
+alive() {
+    [ -r "$1" ] || return 1
+    read -r _al_p < "$1" 2>/dev/null || return 1
+    [ -n "$_al_p" ] && kill -0 "$_al_p" 2>/dev/null
+}
 log_release() { :; }
 
 vd_timeout() {
@@ -169,8 +176,8 @@ vd_timeout() {
 }
 
 epd_send() {
-    [ -p $X/epd.fifo ] && alive $W/epd.pid || return 1
-    vd_timeout 3 sh -c 'echo "$1" > "$2"' sh "$*" $X/epd.fifo
+    [ -p "$X/epd.fifo" ] && alive "$W/epd.pid" || return 1
+    printf '%s\n' "$*" 1<>"$X/epd.fifo" 2>/dev/null
 }
 
 vd_in() {
