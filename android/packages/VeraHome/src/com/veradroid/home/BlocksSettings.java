@@ -607,7 +607,7 @@ final class BlocksSettings {
 
     private View about() {
         LinearLayout c = content();
-        LinearLayout m = group(c, "维护与系统");
+        LinearLayout m = group(c, "系统维护");
         boolean kobo = HostLink.isKobo();
         final Map<String, String> cfg = HostLink.kv(HostLink.KFB + "settings");
         if (kobo) {
@@ -695,7 +695,7 @@ final class BlocksSettings {
         add(g, Blocks.row(a, "内存", "Memory", Ui.text(a, (mi.availMem >> 20) + " / " + (mi.totalMem >> 20) + " MB 可用", 15, false)));
         add(g, Blocks.row(a, "原作者", "Original author", Ui.text(a, "ajie · wenjin.jp", 15, false)));
         add(g, Blocks.row(a, "kobo系统移植优化", "Kobo port", Ui.text(a, "Scokyfei", 15, false)));
-        return shell("Device / about", "系统维护与关于", c);
+        return shell("System / maintenance", "系统与维护", c);
     }
 
     private static String readWrMaint() {

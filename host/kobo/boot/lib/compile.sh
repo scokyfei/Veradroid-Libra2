@@ -169,7 +169,7 @@ compile_fix_invalid() {
 compile_scan() { # 所有还没编好的数据区应用排队
     # 换了版本：以前记的 fail 不再算（同一个安装失败两次就不再自动编；0.8.8 的 compile_held 把 $f 改坏、给安装让路的
     # 中断被记成 fail，KO3 用户诊断：微信读书因此一直没编，升级以后也不会再试）。timeout / capped 保留。
-    csv=$(cat $VD/version 2>/dev/null || cat $SYS/version 2>/dev/null)
+    csv=$(cat "$VD/VERSION" 2>/dev/null || cat "$VD/version" 2>/dev/null || cat "$SYS/version" 2>/dev/null)
     if [ -n "$csv" ] && [ "$(cat $SYS/data/.vd-compile.ver 2>/dev/null)" != "$csv" ]; then
         [ -f $CLOG ] && sed -i '/^[^ ]* [^ ]* fail /d' $CLOG 2>/dev/null
         echo "$csv" > $SYS/data/.vd-compile.ver 2>/dev/null

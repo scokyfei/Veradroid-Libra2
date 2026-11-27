@@ -184,7 +184,7 @@ ${PKG_NAME} (Kobo Libra 2 / N418)  v${VER} (${pkg_type})
 方式 A（推荐，无需覆盖目录）：
   将 ${PKG_NAME}-${VER}-upgrade.zip 通过 USB MTP 或网页传书放入：
     .adds/${PKG_NAME}/update/  或  VeraDroid/Download/
-  在桌面「我的 → 系统维护与关于 → 离线系统升级」即可一键检测并重启升级；
+  在桌面「我的 → 系统与维护 → 离线系统升级」即可一键检测并重启升级；
   也可退出后在 NickelMenu「${PKG_NAME} 检查更新」/ KOReader「应用离线升级包」中触发（自动校验 SHA-256，失败自动回滚）。
 
 方式 B（USB 直接覆盖）：

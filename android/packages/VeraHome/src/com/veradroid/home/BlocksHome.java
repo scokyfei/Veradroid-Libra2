@@ -1377,7 +1377,7 @@ final class BlocksHome {
             { "电源与省电", "休眠息灯 · 静止限频 · 屏保锁屏 · 时间" },
             { "网络与传书存储", HostLink.isKobo() ? (BluetoothActivity.supported() ? "Wi-Fi · 蓝牙 · USB MTP · 网页传书 · 存储" : "Wi-Fi · USB MTP · 网页传书 · 存储") : (BluetoothActivity.supported() ? "Wi-Fi · 蓝牙 · 网页传书 · 存储空间" : "Wi-Fi · 网页传书 · 存储空间") },
             { "桌面与外观", "首页卡片 · 快捷面板 · 风格字重 · 网格图标" },
-            { "系统维护与关于", HostLink.isKobo() ? "运行状态看板 · 商店账号 · 编译优化 · 关于" : "性能编译 · 更新 · 日志 · 关于" } };
+            { "系统与维护", HostLink.isKobo() ? "运行状态看板 · 商店账号 · 编译优化 · 关于" : "性能编译 · 更新 · 日志 · 关于" } };
         final int[] keys = { S_DISPLAY, S_CONTROLS, S_POWER, S_STORAGE, S_UI, S_ABOUT };
         for (int i = 0; i < rows.length; i++) {
             final int k = keys[i];
