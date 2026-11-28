@@ -27,6 +27,7 @@ final class VeraDialog {
         private View extra;
         private OnPick pick;
         private Runnable negativeAction, positiveAction;
+        private boolean fixedActions;
 
         Builder(Activity a) { this.a = a; }
 
@@ -37,6 +38,7 @@ final class VeraDialog {
         Builder selected(int i) { selected = i; return this; }
         Builder negative(String label, Runnable action) { negative = label; negativeAction = action; return this; }
         Builder positive(String label, Runnable action) { positive = label; positiveAction = action; return this; }
+        Builder fixedActions() { fixedActions = true; return this; }
 
         Dialog show() {
             final Dialog d = new Dialog(a);
@@ -57,11 +59,16 @@ final class VeraDialog {
                 box.setBackground(Blocks.frameDouble(a));
                 box.setPadding(dp(22), dp(18), dp(22) + Blocks.shade(a), dp(16) + Blocks.shade(a));
             }
+            LinearLayout body = box;
+            if (fixedActions) {
+                body = new LinearLayout(a);
+                body.setOrientation(LinearLayout.VERTICAL);
+            }
 
             if (title != null && title.length() > 0) {
                 TextView t = Ui.text(a, title, 24, true);
                 t.setPadding(0, 0, 0, dp(6));
-                box.addView(t);
+                body.addView(t);
             }
             if (message != null && message.length() > 0) {
                 TextView m = Ui.text(a, message, 16, false);
@@ -79,9 +86,9 @@ final class VeraDialog {
                         }
                     };
                     msv.addView(m, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-                    box.addView(msv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                    body.addView(msv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
                 } else {
-                    box.addView(m);
+                    body.addView(m);
                 }
             }
             if (extra != null) {
@@ -89,7 +96,7 @@ final class VeraDialog {
                 if (extra instanceof EditText) ((EditText) extra).setCursorVisible(false);
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                 lp.bottomMargin = dp(12);
-                box.addView(extra, lp);
+                body.addView(extra, lp);
             }
             if (items != null) {
                 for (int i = 0; i < items.length; i++) {
@@ -107,10 +114,16 @@ final class VeraDialog {
                     });
                     LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                     lp.topMargin = dp(5);
-                    box.addView(b, lp);
+                    body.addView(b, lp);
                 }
             }
 
+            PageScrollView sv = new PageScrollView(a);
+            sv.setBackgroundColor(Color.TRANSPARENT);
+            sv.addView(body, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            if (fixedActions) {
+                box.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            }
             if (negative != null || positive != null) {
                 LinearLayout row = new LinearLayout(a);
                 row.setGravity(Gravity.END);
@@ -132,10 +145,7 @@ final class VeraDialog {
                 box.addView(row);
             }
 
-            PageScrollView sv = new PageScrollView(a);
-            sv.setBackgroundColor(Color.TRANSPARENT);
-            sv.addView(box, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            d.setContentView(sv);
+            d.setContentView(fixedActions ? box : sv);
             d.show();
             Window w = d.getWindow();
             if (w != null) {

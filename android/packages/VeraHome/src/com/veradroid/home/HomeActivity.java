@@ -2123,6 +2123,7 @@ public class HomeActivity extends Activity {
 
     /** 面板快捷按钮：点一下加入（按点的先后排序），再点一下拿掉；3 到 6 个。 */
     void quickDialog() {
+        final boolean kobo = HostLink.isKobo();
         final java.util.List<String> chosen = new java.util.ArrayList<String>();
         for (String s : prefs.getString("quick", Panel.QUICK_DEFAULT).split(",")) if (s.trim().length() > 0) chosen.add(s.trim());
         final LinearLayout box = new LinearLayout(this);
@@ -2137,10 +2138,20 @@ public class HomeActivity extends Activity {
                 }
             }
         };
+        LinearLayout gridRow = box;
         for (int i = 0; i < rows.length; i++) {
+            if (kobo && i % 2 == 0) {
+                gridRow = new LinearLayout(this);
+                gridRow.setWeightSum(2);
+                box.addView(gridRow, Blocks.match());
+            }
             final String id = Panel.QUICK_ID[i];
             TextView r = text("", 18, false);
-            r.setPadding(dp(8), dp(9), dp(8), dp(9));
+            r.setPadding(dp(8), dp(kobo ? 4 : 9), dp(8), dp(kobo ? 4 : 9));
+            if (kobo) {
+                r.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+                r.setMinHeight(dp(44));
+            }
             r.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     if (chosen.contains(id)) chosen.remove(id);
@@ -2150,10 +2161,14 @@ public class HomeActivity extends Activity {
                 }
             });
             rows[i] = r;
-            box.addView(r);
+            if (kobo) gridRow.addView(r, Blocks.weight(1));
+            else box.addView(r);
         }
         paint.run();
-        new VeraDialog.Builder(this).title("面板快捷按钮").message("点一下加入（数字是顺序），再点一下拿掉。放 3 到 6 个。").view(box)
+        VeraDialog.Builder dialog = new VeraDialog.Builder(this).title("面板快捷按钮")
+            .message("点一下加入（数字是顺序），再点一下拿掉。放 3 到 6 个。").view(box);
+        if (kobo) dialog.fixedActions();
+        dialog
             .negative("恢复默认", new Runnable() { @Override public void run() { prefs.edit().remove("quick").apply(); showSettings(); } })
             .positive("保存", new Runnable() {
                 @Override public void run() {

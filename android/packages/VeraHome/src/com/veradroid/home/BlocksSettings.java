@@ -511,12 +511,14 @@ final class BlocksSettings {
             @Override public void onClick(View v) { h.push(BlocksHome.S_CARDS); } }));
         add(hm, Blocks.navRow(a, kobo ? "快捷面板" : "下拉面板的快捷开关", "当前：" + quickNames(), new View.OnClickListener() {
             @Override public void onClick(View v) { a.quickDialog(); } }));
-        String devName = prefs.getString("name", "VeraDroid");
-        if (devName.length() == 0) devName = "VeraDroid";
-        add(hm, Blocks.navRow(a, "阅读器名称", devName + "（显示在左上角）", new View.OnClickListener() {
-            @Override public void onClick(View v) { a.titleDialog(); } }));
-        add(hm, Blocks.navRow(a, "面板名称", prefs.getString("panelname", "").length() == 0 ? "（不显示）" : prefs.getString("panelname", ""), new View.OnClickListener() {
-            @Override public void onClick(View v) { a.textDialog("面板名称", "最多 16 个字；留空就不显示。", "panelname", "", 16); } }));
+        if (!kobo) {
+            String devName = prefs.getString("name", "VeraDroid");
+            if (devName.length() == 0) devName = "VeraDroid";
+            add(hm, Blocks.navRow(a, "阅读器名称", devName + "（显示在左上角）", new View.OnClickListener() {
+                @Override public void onClick(View v) { a.titleDialog(); } }));
+            add(hm, Blocks.navRow(a, "面板名称", prefs.getString("panelname", "").length() == 0 ? "（不显示）" : prefs.getString("panelname", ""), new View.OnClickListener() {
+                @Override public void onClick(View v) { a.textDialog("面板名称", "最多 16 个字；留空就不显示。", "panelname", "", 16); } }));
+        }
         LinearLayout ui = group(c, "界面风格与字体");
         add(ui, Blocks.row(a, "界面风格", "Launcher style", new Blocks.Stepper(a, new String[] { "经典", "方块" }, blocks ? 1 : 0, new Blocks.Stepper.Listener() {
             @Override public void onStep(int i) { a.setStyle(i == 0 ? "classic" : "blocks"); } }).wrap()));
@@ -590,7 +592,7 @@ final class BlocksSettings {
     private void addPowerActions(LinearLayout g) {
         LinearLayout btns = new LinearLayout(a);
         btns.setPadding(dp(10), dp(10), dp(10), dp(10));
-        btns.addView(Blocks.button(a, "回 Kobo", false, new View.OnClickListener() { @Override public void onClick(View v) { HostLink.cmd("exit"); } }), Blocks.weight(1));
+        btns.addView(Blocks.button(a, "回到 Kobo", false, new View.OnClickListener() { @Override public void onClick(View v) { HostLink.cmd("exit"); } }), Blocks.weight(1));
         View s1 = new View(a); btns.addView(s1, Blocks.lp(dp(8), 1));
         btns.addView(Blocks.button(a, "重启系统", false, new View.OnClickListener() { @Override public void onClick(View v) { a.confirmRestart(); } }), Blocks.weight(1));
         View s2 = new View(a); btns.addView(s2, Blocks.lp(dp(8), 1));
@@ -844,6 +846,7 @@ final class BlocksSettings {
             c.addView(topic("恢复默认设置", "恢复显示、手势和桌面等设置", new View.OnClickListener() {
                 @Override public void onClick(View v) { a.resetSettingsDialog(); }
             }), Blocks.gap(a, 14));
+            addPowerActions(group(c, "设备操作"));
         } else {
             LinearLayout m = group(c, "系统维护");
             String[][] rows = {
@@ -903,9 +906,6 @@ final class BlocksSettings {
             @Override public void onClick(View v) { diagExportDialog(); } }));
         add(g, Blocks.navRow(a, "保存完整系统日志", "保存到 Diagnostics，可能包含书名和网址", new View.OnClickListener() {
             @Override public void onClick(View v) { HostLink.cmd("diag"); VeraToast.show(a, "正在收集系统日志…"); } }));
-        add(g, Blocks.navRow(a, "使用统计", "查看本机阅读时长和电量", new View.OnClickListener() {
-            @Override public void onClick(View v) { a.startActivity(new Intent(a, StatsActivity.class)); } }));
-        addPowerActions(group(c, "设备操作"));
         return shell("Diagnostics", "运行诊断", c);
     }
 
@@ -921,6 +921,9 @@ final class BlocksSettings {
         if (version != null && !version.isEmpty()) add(g, Blocks.row(a, "VeraDroid 版本", "VeraDroid version", Ui.text(a, version, 15, false)));
         addDeviceDetails(g);
         addClock(group(c, "日期与时间"), HostLink.kv(HostLink.KFB + "settings"));
+        c.addView(topic("使用统计", "查看本机阅读时长和电量", new View.OnClickListener() {
+            @Override public void onClick(View v) { a.startActivity(new Intent(a, StatsActivity.class)); }
+        }), Blocks.gap(a, 8));
         return shell("Device information", "设备信息", c);
     }
 
