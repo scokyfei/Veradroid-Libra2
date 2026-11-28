@@ -441,6 +441,7 @@ static int last_swipe_dir = 0;
 static int g_color = 0;       /* MTK color panel (Colorsoft): REAGL is GLRC16 there (GLR16 without SKIP_CFA logs an error per update) */
 static int skip_cfa = 0;      /* --skip-cfa 1: experimental, off by default. On the cs-5192 emulator it removed the per-REAGL dmesg
                                  error but small refreshes took ~160 ms instead of ~60 ms (emulated MDP; real panel unknown) */
+static int g_dark_page = 0;   /* Kobo updates this from the frame's dark pixel share */
 #ifdef FBINK_FOR_KOBO
 /* Kobo Mk.9+ (Libra 2) KOReader-style night mode (Eclipse waveforms GLKW16/GCK16) & ghosting control:
    - g_has_eclipse: detected at startup from FBInk has_eclipse_wfm + kernel waveform_mode_{gck16,glkw16}
@@ -458,7 +459,6 @@ static int g_img_dither = 1;       /* KFB_IMG_DITHER: tile-level 4x4 Bayer order
 static int sp_valid = 0, sp_x0 = 0, sp_y0 = 0, sp_w = 0, sp_h = 0, sp_hits = 0;
 static long long sp_last_ms = 0, sp_drawn_ms = 0;
 static unsigned long n_spinner_skip = 0;
-static int g_dark_page = 0;
 static int g_dark_known = 0;
 static int g_dark_crush = 36;
 static uint8_t dark_lut[256];
@@ -679,9 +679,11 @@ static int maybe_animate(FBInkConfig *c, int w, int h, int flash)
    1=up (B->T), 0=down (T->B). Falls back to single-shot refresh on error. */
 static struct {
     int active, x, y, w, h, dir, steps, next, step_ms;
-    long long start, deadline;
+    int has_picture, holding;
+    long long start, deadline, last_submit;
     FBInkConfig config;
     uint8_t *target, *picture, *scratch;
+    size_t target_cap, picture_cap, scratch_cap;
 } wipe;
 
 #endif
@@ -1023,15 +1025,43 @@ static void rgba_to_y8_rot(const uint8_t *src, int x, int y, int w, int h, uint8
    The main loop uses it for PACE and CLEAN, and the log gets "panel done" lines while <ctl>/timing exists - without
    blocking the main loop (the old timing code waited after every region, which made several regions look serial). */
 #define MAXBUSY 32
-struct busy { uint32_t marker; int x0, y0, x1, y1; long long t0; int done; };
+struct busy { uint32_t marker; int x0, y0, x1, y1; long long t0, wait_at; int done; };
 static struct busy busyq[MAXBUSY];
 static int nbusy = 0;
 static pthread_mutex_t busy_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t busy_cv = PTHREAD_COND_INITIALIZER;
+static int busy_hold = 0;
+static int busy_cv_mono = 0;
 static int busy_pipe[2] = { -1, -1 };
 static int waiter_on = 0;
 static int wait_marker(uint32_t marker);
 static uint32_t last_marker(void);
+
+static void busy_hold_enter(void)
+{
+    pthread_mutex_lock(&busy_mu);
+    busy_hold++;
+    pthread_mutex_unlock(&busy_mu);
+}
+
+static void busy_hold_leave(void)
+{
+    pthread_mutex_lock(&busy_mu);
+    if (busy_hold > 0) busy_hold--;
+    if (busy_hold == 0) pthread_cond_signal(&busy_cv);
+    pthread_mutex_unlock(&busy_mu);
+}
+
+#ifdef FBINK_FOR_KOBO
+/* Give follow-up submits time to reach the EPDC before the wait ioctl takes the framebuffer lock. */
+static int kobo_wait_delay_ms(WFM_MODE_INDEX_T wfm, int flashing)
+{
+    if (flashing && (wfm == WFM_GC16 || wfm == WFM_GCK16)) return 500;
+    if (wfm == WFM_A2) return 60;
+    if (wfm == WFM_DU) return 110;
+    return 250;
+}
+#endif
 
 static void *waiter_main(void *arg)
 {
@@ -1041,8 +1071,20 @@ static void *waiter_main(void *arg)
         int i;
         for (;;) {
             for (i = 0; i < nbusy && busyq[i].done; i++) {}
-            if (i < nbusy) break;
-            pthread_cond_wait(&busy_cv, &busy_mu);
+            if (busy_hold > 0 || i == nbusy) {
+                pthread_cond_wait(&busy_cv, &busy_mu);
+                continue;
+            }
+            if (busy_cv_mono && busyq[i].wait_at > 0) {
+                long long now = now_ms();
+                long long at = busyq[i].wait_at;
+                if (at > now) {
+                    struct timespec ts = { (time_t)(at / 1000), (long)((at % 1000) * 1000000L) };
+                    pthread_cond_timedwait(&busy_cv, &busy_mu, &ts);
+                    continue;
+                }
+            }
+            break;
         }
         uint32_t m = busyq[i].marker;
         pthread_mutex_unlock(&busy_mu);
@@ -1062,7 +1104,7 @@ static void *waiter_main(void *arg)
     return NULL;
 }
 
-static void busy_add(int x, int y, int w, int h, long long t0)
+static void busy_add(int x, int y, int w, int h, long long t0, int wait_delay_ms)
 {
     if (!waiter_on) return;
     pthread_mutex_lock(&busy_mu);
@@ -1073,6 +1115,7 @@ static void busy_add(int x, int y, int w, int h, long long t0)
     if (nbusy == MAXBUSY) { memmove(busyq, busyq + 1, sizeof(busyq[0]) * (MAXBUSY - 1)); nbusy--; }
     struct busy *b = &busyq[nbusy++];
     b->marker = last_marker(); b->x0 = x; b->y0 = y; b->x1 = x + w; b->y1 = y + h; b->t0 = t0; b->done = 0;
+    b->wait_at = (wait_delay_ms > 0) ? (t0 + wait_delay_ms) : 0;
     pthread_cond_signal(&busy_cv);
     pthread_mutex_unlock(&busy_mu);
 }
@@ -1454,11 +1497,32 @@ static long long qp_at(void) { long long d = qp_last + qpass_ms; return d > qp_d
 #ifdef FBINK_FOR_KOBO
 static void kobo_finish_wipe(void)
 {
+    wipe.active = 0;
+    wipe.has_picture = 0;
+    wipe.last_submit = 0;
+    if (wipe.holding) {
+        wipe.holding = 0;
+        busy_hold_leave();
+    }
+}
+
+static void kobo_free_wipe(void)
+{
     free(wipe.target);
     free(wipe.picture);
     free(wipe.scratch);
     wipe.target = wipe.picture = wipe.scratch = NULL;
-    wipe.active = 0;
+    wipe.target_cap = wipe.picture_cap = wipe.scratch_cap = 0;
+}
+
+static int kobo_reserve_wipe_buffer(uint8_t **buf, size_t *cap, size_t bytes)
+{
+    if (bytes <= *cap) return 0;
+    uint8_t *grown = realloc(*buf, bytes);
+    if (!grown) return -1;
+    *buf = grown;
+    *cap = bytes;
+    return 0;
 }
 
 static int kobo_cancel_wipe(void)
@@ -1473,36 +1537,52 @@ static int kobo_step_wipe(void)
 {
     int vertical = wipe.dir >= 2;
     int span = vertical ? wipe.w : wipe.h;
+    int submitted = 0;
+    /* Advance across empty aligned strips even after the one submit for this step. */
     for (; wipe.next < wipe.steps;) {
-        int i = wipe.next++;
+        int i = wipe.next;
         int strip = (wipe.dir == 1 || wipe.dir == 2) ? wipe.steps - 1 - i : i;
         int lo = (span * strip / wipe.steps) & ~15;
         int hi = strip + 1 == wipe.steps ? span : (span * (strip + 1) / wipe.steps) & ~15;
-        if (hi <= lo) continue;
+        if (hi <= lo) {
+            wipe.next++;
+            continue;
+        }
+        if (submitted) break;
         int x = vertical ? lo : 0, y = vertical ? 0 : lo;
         int w = vertical ? hi - lo : wipe.w, h = vertical ? wipe.h : hi - lo;
+        size_t bytes = (size_t)w * (size_t)h;
         uint8_t *pixels = wipe.target + (size_t)y * wipe.w;
         if (vertical) {
+            if (kobo_reserve_wipe_buffer(&wipe.scratch, &wipe.scratch_cap, bytes) < 0) {
+                kobo_cancel_wipe();
+                return -1;
+            }
             for (int row = 0; row < h; row++)
                 memcpy(wipe.scratch + (size_t)row * w, wipe.target + (size_t)row * wipe.w + x, w);
             pixels = wipe.scratch;
         }
         long long now = now_ms();
-        if (fbink_print_raw_data(fbfd, pixels, w, h, (size_t)w * h,
+        if (fbink_print_raw_data(fbfd, pixels, w, h, bytes,
                                  (short)(wipe.x + x), (short)(wipe.y + y), &wipe.config) < 0) {
             kobo_cancel_wipe();
             return -1;
         }
-        busy_add(wipe.x + x, wipe.y + y, w, h, now);
-        const uint8_t *picture = wipe.picture ? wipe.picture : wipe.target;
+        wipe.last_submit = now;
+        const uint8_t *picture = wipe.has_picture ? wipe.picture : wipe.target;
         for (int row = y; row < y + h; row++)
             memcpy(prev_y8 + (size_t)(wipe.y + row) * W + wipe.x + x,
                    picture + (size_t)row * wipe.w + x, w);
         prev_valid = 1;
         bg_cover(wipe.x + x, wipe.y + y, wipe.x + x + w, wipe.y + y + h);
-        break;
+        wipe.next++;
+        submitted = 1;
     }
     if (wipe.next == wipe.steps) {
+        if (wipe.last_submit > 0)
+            busy_add(wipe.x, wipe.y, wipe.w, wipe.h, wipe.last_submit, kobo_wait_delay_ms(wipe.config.wfm_mode, 0));
+        if (g_tlog)
+            fprintf(stderr, "[%lld] epd: kobo wipe submitted %d strips in %lld ms\n", now_ms(), wipe.steps, now_ms() - wipe.start);
         bg_cover(wipe.x, wipe.y, wipe.x + wipe.w, wipe.y + wipe.h);
         kobo_finish_wipe();
     } else wipe.deadline = wipe.start + (long long)wipe.next * wipe.step_ms;
@@ -1518,15 +1598,15 @@ static int kobo_wipe_y8(const uint8_t *buf, const uint8_t *picture, int x, int y
     if (step_ms < 14) step_ms = 14;
     if (step_ms > 30) step_ms = 30;
     size_t bytes = (size_t)w * h;
-    wipe.target = malloc(bytes);
-    if (buf != picture) wipe.picture = malloc(bytes);
-    if (dir >= 2) wipe.scratch = malloc((size_t)(w / steps + 32) * h);
-    if (!wipe.target || (buf != picture && !wipe.picture) || (dir >= 2 && !wipe.scratch)) {
+    if (kobo_reserve_wipe_buffer(&wipe.target, &wipe.target_cap, bytes) < 0 ||
+        (buf != picture && kobo_reserve_wipe_buffer(&wipe.picture, &wipe.picture_cap, bytes) < 0) ||
+        (dir >= 2 && kobo_reserve_wipe_buffer(&wipe.scratch, &wipe.scratch_cap, (size_t)(w / steps + 32) * h) < 0)) {
         kobo_finish_wipe();
         return -1;
     }
     memcpy(wipe.target, buf, bytes);
-    if (wipe.picture) memcpy(wipe.picture, picture, bytes);
+    wipe.has_picture = buf != picture;
+    if (wipe.has_picture) memcpy(wipe.picture, picture, bytes);
     config.dithering_mode = HWD_PASSTHROUGH;
     config.is_flashing = false;
     config.is_animated = false;
@@ -1537,6 +1617,9 @@ static int kobo_wipe_y8(const uint8_t *buf, const uint8_t *picture, int x, int y
     wipe.dir = dir; wipe.steps = steps; wipe.next = 0; wipe.step_ms = step_ms;
     wipe.active = 1;
     wipe.start = now_ms();
+    wipe.last_submit = 0;
+    busy_hold_enter();
+    wipe.holding = 1;
     return kobo_step_wipe();
 }
 #endif
@@ -1610,7 +1693,7 @@ static int push_y8(const uint8_t *buf, int x, int y, int w, int h, int mode)
     }
 #else
     int rc;
-    rc = fbink_print_raw_data(fbfd, mono ? mono : buf, w, h, (size_t)w * h, (short)x, (short)y, &c);
+    rc = fbink_print_raw_data(fbfd, mono ? mono : (unsigned char *)buf, w, h, (size_t)w * h, (short)x, (short)y, &c);
 #endif
     if ((g_cfa || g_rawmtk) && rc >= 0) rc = refresh_cfa(x, y, w, h, &c);
     /* flash=1 only for the GC16 / GCK16 full refresh that really flashes (REAGL / GLKW16 do not flash) */
@@ -1623,10 +1706,10 @@ static int push_y8(const uint8_t *buf, int x, int y, int w, int h, int mode)
         /* sent while an earlier refresh of the same pixels is still running on the panel: the driver merges the two
            (collision) and the partial waveforms leave pixels between the two pictures */
 #ifdef FBINK_FOR_KOBO
-        if (!wiped) busy_add(x, y, w, h, t0);
+        if (!wiped) busy_add(x, y, w, h, t0, kobo_wait_delay_ms(c.wfm_mode, fl));
 #else
         int coll = !g_cleaning && qpass_ms > 0 && busy_overlap(x, y, x + w, y + h, t0) > 0;
-        busy_add(x, y, w, h, t0);
+        busy_add(x, y, w, h, t0, 0);
 #endif
         {   /* quality pass bookkeeping: REAGL (sent FULL) and the GC16/GCK16 FULL flash are full quality; GL16 FULL is full quality
                only where it stands in for REAGL (4-bit i.MX). 1-bit, swipes and collisions count as low quality. */
@@ -2230,6 +2313,7 @@ static int show_page_rows(struct shared_frame frame, int mode, int force_full, i
         if (g_tlog) fprintf(stderr, "[%lld] epd: scroll frame %d%s\n", now_ms(), scroll_frames, scroll_on ? "" : " (fling)");
     }
     int failed = 0;
+    if (nc > 1) busy_hold_enter();
     for (int i = 0; i < nc; i++) {
         int rm = mode;
 #ifdef FBINK_FOR_KOBO
@@ -2240,6 +2324,7 @@ static int show_page_rows(struct shared_frame frame, int mode, int force_full, i
 #endif
         if (push_region(cx0[i], cy0[i], cx1[i], cy1[i], rm) < 0) failed = 1;
     }
+    if (nc > 1) busy_hold_leave();
 #ifdef FBINK_FOR_KOBO
     if (!failed && !g_scroll && (mode == M_FULL || flip_total * 100 >= (long)W * H * page_pct))
         prev_has_heavy = cur_has_heavy;
@@ -2418,7 +2503,11 @@ static void bg_draw(void)
     fprintf(stderr, "[%lld] epd: badge %dx%d+%d+%d -> %d (%lld ms)\n", t0, w, h, x0, y0, rc, now_ms() - t0);
     if (rc < 0) return;
     n_sent++;
-    busy_add(x0, y0, w, h, t0);
+#ifdef FBINK_FOR_KOBO
+    busy_add(x0, y0, w, h, t0, kobo_wait_delay_ms(WFM_DU, 0));
+#else
+    busy_add(x0, y0, w, h, t0, 0);
+#endif
     bg_sent = n_sent;
     bg_px0 = x0; bg_py0 = y0; bg_px1 = x1; bg_py1 = y1; bg_drawn = 1;
 }
@@ -2779,6 +2868,18 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
     long long punch_retry_at = -1;
     long long held_until = 0, last_frame_ms = 0, held_t0 = 0;
     if (pipe2(busy_pipe, O_NONBLOCK | O_CLOEXEC) == 0) {
+        pthread_condattr_t cattr;
+        pthread_mutex_lock(&busy_mu);
+        if (pthread_condattr_init(&cattr) == 0) {
+            /* Replace the unused default condition variable before starting the waiter. */
+            if (pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC) == 0 &&
+                pthread_cond_destroy(&busy_cv) == 0) {
+                if (pthread_cond_init(&busy_cv, &cattr) == 0) busy_cv_mono = 1;
+                else pthread_cond_init(&busy_cv, NULL);
+            }
+            pthread_condattr_destroy(&cattr);
+        }
+        pthread_mutex_unlock(&busy_mu);
         pthread_t th;
         if (pthread_create(&th, NULL, waiter_main, NULL) == 0) waiter_on = 1;
     }
@@ -3420,6 +3521,9 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
 #endif
     }
     interrupt_wipe();
+#ifdef FBINK_FOR_KOBO
+    kobo_free_wipe();
+#endif
     if (y8_hdr) { munmap(y8_hdr, y8_bytes); close(y8_fd); }
     if (fb2_fd >= 0) close(fb2_fd);
     munmap(fbmem, fb_map_sz);
