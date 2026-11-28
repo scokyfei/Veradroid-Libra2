@@ -815,7 +815,17 @@ public class HomeActivity extends Activity {
     }
 
     /** 经典设置的分类名（方块风格的设置页标题用）。 */
-    static String catName(int t) { return t < 0 ? "全部设置" : t == 0 && !BluetoothActivity.supported() ? "Wi-Fi" : t == 5 && HostLink.isKobo() ? "设备与管理" : CATS[Math.min(CATS.length - 1, t)]; }
+    static String catName(int t) {
+        if (t < 0) return "全部设置";
+        if (t == 0 && !BluetoothActivity.supported()) return "Wi-Fi";
+        if (t == CAT_DISPLAY_ADV) return "高级刷新";
+        if (t == CAT_DISPLAY_FONTS) return "字体管理";
+        if (HostLink.isKobo()) {
+            if (t == CAT_DISPLAY) return "显示与阅读";
+            if (t == 5) return "设备与管理";
+        }
+        return CATS[Math.min(CATS.length - 1, t)];
+    }
     static final int CAT_COUNT = 7, CAT_XFER_ = 4, CAT_ABOUT_ = 6;
 
     /** 方块风格：这时正在搭方块样子的设置内容（下面的 section / row / action… 都按方块画），bGroup 是当前的分组框。 */
@@ -2236,7 +2246,9 @@ public class HomeActivity extends Activity {
     private static final String[] CAT_HINT = { "联网、已保存的网络、蓝牙设备、DNS", "字体、刷新方式、翻页动画、残影、对比度", "边缘滑动、双指手势、四角长按、导航键",
         "应用网格、壁纸、图标、面板、状态栏、输入法", "用手机或电脑把书和应用传进来", "账号、系统更新、存储空间、日志、重启、卸载", "版本、内存、问题反馈" };
     private static final Icons.Kind[] CAT_ICON = { Icons.Kind.WIFI, Icons.Kind.EYE, Icons.Kind.SWIPE, Icons.Kind.GRID, Icons.Kind.UPLOAD, Icons.Kind.SLIDERS, Icons.Kind.INFO };
+    static final int CAT_DISPLAY = 1;
     private static final int CAT_XFER = 4, CAT_ABOUT = 6;
+    private static final int CAT_DISPLAY_ADV = CAT_COUNT, CAT_DISPLAY_FONTS = CAT_COUNT + 1;
 
     private void section(LinearLayout list, String title) {
         if (bs) { bGroup = bNewGroup(list, title); bGroup.getChildAt(0).setTag(HEADER_TAG); return; }
@@ -2248,7 +2260,7 @@ public class HomeActivity extends Activity {
 
     private void showSettings() {
         if (!viewWorkAllowed()) return;
-        if (tab >= CATS.length || tab < -1) tab = -1;
+        if (tab > CAT_DISPLAY_FONTS || tab < -1) tab = -1;
         // 方块风格：经典设置的各类都是方块的设置页（BlocksHome 里的 S_CATS 一组）。这里的“重画设置页”就是重画当前那一页。
         if (blocks != null && Blocks.on(this)) {
             int cur = blocks.current();
@@ -2290,11 +2302,12 @@ public class HomeActivity extends Activity {
      * 变了（或者是“关于”页：显示可用内存）才重搭。多核机型的主页闲下来时会把分类列表和各子页面先搭好（prebuild），
      * 所以点进任何一页都只是“换一棵树 + 画一次”。
      */
-    private final View[] settingsViews = new View[CATS.length + 1];
-    private final String[] settingsSigs = new String[CATS.length + 1];
+    private final View[] settingsViews = new View[CAT_DISPLAY_FONTS + 2];
+    private final String[] settingsSigs = new String[settingsViews.length];
 
     private View settingsView(int t) {
         String sig = settingsSig();
+        if (t == CAT_DISPLAY && HostLink.isKobo()) sig += "|" + AppFont.user(this);
         if (t != CAT_ABOUT && settingsViews[t + 1] != null && sig.equals(settingsSigs[t + 1])) return settingsViews[t + 1];
         int keep = tab;
         tab = t;
@@ -2379,7 +2392,10 @@ public class HomeActivity extends Activity {
             blocksReturn = -1;
             tab = -1;
             showBlocks(back);
-        } else if (tab >= 0) { tab = -1; showSettings(); } else showHome();
+        } else if (tab >= 0) {
+            tab = tab == CAT_DISPLAY_ADV || tab == CAT_DISPLAY_FONTS ? CAT_DISPLAY : -1;
+            showSettings();
+        } else showHome();
         changed();
     }
 
@@ -2391,7 +2407,9 @@ public class HomeActivity extends Activity {
         bar.addView(Icons.bar(this, Icons.Kind.BACK, 30, new View.OnClickListener() {
             @Override public void onClick(View v) { settingsBack(); }
         }));
-        TextView t = text(tab < 0 ? "设置" : CATS[tab], 24, true);
+        String title = tab < 0 ? "设置" : CATS[Math.min(tab, CATS.length - 1)];
+        if (tab >= CAT_DISPLAY_ADV || (tab == CAT_DISPLAY && HostLink.isKobo())) title = catName(tab);
+        TextView t = text(title, 24, true);
         t.setPadding(dp(8), 0, 0, 0);
         bar.addView(t, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         if (tab < 0) bar.addView(Icons.bar(this, Icons.Kind.MORE, 28, new View.OnClickListener() {
@@ -2448,6 +2466,8 @@ public class HomeActivity extends Activity {
                 if (i == 0) {
                     boolean bt0 = BluetoothActivity.supported();
                     category(list, i, bt0 ? CATS[i] : "Wi-Fi", bt0 ? CAT_HINT[i] : "联网、已保存的网络、DNS");
+                } else if (i == CAT_DISPLAY && HostLink.isKobo()) {
+                    category(list, i, catName(i), "刷新 · 字体 · 残影");
                 } else category(list, i, CATS[i], CAT_HINT[i]);
             }
             break;
@@ -2459,7 +2479,15 @@ public class HomeActivity extends Activity {
             });
             hostChoice(list, host, "DNS", "自动用 Wi-Fi 给的 DNS；也可以固定成阿里/腾讯/Google。改完立即生效，下次开机沿用。", "DNS_MODE", DNS_L, DNS_V, "auto");
             break;
-        case 1:
+        case CAT_DISPLAY:
+            if (HostLink.isKobo()) {
+                LinearLayout display = new BlocksSettings(this).displayContent(
+                    new Runnable() { @Override public void run() { openDisplayDetail(CAT_DISPLAY_ADV); } },
+                    new Runnable() { @Override public void run() { openDisplayDetail(CAT_DISPLAY_FONTS); } });
+                display.setPadding(0, 0, 0, 0);
+                list.addView(display);
+                break;
+            }
             section(list, "字体");
             action(list, "系统字体", "当前：" + prefs.getString("system_font_name", "系统默认") + "。桌面、设置、阅读器一起换。", "选择", new View.OnClickListener() {
                 @Override public void onClick(View v) { fontDialog(); }
@@ -2506,6 +2534,17 @@ public class HomeActivity extends Activity {
             hostChoice(list, host, "屏幕反色", "白字黑底，夜间阅读用。", "KFB_INVERT", ONOFF_L, ONOFF_V, "0");
             hostChoice(list, host, "浅色过滤", Panel.LIGHTF_DESC, "KFB_LIGHTF", Panel.LIGHTF_L, Panel.LIGHTF_V, "0");
             hostChoice(list, host, "深色加深", Panel.DARKEN_DESC, "KFB_DARKEN", ONOFF_L, ONOFF_V, "0");
+            break;
+        case CAT_DISPLAY_ADV:
+        case CAT_DISPLAY_FONTS:
+            BlocksSettings display = new BlocksSettings(this);
+            LinearLayout detail = tab == CAT_DISPLAY_ADV ? display.displayAdvContent() : display.fontManagement();
+            detail.setPadding(0, 0, 0, 0);
+            list.addView(detail);
+            if (tab == CAT_DISPLAY_FONTS) {
+                section(list, "桌面与设置");
+                localChoice(list, "文字与图标大小", "只调整桌面和设置页的大小。", "size", SIZES, 0, 1);
+            }
             break;
         case 2:
             section(list, "导航");
@@ -2741,6 +2780,12 @@ public class HomeActivity extends Activity {
                 });
             }
         }
+    }
+
+    private void openDisplayDetail(int detail) {
+        tab = detail;
+        showSettings();
+        changed();
     }
 
     /** 分类列表里的一行：图标、名称、一句说明、右边一个 ›；整行可点。 */

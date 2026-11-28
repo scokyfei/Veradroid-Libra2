@@ -76,6 +76,12 @@ final class BlocksSettings {
 
     BlocksSettings(BlocksHome home) { h = home; a = home.a; prefs = home.prefs; }
 
+    BlocksSettings(HomeActivity activity) {
+        h = null;
+        a = activity;
+        prefs = Store.prefs(a, "home");
+    }
+
     private int dp(int v) { return Ui.dp(a, v); }
 
     static final String[] CAT_EN = { "Wi-Fi & Bluetooth", "Display & refresh", "Gestures", "Apps & home", "Transfer", "Device & manage", "About" };
@@ -89,8 +95,11 @@ final class BlocksSettings {
         Map<String, String> st = HostLink.kv(HostLink.CTL + "status");
         String cfg = new java.util.TreeMap<String, String>(HostLink.kv(HostLink.KFB + "settings")).toString();
         switch (key) {
-        case BlocksHome.S_DISPLAY: return cfg + AppFont.user(a) + st.get("light") + st.get("warmth") + st.get("lightmax") + st.get("haslight") + st.get("haswarmth");
+        case BlocksHome.S_DISPLAY:
+            return cfg + "|" + AppFont.user(a) + "|" + prefs.getString("system_font_name", "")
+                + (HostLink.isKobo() ? "" : "|" + st.get("light") + st.get("warmth") + st.get("lightmax") + st.get("haslight") + st.get("haswarmth"));
         case BlocksHome.S_DISPLAY_ADV: return cfg + "|" + prefs.getBoolean("flashui", false) + "|" + prefs.getString("system_font_name", "") + "|" + prefs.getBoolean("system_font_all", true);
+        case BlocksHome.S_FONT_MANAGEMENT: return String.valueOf(prefs.getBoolean("system_font_all", true));
         case BlocksHome.S_CONTROLS: return cfg;
         case BlocksHome.S_POWER: return cfg + st.get("sleep") + prefs.getBoolean("clock12", false) + "|" + prefs.getInt(Cleaner.LIMIT_KEY, Cleaner.defaultLimit()) + "|" + java.util.Calendar.getInstance().get(java.util.Calendar.DAY_OF_YEAR);
         case BlocksHome.S_STORAGE: return cfg + "|" + st.get("wifi") + "|" + st.get("lanip") + "|" + st.get("ssh") + "|" + st.get("usbmtp") + "|" + st.get("usbconn") + "|" + st.get("extpwr") + "|" + st.get("charging") + "|" + Transfer.get(a).running() + "|" + prefs.getInt("xfer_idle", 30) + "|" + AdbWifi.on() + "|" + BlocksHome.storageUsed();
@@ -110,6 +119,7 @@ final class BlocksSettings {
         switch (key) {
         case BlocksHome.S_DISPLAY: return display();
         case BlocksHome.S_DISPLAY_ADV: return displayAdv();
+        case BlocksHome.S_FONT_MANAGEMENT: return shell("Fonts", "字体管理", fontManagement());
         case BlocksHome.S_CONTROLS: return controls();
         case BlocksHome.S_POWER: return power();
         case BlocksHome.S_STORAGE: return storage();
@@ -181,9 +191,76 @@ final class BlocksSettings {
     // ------------------------------------------------------------------ 1. 显示与阅读画质
 
     private View display() {
+        LinearLayout c = displayContent(
+            new Runnable() { @Override public void run() { h.push(BlocksHome.S_DISPLAY_ADV); } },
+            new Runnable() { @Override public void run() { h.push(BlocksHome.S_FONT_MANAGEMENT); } });
+        return shell("System / display", HostLink.isKobo() ? "显示与阅读" : "显示与阅读画质", c);
+    }
+
+    LinearLayout displayContent(final Runnable openAdvanced, final Runnable openFonts) {
         LinearLayout c = content();
-        final Map<String, String> st = HostLink.kv(HostLink.CTL + "status");
         final Map<String, String> cfg = HostLink.kv(HostLink.KFB + "settings");
+        boolean kobo = HostLink.isKobo();
+        if (!kobo) addFrontlight(c);
+        LinearLayout g = group(c, "刷新与画质");
+        int sm = Math.max(0, Math.min(3, HostLink.num(cfg, "KFB_SMOOTH", 0)));
+        LinearLayout smRow = new LinearLayout(a);
+        smRow.setOrientation(LinearLayout.VERTICAL);
+        smRow.setPadding(dp(12), dp(8), dp(10), dp(10));
+        smRow.addView(Ui.text(a, "刷新档位", 17, true));
+        smRow.addView(Blocks.cap(a, "Refresh profile"));
+        if (!kobo) {
+            TextView smHint = Ui.text(a, "流畅：先快刷再补灰度 · 均衡：一次刷完 · 画质：最干净（跟随 = 用高级显示设置）", 12, false);
+            smHint.setPadding(0, dp(2), 0, dp(6));
+            smRow.addView(smHint);
+        }
+        final String[] modes = kobo ? new String[] { "1", "2", "3", "0" } : new String[] { "0", "1", "2", "3" };
+        String[] labels = kobo ? new String[] { "流畅", "均衡", "画质", "自定义" } : SMOOTH_L;
+        smRow.addView(new Blocks.SegBar(a, labels, idx(modes, String.valueOf(sm), 0), new Blocks.SegBar.Listener() {
+            @Override public void onPick(int i) { host("KFB_SMOOTH=" + modes[i]); } }), Blocks.match());
+        add(g, smRow);
+        add(g, Blocks.row(a, kobo ? "全刷间隔" : "全刷周期", "Full refresh period", new Blocks.Stepper(a,
+            kobo ? new String[] { "不按页数", "每页", "每 3 页", "每 6 页", "每 8 页", "每 10 页", "每 20 页" } : FLASH_L,
+            idx(FLASH_V, cfg.get("KFB_FLASH"), 3), new Blocks.Stepper.Listener() {
+                @Override public void onStep(int i) { host("KFB_FLASH=" + FLASH_V[i]); } })));
+        if (!kobo) addContrast(g, cfg);
+        add(g, Blocks.row(a, kobo ? "夜间反色" : "反色", "Invert", toggle("1".equals(cfg.get("KFB_INVERT")), new Icons.Toggle.Listener() {
+            @Override public void onToggle(boolean on) { host("KFB_INVERT=" + (on ? 1 : 0)); } })));
+        if (!kobo) {
+            int am = HostLink.num(cfg, "KFB_ANIM_MODE", 0);
+            final int animLast = am > 0 ? am : 1;
+            add(g, Blocks.row(a, "翻页动画", "Reading page turns only", toggle(am > 0, new Icons.Toggle.Listener() {
+                @Override public void onToggle(boolean on) { host("KFB_ANIM_MODE=" + (on ? animLast : 0)); } })));
+            add(g, Blocks.row(a, "立即整屏刷新", "Clear ghosting", Blocks.button(a, "刷新", false, new View.OnClickListener() {
+                @Override public void onClick(View v) { HostLink.cmd("clear"); } })));
+        }
+        LinearLayout fg = group(c, kobo ? "文字与字体" : "文字与插图");
+        if (kobo) addSystemFont(fg);
+        float fs = AppFont.user(a);
+        int fi = 0;
+        for (int i = 0; i < FONT_S.length; i++) if (Math.abs(FONT_S[i] - fs) < Math.abs(FONT_S[fi] - fs)) fi = i;
+        add(fg, Blocks.row(a, kobo ? "默认应用字号" : "应用字号", "App font size", new Blocks.Stepper(a, FONT_L, fi, new Blocks.Stepper.Listener() {
+            @Override public void onStep(int i) { AppFont.setUser(a, FONT_S[i]); } })));
+        if (kobo) {
+            add(fg, Blocks.row(a, "文字笔锋加黑", "Glyph edge darkening", new Blocks.Stepper(a, FONTGAMMA_L, idx(FONTGAMMA_V, cfg.get("KFB_FONT_GAMMA"), 2), new Blocks.Stepper.Listener() {
+                @Override public void onStep(int i) { host("KFB_FONT_GAMMA=" + FONTGAMMA_V[i]); } })));
+            c.addView(Blocks.navRow(a, "高级刷新", "局部刷新 · 图片灰度 · 抖动 · 翻页动画", new View.OnClickListener() {
+                @Override public void onClick(View v) { openAdvanced.run(); } }), Blocks.gap(a, 14));
+            c.addView(Blocks.navRow(a, "字体管理", "导入 · 下载 · 管理字体", new View.OnClickListener() {
+                @Override public void onClick(View v) { openFonts.run(); } }));
+            c.addView(Blocks.navRow(a, "按应用设置", "单独设置刷新 · 对比度 · 字号", new View.OnClickListener() {
+                @Override public void onClick(View v) { appDisplayPicker(); } }));
+        } else {
+            add(fg, Blocks.navRow(a, "应用优化", "单独给某个应用设刷新、全刷、对比度、字号、保持后台", new View.OnClickListener() {
+                @Override public void onClick(View v) { appDisplayPicker(); } }));
+            c.addView(Blocks.navRow(a, "高级显示设置", "夜间波形 · 残影控制 · 局部刷新 · 浅色过滤 · 系统字体", new View.OnClickListener() {
+                @Override public void onClick(View v) { openAdvanced.run(); } }), Blocks.gap(a, 14));
+        }
+        return c;
+    }
+
+    private void addFrontlight(LinearLayout c) {
+        final Map<String, String> st = HostLink.kv(HostLink.CTL + "status");
         int max = HostLink.num(st, "lightmax", 24);
         if (HostLink.num(st, "haslight", 1) == 1) {
             LinearLayout g = group(c, "屏幕光");
@@ -200,55 +277,25 @@ final class BlocksSettings {
                 add(g, wideRow("暖光", "Warm light", warm));
             }
         }
-        LinearLayout g = group(c, "刷新与画质");
-        int sm = Math.max(0, Math.min(3, HostLink.num(cfg, "KFB_SMOOTH", 0)));
-        LinearLayout smRow = new LinearLayout(a);
-        smRow.setOrientation(LinearLayout.VERTICAL);
-        smRow.setPadding(dp(12), dp(8), dp(10), dp(10));
-        smRow.addView(Ui.text(a, "刷新档位", 17, true));
-        smRow.addView(Blocks.cap(a, "Refresh profile"));
-        TextView smHint = Ui.text(a, "流畅：先快刷再补灰度 · 均衡：一次刷完 · 画质：最干净（跟随 = 用高级显示设置）", 12, false);
-        smHint.setPadding(0, dp(2), 0, dp(6));
-        smRow.addView(smHint);
-        smRow.addView(new Blocks.SegBar(a, SMOOTH_L, sm, new Blocks.SegBar.Listener() { @Override public void onPick(int i) { host("KFB_SMOOTH=" + i); } }), Blocks.match());
-        add(g, smRow);
-        add(g, Blocks.row(a, "全刷周期", "Full refresh period", new Blocks.Stepper(a, FLASH_L, idx(FLASH_V, cfg.get("KFB_FLASH"), 3), new Blocks.Stepper.Listener() {
-            @Override public void onStep(int i) { host("KFB_FLASH=" + FLASH_V[i]); } })));
+    }
+
+    private void addContrast(LinearLayout g, Map<String, String> cfg) {
         add(g, Blocks.row(a, "对比度", "Contrast", new Blocks.Stepper(a, CONTRAST_L, idx(CONTRAST_V, cfg.get("KFB_CONTRAST"), 1), new Blocks.Stepper.Listener() {
             @Override public void onStep(int i) { host("KFB_CONTRAST=" + CONTRAST_V[i]); } })));
-        add(g, Blocks.row(a, "反色", "Invert", toggle("1".equals(cfg.get("KFB_INVERT")), new Icons.Toggle.Listener() {
-            @Override public void onToggle(boolean on) { host("KFB_INVERT=" + (on ? 1 : 0)); } })));
-        int am = HostLink.num(cfg, "KFB_ANIM_MODE", 0);
-        final int[] animLast = { am > 0 ? am : 1 };
-        add(g, Blocks.row(a, "翻页动画", "Reading page turns only", toggle(am > 0, new Icons.Toggle.Listener() {
-            @Override public void onToggle(boolean on) { host("KFB_ANIM_MODE=" + (on ? animLast[0] : 0)); } })));
-        add(g, Blocks.row(a, "立即整屏刷新", "Clear ghosting", Blocks.button(a, "刷新", false, new View.OnClickListener() {
-            @Override public void onClick(View v) { HostLink.cmd("clear"); } })));
-        LinearLayout fg = group(c, "文字与插图");
-        if (HostLink.isKobo()) {
-            add(fg, Blocks.row(a, "文字笔锋加黑", "E-Ink glyph-edge Gamma (images untouched)", new Blocks.Stepper(a, FONTGAMMA_L, idx(FONTGAMMA_V, cfg.get("KFB_FONT_GAMMA"), 2), new Blocks.Stepper.Listener() {
-                @Override public void onStep(int i) { host("KFB_FONT_GAMMA=" + FONTGAMMA_V[i]); } })));
-            add(fg, Blocks.row(a, "插图智能抖动", "Bayer dither for grayscale images only (text untouched)", toggle(!"0".equals(cfg.get("KFB_IMG_DITHER")), new Icons.Toggle.Listener() {
-                @Override public void onToggle(boolean on) { host("KFB_IMG_DITHER=" + (on ? 1 : 0)); } })));
-        }
-        float fs = AppFont.user(a);
-        int fi = 0;
-        for (int i = 0; i < FONT_S.length; i++) if (Math.abs(FONT_S[i] - fs) < Math.abs(FONT_S[fi] - fs)) fi = i;
-        add(fg, Blocks.row(a, "应用字号", "App font size", new Blocks.Stepper(a, FONT_L, fi, new Blocks.Stepper.Listener() {
-            @Override public void onStep(int i) { AppFont.setUser(a, FONT_S[i]); } })));
-        add(fg, Blocks.navRow(a, "应用优化", "单独给某个应用设刷新、全刷、对比度、字号、保持后台", new View.OnClickListener() {
-            @Override public void onClick(View v) { appDisplayPicker(); } }));
-        c.addView(Blocks.navRow(a, "高级显示设置", "夜间波形 · 残影控制 · 局部刷新 · 浅色过滤 · 系统字体", new View.OnClickListener() {
-            @Override public void onClick(View v) { h.push(BlocksHome.S_DISPLAY_ADV); } }), Blocks.gap(a, 14));
-        return shell("System / display", "显示与阅读画质", c);
     }
 
     // ------------------------------------------------------------------ 1b. 高级显示设置
 
     private View displayAdv() {
+        LinearLayout c = displayAdvContent();
+        return shell("Display / advanced", HostLink.isKobo() ? "高级刷新" : "高级显示设置", c);
+    }
+
+    LinearLayout displayAdvContent() {
         LinearLayout c = content();
         final Map<String, String> cfg = HostLink.kv(HostLink.KFB + "settings");
-        if (HostLink.isKobo()) {
+        final boolean kobo = HostLink.isKobo();
+        if (kobo) {
             LinearLayout ng = group(c, "夜间与残影");
             add(ng, Blocks.row(a, "夜间原生波形", "Eclipse GLKW16 / GCK16", toggle(!"0".equals(cfg.get("KFB_ECLIPSE")), new Icons.Toggle.Listener() {
                 @Override public void onToggle(boolean on) { host("KFB_ECLIPSE=" + (on ? 1 : 0)); } })));
@@ -266,7 +313,8 @@ final class BlocksSettings {
         LinearLayout wf = group(c, "画面与波形细节");
         int smNow = HostLink.num(cfg, "KFB_SMOOTH", 0);
         if (smNow > 0) {
-            TextView smn = Ui.text(a, "提示：当前「刷新档位」处于预设模式（非“跟随”），局部刷新方式与整页阈值由档位接管；如需单独微调，请先到上一页将刷新档位设为“跟随”。", 12, false);
+            String custom = kobo ? "自定义" : "跟随";
+            TextView smn = Ui.text(a, "当前由刷新档位决定局部刷新方式和整页阈值。要单独调整，请先将刷新档位设为「" + custom + "」。", 12, false);
             smn.setPadding(dp(12), dp(8), dp(12), dp(8));
             add(wf, smn);
         }
@@ -280,8 +328,10 @@ final class BlocksSettings {
             @Override public void onStep(int i) { host("KFB_REAGL_MIN=" + REAGL_V[i]); } })));
         add(wf, Blocks.row(a, "滑动刷新合并", "Frame settle coalescing", new Blocks.Stepper(a, SETTLE_L, idx(SETTLE_V, cfg.get("KFB_SETTLE"), 1), new Blocks.Stepper.Listener() {
             @Override public void onStep(int i) { host("KFB_SETTLE=" + SETTLE_V[i]); } })));
-        add(wf, Blocks.row(a, "翻页动画方向", "Page-turn wipe direction (reading only)", new Blocks.Stepper(a, ANIMDIR_L, idx(ANIMDIR_V, cfg.get("KFB_ANIM_MODE"), 0), new Blocks.Stepper.Listener() {
-            @Override public void onStep(int i) { host("KFB_ANIM_MODE=" + ANIMDIR_V[i]); } })));
+        String[] animLabels = kobo ? new String[] { "关", "跟随手势", "左滑", "右滑", "上滑", "下滑" } : ANIMDIR_L;
+        final String[] animValues = kobo ? new String[] { "0", "1", "2", "3", "4", "5" } : ANIMDIR_V;
+        add(wf, Blocks.row(a, kobo ? "翻页动画" : "翻页动画方向", "Reading page turns only", new Blocks.Stepper(a, animLabels, idx(animValues, cfg.get("KFB_ANIM_MODE"), 0), new Blocks.Stepper.Listener() {
+            @Override public void onStep(int i) { host("KFB_ANIM_MODE=" + animValues[i]); } })));
         add(wf, Blocks.row(a, "翻页动画速度", "Page-turn wipe steps", new Blocks.Stepper(a, ANIMSTEP_L, idx(ANIMSTEP_V, cfg.get("KFB_ANIM_STEPS"), 2), new Blocks.Stepper.Listener() {
             @Override public void onStep(int i) { host("KFB_ANIM_STEPS=" + ANIMSTEP_V[i]); } })));
         add(wf, Blocks.row(a, "全局灰度抖动", "Global dithering", new Blocks.Stepper(a, DITHER_L, idx(DITHER_V, cfg.get("KFB_DITHER"), 0), new Blocks.Stepper.Listener() {
@@ -290,23 +340,41 @@ final class BlocksSettings {
             @Override public void onStep(int i) { host("KFB_LIGHTF=" + Panel.LIGHTF_V[i]); } })));
         add(wf, Blocks.row(a, "深色加深", "Darken light text", toggle("1".equals(cfg.get("KFB_DARKEN")), new Icons.Toggle.Listener() {
             @Override public void onToggle(boolean on) { host("KFB_DARKEN=" + (on ? 1 : 0)); } })));
-        LinearLayout sf = group(c, "文字渲染与系统字体");
-        if (HostLink.isKobo()) {
-            add(sf, Blocks.row(a, "全局 NEON 文字加速", "NEON text engine", toggle(!"0".equals(cfg.get("KFB_SKIA_OPT")), new Icons.Toggle.Listener() {
+        if (kobo) {
+            addContrast(wf, cfg);
+            add(wf, Blocks.row(a, "插图智能抖动", "Dither grayscale illustrations", toggle(!"0".equals(cfg.get("KFB_IMG_DITHER")), new Icons.Toggle.Listener() {
+                @Override public void onToggle(boolean on) { host("KFB_IMG_DITHER=" + (on ? 1 : 0)); } })));
+            add(wf, Blocks.row(a, "全局 NEON 文字加速", "NEON text engine", toggle(!"0".equals(cfg.get("KFB_SKIA_OPT")), new Icons.Toggle.Listener() {
                 @Override public void onToggle(boolean on) { host("KFB_SKIA_OPT=" + (on ? 1 : 0)); } })));
+        } else {
+            LinearLayout sf = group(c, "文字渲染与系统字体");
+            addSystemFont(sf);
+            addFontManagement(sf);
         }
-        add(sf, Blocks.navRow(a, "系统字体", "当前：" + prefs.getString("system_font_name", "系统默认") + "（桌面、设置、阅读器一起换）", new View.OnClickListener() {
+        return c;
+    }
+
+    private void addSystemFont(LinearLayout group) {
+        add(group, Blocks.navRow(a, "系统字体", "当前：" + prefs.getString("system_font_name", "系统默认"), new View.OnClickListener() {
             @Override public void onClick(View v) { a.fontDialog(); } }));
-        add(sf, Blocks.row(a, "应用到所有应用", "Apply to all apps", toggle(prefs.getBoolean("system_font_all", true), new Icons.Toggle.Listener() {
+    }
+
+    LinearLayout fontManagement() {
+        LinearLayout c = content();
+        addFontManagement(group(c, "字体来源与范围"));
+        return c;
+    }
+
+    private void addFontManagement(LinearLayout group) {
+        add(group, Blocks.navRow(a, "字体商店", "下载或管理字体", new View.OnClickListener() {
+            @Override public void onClick(View v) { FontStoreActivity.open(a); } }));
+        add(group, Blocks.navRow(a, "导入字体", "通过 USB 或网页上传 .ttf / .otf 到 Fonts 目录", new View.OnClickListener() {
+            @Override public void onClick(View v) { a.startActivity(new Intent(a, TransferActivity.class)); } }));
+        add(group, Blocks.row(a, "系统字体应用到所有应用", "Apply to all apps", toggle(prefs.getBoolean("system_font_all", true), new Icons.Toggle.Listener() {
             @Override public void onToggle(boolean on) {
                 prefs.edit().putBoolean("system_font_all", on).commit();
                 a.systemFontAll(on ? prefs.getString("system_font_path", null) : null);
             } })));
-        add(sf, Blocks.navRow(a, "字体商店", "下载或管理共享字体", new View.OnClickListener() {
-            @Override public void onClick(View v) { FontStoreActivity.open(a); } }));
-        add(sf, Blocks.navRow(a, "导入字体", "通过 USB 或网页上传 .ttf / .otf 到 Fonts 目录", new View.OnClickListener() {
-            @Override public void onClick(View v) { a.startActivity(new Intent(a, TransferActivity.class)); } }));
-        return shell("Display / advanced", "高级显示设置", c);
     }
 
     // ------------------------------------------------------------------ 2. 按键与手势操控
@@ -584,7 +652,7 @@ final class BlocksSettings {
             }
             names[i + off] = n;
         }
-        new VeraDialog.Builder(a).title("优化哪个应用").items(names, new VeraDialog.OnPick() {
+        new VeraDialog.Builder(a).title(HostLink.isKobo() ? "按应用设置" : "优化哪个应用").items(names, new VeraDialog.OnPick() {
             @Override public void onPick(int w) {
                 if (off > 0 && w == 0) {
                     new VeraDialog.Builder(a).title("全部恢复默认").message("单独设置过的应用都回到内置推荐 / 全局设置（字号的单独设置不变）。")

@@ -33,6 +33,7 @@ import java.util.Map;
 final class BlocksHome {
     static final int HOME = 0, FILES = 1, APPS = 2, ME = 3;
     static final int S_DISPLAY = 10, S_POWER = 11, S_STORAGE = 12, S_ABOUT = 13, S_CARDS = 14, S_LIBRARY = 15, S_CONTROLS = 16, S_UI = 17, S_DISPLAY_ADV = 18;
+    static final int S_FONT_MANAGEMENT = 19;
     /** 经典设置的各类做成的方块设置页：S_CATS = 分类列表（全部设置），S_CATS + 1 + t = 第 t 类。只在点进去时搭，回到标签页时拆掉。 */
     static final int S_CATS = 30;
     static int catKey(int t) { return S_CATS + 1 + Math.max(-1, Math.min(HomeActivity.CAT_COUNT - 1, t)); }
@@ -117,7 +118,9 @@ final class BlocksHome {
         if (cur >= 10 && cur != key) trail.add(cur); else if (cur < 10) { trail.clear(); backTo = cur < 0 ? ME : cur; }
         go(key);
     }
-    void openCat(int t) { push(catKey(t)); }
+    void openCat(int t) {
+        push(t == HomeActivity.CAT_DISPLAY && HostLink.isKobo() ? S_DISPLAY : catKey(t));
+    }
 
     void go(int key) { Blocks.swipe(a, order(key) >= order(cur) ? Blocks.DIR_LEFT : Blocks.DIR_RIGHT, Blocks.KIND_PAGE); show(key); a.changed(); }
     int current() { return cur < 0 ? HOME : cur; }
@@ -1439,7 +1442,8 @@ final class BlocksHome {
         int lp4 = dp(4) + Blocks.stroke(a);
         list.setPadding(lp4, lp4, lp4 + Blocks.shade(a), lp4 + Blocks.shade(a));
         String[][] rows = {
-            { "显示与阅读画质", "前光 · 刷新档位 · 文字笔锋 · 夜间与残影" },
+            HostLink.isKobo() ? new String[] { "显示与阅读", "刷新 · 字体 · 残影" }
+                : new String[] { "显示与阅读画质", "前光 · 刷新档位 · 文字笔锋 · 夜间与残影" },
             { "按键与手势操控", "实体翻页键 · 边缘滑调光 · 旋转 · 全局手势" },
             { "电源与省电", "休眠息灯 · 静止限频 · 屏保锁屏 · 时间" },
             { "网络与传书存储", HostLink.isKobo() ? (BluetoothActivity.supported() ? "Wi-Fi · 蓝牙 · USB MTP · 网页传书 · 存储" : "Wi-Fi · USB MTP · 网页传书 · 存储") : (BluetoothActivity.supported() ? "Wi-Fi · 蓝牙 · 网页传书 · 存储空间" : "Wi-Fi · 网页传书 · 存储空间") },
