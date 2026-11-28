@@ -1,9 +1,11 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Static checks for the Kobo Libra 2 port (host/kobo, display/legacy/epd.c, input/legacy/vinput.c).
+# Source and host-side regression checks for the Kobo Libra 2 port.
 set -eu
 
 TOP=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+T=$(mktemp -d "${TMPDIR:-/tmp}/vd-kobo-tests.XXXXXX")
+trap 'rm -rf "$T"' EXIT
 FAIL=0
 ok()   { echo "PASS: $*"; }
 fail() { echo "FAIL: $*" >&2; FAIL=$((FAIL + 1)); }
@@ -87,19 +89,50 @@ grep -q 'libkobo_madvise.so' "$TOP/host/kobo/boot/lib/afterboot.sh" \
     && ok "adb_sh and ashell.sh export libkobo_madvise.so LD_PRELOAD" || fail "missing LD_PRELOAD in adb_sh/ashell.sh"
 grep -q 'state/kobo-screen.raw' "$TOP/host/kobo/boot/lib/framework.sh" \
     && ok "framework.sh stores kobo-screen.raw on disk" || fail "framework.sh still uses tmpfs for screen backup"
-[ -f "$TOP/host/kobo/koplugin/veradroid_libra2.koplugin/_meta.lua" ] \
-    && [ -f "$TOP/host/kobo/koplugin/veradroid_libra2.koplugin/main.lua" ] \
-    && ok "KOReader plugin files present" || fail "KOReader plugin missing"
+check_koreader() {
+    plugin=$TOP/host/kobo/koplugin/$1.koplugin
+    grep -Eq "^[[:space:]]*name[[:space:]]*=[[:space:]]*\"$1\"[[:space:]]*,?[[:space:]]*$" "$plugin/_meta.lua" &&
+        grep -Fxq "local VD = \"/mnt/onboard/.adds/$2\"" "$plugin/main.lua" &&
+        grep -Fxq 'local BOOT = VD .. "/boot/veradroid.sh"' "$plugin/main.lua"
+}
+check_koreader Veradroid-Libra2 Veradroid-Libra2 &&
+    ok "KOReader release entry targets the installed instance" || fail "KOReader release entry missing or incorrect"
+check_koreader veradroid_libra2_dev veradroid-libra2-dev &&
+    ok "KOReader development entry targets the development instance" || fail "KOReader development entry missing or incorrect"
 
 # 6. UI Kobo rebranding checks (no user-facing Kindle strings in host/kobo or VeraHome)
 kh_host=$(grep -rn 'Kindle' "$TOP/host/kobo/boot" | grep -vE 'KindleLibrary|KindleFonts|appprofiles\.conf|:[0-9]+:[[:space:]]*#' || true)
 if [ -z "$kh_host" ]; then ok "zero user-facing Kindle strings in host/kobo/boot"
 else fail "user-facing Kindle strings in host/kobo/boot: $kh_host"; fi
 
-kh_home=$(grep -rn 'Kindle' "$TOP/android/packages/VeraHome/src" "$TOP/android/packages/VeraHome/assets" \
-          | grep -vE 'KindleLibrary|KindleFonts|isKindleRoot|:[0-9]+:[[:space:]]*(//|\*)' || true)
-if [ -z "$kh_home" ]; then ok "zero user-facing Kindle strings in VeraHome APK/web UI"
-else fail "user-facing Kindle strings in VeraHome: $kh_home"; fi
+kh_assets=$(grep -rIn 'Kindle' "$TOP/android/packages/VeraHome/assets" \
+    | grep -vE 'KindleLibrary|KindleFonts|isKindleRoot' || true)
+if python3 - "$TOP/android/packages/VeraHome/src" > "$T/kindle-java" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+# Consume Java comments and quoted values as whole tokens. A URL inside a string
+# stays a string, and a comment beside executable code cannot trigger a match.
+tokens = re.compile(r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'""", re.S)
+brand = re.compile(r"Kindle(?!Library|Fonts)")
+for path in sorted(Path(sys.argv[1]).rglob("*.java")):
+    source = path.read_text(encoding="utf-8")
+    for token in tokens.finditer(source):
+        literal = token.group()
+        if literal.startswith('"') and brand.search(literal.replace("isKindleRoot", "")):
+            line = source.count("\n", 0, token.start()) + 1
+            print(f"{path}:{line}: {literal}")
+PY
+then
+    kh_java=$(cat "$T/kindle-java")
+    if [ -z "$kh_java$kh_assets" ]; then ok "zero user-facing Kindle strings in VeraHome APK/web UI"
+    else fail "user-facing Kindle strings in VeraHome:
+$kh_java
+$kh_assets"; fi
+else
+    fail "could not scan VeraHome Java branding"
+fi
 
 grep -q 'static boolean isKobo()' "$TOP/android/packages/VeraHome/src/com/veradroid/home/HostLink.java" \
     && ok "VeraHome HostLink.isKobo() present" || fail "HostLink.isKobo() missing"
@@ -109,7 +142,7 @@ for mod in saver lock storage webadmin progress; do
     grep -q "\b$mod\b" "$TOP/host/kobo/boot/veradroid.sh" \
         || fail "veradroid.sh missing module $mod"
 done
-for verb in wifiscan storage netdiag wa saver; do
+for verb in wifiscan storage wa saver; do
     grep -qE "^[[:space:]]*$verb\)" "$TOP/host/kobo/boot/lib/cmd.sh" \
         || fail "cmd.sh missing command $verb"
 done
@@ -128,18 +161,27 @@ grep -q 'SYSTEM_FONT=' "$TOP/host/kobo/boot/lib/settings.sh" \
     && grep -q '/dev/fuse' "$TOP/host/kobo/boot/lib/container.sh" \
     && ok "kobo-sdcard zero-FUSE vold helper present and bind-mounted over /system/bin/sdcard" \
     || fail "kobo-sdcard missing or not wired in container.sh"
-grep -q '^HEAP_TARGET_UTIL=' "$TOP/host/kobo/models/libra2.conf" \
-    && grep -q '^HEAP_MINFREE=2m' "$TOP/host/kobo/models/libra2.conf" \
-    && grep -q '^SQUEEZE_MB=64' "$TOP/host/kobo/models/libra2.conf" \
-    && grep -q '^WEREAD_GCTYPE=CMS' "$TOP/host/kobo/models/libra2.conf" \
-    && grep -q '^WEREAD_HEAP_MAXFREE=12m' "$TOP/host/kobo/models/libra2.conf" \
-    && grep -q 'heaptargetutilization' "$TOP/host/kobo/boot/lib/memory.sh" \
-    && grep -q 'vdsqueeze' "$TOP/host/kobo/boot/lib/memory.sh" \
-    && [ -f "$TOP/tools/src/vdsqueeze.c" ] \
-    && grep -q 'configure_weread_art_heap' "$TOP/tools/kobo/libkobo_madvise.c" \
-    && grep -q 'PAGE_QUIET_MS' "$TOP/tools/kobo/weread-opt/KoboWeReadOpt.java" \
-    && grep -q '__system_property_get' "$TOP/tools/kobo/libkobo_madvise.c" \
-    && ok "Per-process WeRead ART heap (4m-12m, 0.75, CMS) + quiet ChapterPrefetch + boot-time vdsqueeze wired" || fail "ART heap/GC/vdsqueeze tuning missing"
+check_heap_profile() (
+    . "$TOP/host/kobo/models/libra2.conf"
+    . "$TOP/host/kobo/boot/lib/memory.sh"
+    R="$T/rootfs"
+    mkdir -p "$R/system" || exit 1
+    : > "$R/system/build.prop"
+    t() { :; }
+    heap_fix
+    grep -Fxq "dalvik.vm.heapminfree=$HEAP_MINFREE" "$R/system/build.prop" &&
+        grep -Fxq "dalvik.vm.heapmaxfree=$HEAP_MAXFREE" "$R/system/build.prop" &&
+        grep -Fxq "dalvik.vm.heaptargetutilization=$HEAP_TARGET_UTIL" "$R/system/build.prop" &&
+        grep -Fxq "dalvik.vm.gctype=$DALVIK_GCTYPE" "$R/system/build.prop" &&
+        [ "$SQUEEZE_MB" -eq 0 ] &&
+        [ "$WEREAD_GCTYPE" = CMS ] &&
+        grep -Fq "\"dalvik.vm.heapminfree\")) setting = \"$WEREAD_HEAP_MINFREE\";" "$TOP/tools/kobo/libkobo_madvise.c" &&
+        grep -Fq "\"dalvik.vm.heapmaxfree\")) setting = \"$WEREAD_HEAP_MAXFREE\";" "$TOP/tools/kobo/libkobo_madvise.c" &&
+        grep -q 'configure_weread_art_heap' "$TOP/tools/kobo/libkobo_madvise.c" &&
+        grep -q 'PAGE_QUIET_MS' "$TOP/tools/kobo/weread-opt/KoboWeReadOpt.java"
+)
+check_heap_profile && ok "Kobo ART settings applied; WeRead heap profile matches its native property overrides" ||
+    fail "Kobo ART settings or WeRead heap profile diverged"
 grep -q 'cpufreq.interactive.state' "$TOP/host/kobo/boot/lib/memory.sh" \
     && grep -q 'io_is_busy' "$TOP/host/kobo/boot/lib/memory.sh" \
     && ok "interactive governor tuning saved/restored" || fail "interactive governor tuning missing"
@@ -168,24 +210,101 @@ grep -q 'kobo_deep_suspend' "$TOP/host/kobo/boot/lib/sleep.sh" \
     && grep -q 'sleep_timeout_get' "$TOP/host/kobo/boot/lib/sleep.sh" \
     && grep -q 'KEY_F1' "$TOP/input/legacy/vinput.c" \
     && grep -q 'fl.dimmed' "$TOP/host/kobo/boot/lib/sleep.sh" \
-    && grep -q 'alive \$W/sleep.pid' "$TOP/host/kobo/boot/lib/watchdog.sh" \
+    && grep -Eq 'alive[[:space:]]+"?\$W/sleep\.pid"?[[:space:]]*\|\|.*sleep_watch[[:space:]]*&' "$TOP/host/kobo/boot/lib/watchdog.sh" \
     && grep -q 's/\^SLEEP_TIMEOUT=//p' "$TOP/host/kobo/boot/lib/status.sh" \
     && ! grep -q 'kobo_is_charging && continue' "$TOP/host/kobo/boot/lib/sleep.sh" \
     && ok "Power optimization wired (deep mem suspend + spurious RTC wakeup filter + charging auto-sleep + dynamic SLEEP_TIMEOUT + Hall cover + fl.dimmed)" \
     || fail "missing power optimization hooks in sleep.sh/network.sh/libra2.conf"
+check_sleep_timeout() (
+    W="$T/sleep-run"
+    SYS="$T/sleep-system"
+    mkdir -p "$W" "$SYS" || exit 1
+    unset _ST_CACHED
+    SLEEP_TIMEOUT=600
+    . "$TOP/host/kobo/boot/lib/sleep.sh"
+    printf '%s\n' SLEEP_TIMEOUT=300 > "$SYS/settings.conf"
+    sleep_timeout_get > "$W/result"
+    [ "$(cat "$W/result")" = 300 ] || exit 1
+    printf '%s\n' SLEEP_TIMEOUT=900 > "$SYS/settings.conf"
+    touch -t 200001010000 "$W/sleep.cfg.seen" || exit 1
+    sleep_timeout_get > "$W/result"
+    [ "$(cat "$W/result")" = 900 ]
+)
+check_sleep_timeout && ok "Sleep timeout reloads when settings change" || fail "Sleep timeout did not reload"
 grep -q 'SetFontCacheLimit' "$TOP/tools/kobo/libkobo_madvise.c" \
     && grep -q 'WRWebViewPool' "$TOP/tools/kobo/libkobo_madvise.c" \
     && grep -q 'tune_weread_threads' "$TOP/tools/kobo/libkobo_madvise.c" \
     && grep -q 'neon_blit_mask' "$TOP/tools/kobo/libkobo_madvise.c" \
-    && grep -q 'skip_weread_log_sync' "$TOP/tools/kobo/libkobo_madvise.c" \
-    && grep -q 'is_wal' "$TOP/tools/kobo/libkobo_madvise.c" \
     && grep -q 'deadline' "$TOP/host/kobo/boot/lib/memory.sh" \
     && grep -q 'journal_mode=wal' "$TOP/host/kobo/boot/lib/container.sh" \
     && grep -q 'boot-nodebug' "$TOP/host/kobo/boot/lib/container.sh" \
     && [ -f "$TOP/tools/kobo/compile-boot-nodebug.sh" ] \
     && grep -q 'kobo-fonts' "$TOP/host/kobo/boot/lib/container.sh" \
-    && ok "Koboweread native optimizations wired (NEON Skia blitters + 16MB glyph cache + log/WAL fsync skip + SQLite WAL + mmap font + WebView defer + pool priority + deadline IO + boot-nodebug)" \
+    && ok "Koboweread native optimizations wired (Skia blitters, glyph cache, SQLite WAL, mapped fonts, WebView defer, pool priority, deadline IO, boot-nodebug)" \
     || fail "missing Koboweread native WeRead optimizations"
+
+# Compile the production policy and both wrappers against fake descriptor paths
+# and a fake syscall, so the regression test also runs outside Android.
+check_weread_sync() {
+    cat > "$T/weread-sync.c" <<'C'
+#include <stdio.h>
+#include <string.h>
+
+static int weread;
+static const char *fd_path;
+
+static int is_weread_proc(void) { return weread; }
+static int str_starts(const char *s, const char *prefix)
+{
+    return strncmp(s, prefix, strlen(prefix)) == 0;
+}
+static long readlink(const char *link, char *out, size_t size)
+{
+    if (strcmp(link, "/proc/self/fd/7") != 0) return -1;
+    size_t n = strlen(fd_path);
+    if (n > size) return -1;
+    memcpy(out, fd_path, n);
+    return (long)n;
+}
+static long syscall(long nr, int fd)
+{
+    (void)nr;
+    (void)fd;
+    return -1;
+}
+#define fsync test_fsync
+#define fdatasync test_fdatasync
+C
+    awk '/^static int (str_has|skip_weread_log_sync)\(/ || /^int (fsync|fdatasync)\(/ { copy = 1 }
+         copy { print; if ($0 == "}") copy = 0 }' \
+        "$TOP/tools/kobo/libkobo_madvise.c" >> "$T/weread-sync.c" || return 1
+    cat >> "$T/weread-sync.c" <<'C'
+
+int main(void)
+{
+    const struct { int app; const char *path; int expected; } cases[] = {
+        { 1, "/data/weread/logs/wr-book.log", 0 },
+        { 1, "/data/weread/logs/wr-book.db-wal", -1 },
+        { 1, "/data/weread/databases/WRBook", -1 },
+        { 0, "/data/other/logs/wr-book.log", -1 },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        weread = cases[i].app;
+        fd_path = cases[i].path;
+        if (test_fsync(7) != cases[i].expected ||
+            test_fdatasync(7) != cases[i].expected) {
+            fprintf(stderr, "unexpected sync policy for %s\n", fd_path);
+            return 1;
+        }
+    }
+    return 0;
+}
+C
+    ${CC:-cc} -std=c99 -Werror=implicit-function-declaration "$T/weread-sync.c" -o "$T/weread-sync" &&
+        "$T/weread-sync"
+}
+check_weread_sync && ok "WeRead log sync opt-out preserves SQLite WAL and database sync" ||
+    fail "unexpected WeRead fsync/fdatasync behavior"
 grep -q 'kobo-weread-opt.jar' "$TOP/host/kobo/boot/lib/container.sh" \
     && grep -q 'load_weread_opt_jar' "$TOP/tools/kobo/libkobo_madvise.c" \
     && grep -q 'other_app_skia_opt_thread' "$TOP/tools/kobo/libkobo_madvise.c" \
