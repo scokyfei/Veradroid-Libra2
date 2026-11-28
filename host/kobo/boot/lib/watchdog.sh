@@ -286,20 +286,48 @@ host_oom_protect() {
 }
 
 watchdog() {
-    # PERF: 30s lightweight awake loop (zero-fork fast path for static reading; 60s while frozen).
+    # Poll every 10s while awake or running MTP, and every 60s otherwise.
+    # Run the main loop every 30s awake or 60s frozen.
     # Heavy housekeeping (log_cap, oom_protect, bgnice, st_auto_tick) runs on staggered 60s/120s cadences.
     # Mutual supervision: sleep_watch restarts watchdog if it dies, eliminating a separate wd_guard shell.
     last_st_bat=
     last_st_chg=
+    last_st_ext=
+    last_st_mtp=
+    last_st_usb=
     last_st_ip=
     last_bg_fg=
     last_ss=
     _wt=0
+    _wd_elapsed=0
     rm -f "$W/ss.pid" 2>/dev/null || true
     [ -f "$SYS/settings.conf" ] && touch -r "$SYS/settings.conf" "$W/settings.seen" 2>/dev/null || true
     while :; do
+        _wd_interval=10
+        if { [ -f "$W/saver_frozen" ] || [ -f "$W/frozen" ]; } &&
+            ! { type usb_mtp_running >/dev/null 2>&1 && usb_mtp_running; }; then
+            _wd_interval=60
+        fi
+        sleep "$_wd_interval"
+        _wd_elapsed=$((_wd_elapsed + _wd_interval))
+        type usb_mtp_tick >/dev/null 2>&1 && usb_mtp_tick
+        kobo_is_charging && cur_st_chg=1 || cur_st_chg=0
+        kobo_ext_power && cur_st_ext=1 || cur_st_ext=0
+        cur_st_mtp=0
+        cur_st_usb=0
+        if type usb_mtp_running >/dev/null 2>&1 && usb_mtp_running; then
+            cur_st_mtp=1
+            usb_mtp_active && cur_st_usb=1
+        fi
+        if [ "$cur_st_chg" != "$last_st_chg" ] || [ "$cur_st_ext" != "$last_st_ext" ] ||
+            [ "$cur_st_mtp" != "$last_st_mtp" ] || [ "$cur_st_usb" != "$last_st_usb" ]; then
+            last_st_chg=$cur_st_chg; last_st_ext=$cur_st_ext
+            last_st_mtp=$cur_st_mtp; last_st_usb=$cur_st_usb
+            type status_write >/dev/null 2>&1 && status_write 2>/dev/null || true
+        fi
         if [ -f "$W/saver_frozen" ] || [ -f "$W/frozen" ]; then sleep_for=60; else sleep_for=30; fi
-        sleep "$sleep_for"
+        [ "$_wd_elapsed" -ge "$sleep_for" ] || continue
+        _wd_elapsed=0
         _wt=$((_wt + 1))
         _log_size=$(stat -c %s "$LOG" 2>/dev/null)
         if [ "${_log_size:-0}" -gt 262144 ]; then
@@ -352,20 +380,18 @@ watchdog() {
                 fi
             fi
             cur_st_bat=$(kobo_battery 2>/dev/null)
-            kobo_is_charging && cur_st_chg=1 || cur_st_chg=0
             if [ $((_wt % 2)) -eq 0 ] || [ -z "$last_st_ip" ]; then
                 cur_st_ip=$(kobo_wifi_ip 2>/dev/null)
             else
                 cur_st_ip=$last_st_ip
             fi
-            type usb_mtp_active >/dev/null 2>&1 && usb_mtp_active && cur_st_usb=1 || cur_st_usb=0
             if type bt_is_on >/dev/null 2>&1 && bt_is_on; then
                 type bt_audio_sync >/dev/null 2>&1 && bt_audio_sync
             fi
             cur_st_bta=
             [ -r "$W/bt.audio.name" ] && read -r cur_st_bta < "$W/bt.audio.name" 2>/dev/null || true
-            if [ "$cur_st_bat" != "$last_st_bat" ] || [ "$cur_st_chg" != "$last_st_chg" ] || [ "$cur_st_ip" != "$last_st_ip" ] || [ "$cur_st_usb" != "${last_st_usb:-}" ] || [ "$cur_st_bta" != "${last_st_bta:-}" ]; then
-                last_st_bat=$cur_st_bat; last_st_chg=$cur_st_chg; last_st_ip=$cur_st_ip; last_st_usb=$cur_st_usb; last_st_bta=$cur_st_bta
+            if [ "$cur_st_bat" != "$last_st_bat" ] || [ "$cur_st_ip" != "$last_st_ip" ] || [ "$cur_st_bta" != "${last_st_bta:-}" ]; then
+                last_st_bat=$cur_st_bat; last_st_ip=$cur_st_ip; last_st_bta=$cur_st_bta
                 type status_write >/dev/null 2>&1 && status_write 2>/dev/null || true
             fi
             [ $((_wt % 2)) -eq 0 ] && bat_poke_tick

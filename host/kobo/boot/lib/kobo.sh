@@ -18,7 +18,7 @@ kobo_firmware() {
     awk -F, '{print $3}' /mnt/onboard/.kobo/version 2>/dev/null
 }
 
-# Battery capacity (0..100) and charging state (returns 0 if charging/external power).
+# Battery capacity (0..100) and power state.
 # Fast-path uses shell builtin read (zero forks) for mc13892_bat on Kobo Libra 2.
 kobo_battery() {
     if [ -r /sys/class/power_supply/mc13892_bat/capacity ] && read -r _kb_v < /sys/class/power_supply/mc13892_bat/capacity 2>/dev/null; then
@@ -31,16 +31,29 @@ kobo_battery() {
     echo 0
 }
 
-kobo_is_charging() {
-    if [ -r /sys/class/power_supply/mc13892_bat/status ] && read -r _kc_st < /sys/class/power_supply/mc13892_bat/status 2>/dev/null; then
-        case "$_kc_st" in Charging|Full) return 0 ;; esac
-    fi
-    for p in /sys/class/power_supply/acpwr/online /sys/class/power_supply/usbpwr/online; do
-        [ -r "$p" ] && read -r _kc_v < "$p" 2>/dev/null || continue
-        case "$_kc_v" in ''|*[!0-9]*) continue ;; esac
-        [ "$_kc_v" -gt 0 ] && return 0
+kobo_ext_power() {
+    local supply online
+    for supply in /sys/class/power_supply/acpwr/online /sys/class/power_supply/usbpwr/online; do
+        [ -r "$supply" ] && { read -r online < "$supply"; } 2>/dev/null || continue
+        case "$online" in ''|*[!0-9]*) continue ;; esac
+        [ "$online" -gt 0 ] && return 0
     done
+    kobo_charge_status
+}
+
+kobo_charge_status() {
+    local status
+    { IFS= read -r status < /sys/class/power_supply/mc13892_bat/status; } 2>/dev/null || return 1
+    case "$status" in Charging|Full) return 0 ;; esac
     return 1
+}
+
+kobo_is_charging() {
+    if [ -e /sys/class/power_supply/mc13892_bat/status ]; then
+        kobo_charge_status
+    else
+        kobo_ext_power
+    fi
 }
 
 # Frontlight brightness: 0..100 via /sys/class/backlight/mxc_msp430.0/brightness

@@ -109,9 +109,30 @@ sleep_wait_1s() {
     return 0
 }
 
+sleep_ext_power() {
+    if type kobo_ext_power >/dev/null 2>&1; then
+        kobo_ext_power
+    else
+        kobo_is_charging
+    fi
+}
+
+sleep_stop_idle_mtp() {
+    type usb_mtp_running >/dev/null 2>&1 && usb_mtp_running || return 0
+    usb_mtp_active && return 1
+    usb_mtp_stop idle || return 1
+    USB_MTP=0
+    (
+        type settings_load >/dev/null 2>&1 && settings_load
+        type settings_publish >/dev/null 2>&1 && settings_publish
+        type status_write >/dev/null 2>&1 && status_write
+    )
+    return 0
+}
+
 kobo_deep_suspend() {
     # Enter true Linux mem suspend on Kobo Libra 2 (drops standby draw from ~1.8%/h / 34mA to ~0.1%/h).
-    # Skipped while charging so USB charging & SSH debugging stay uninterrupted (screensaver stays active).
+    # Skip while on external power to keep charging and SSH available.
     # Spurious RTC/PMIC wakeups (e.g. Android 10-min healthd/AlarmManager alarmtimer) are filtered by
     # checking hardware Power/Hall IRQ counters in /proc/interrupts and immediately re-suspending.
     # Return codes:
@@ -119,16 +140,11 @@ kobo_deep_suspend() {
     #   2 = cancelled by user power/wake press during pre-suspend wait
     #   1 = skipped or failed (caller stays in screensaver fallback)
     [ -w /sys/power/state ] && grep -qw mem /sys/power/state 2>/dev/null || return 1
-    kobo_is_charging && return 1
+    sleep_ext_power && return 1
     [ -f "$W/saver_nofreeze" ] && return 1
 
-    # Pause USB MTP and Bluetooth radio before mem suspend so they cannot block suspend or drain battery.
-    if type usb_mtp_running >/dev/null 2>&1 && usb_mtp_running; then
-        echo 1 > "$W/sleep.mtp"
-        usb_mtp_stop 2>/dev/null || true
-    else
-        rm -f "$W/sleep.mtp"
-    fi
+    sleep_stop_idle_mtp || return 1
+    # Pause Bluetooth radio before mem suspend.
     if type bt_is_on >/dev/null 2>&1 && bt_is_on; then
         echo 1 > "$W/sleep.bt"
         bt_radio_off 2>/dev/null || true
@@ -154,7 +170,7 @@ kobo_deep_suspend() {
     case "$t0" in ''|*[!0-9]*) t0=0 ;; esac
     w=0
     while [ $w -lt 12 ]; do
-        if kobo_is_charging; then
+        if sleep_ext_power; then
             [ -w /sys/power/state-extended ] && echo 0 > /sys/power/state-extended 2>/dev/null || true
             t "sleep: deep suspend aborted (charger connected)"
             return 1
@@ -177,7 +193,7 @@ kobo_deep_suspend() {
     spurious_burst=0
     spurious_t0=0
     while :; do
-        kobo_is_charging && { rc=1; break; }
+        sleep_ext_power && { rc=1; break; }
         i=0
         mem_ok=0
         rm -f "$W/suspend.err"
@@ -187,7 +203,7 @@ kobo_deep_suspend() {
         kobo_rtc_wakeup_set disabled
         irq_before=$(kobo_wake_irq_sum)
         while [ $i -lt 8 ]; do
-            kobo_is_charging && break
+            sleep_ext_power && break
             i=$((i + 1))
             if echo mem > /sys/power/state 2>"$W/suspend.err"; then
                 mem_ok=1
@@ -217,7 +233,7 @@ kobo_deep_suspend() {
         fi
 
         # If a charger was plugged in during mem suspend, stay in charging screensaver (do not light up screen).
-        if kobo_is_charging; then
+        if sleep_ext_power; then
             rc=1
             t "sleep: mem suspend ended on charger connect, staying in charging screensaver"
             break
@@ -284,7 +300,7 @@ kobo_enter_sleep() {
     echo "${cur_fl:-0}" > "$W/sleep.fl"
     kobo_light_set 0
     screensaver_show
-    if sleep_transfer_busy; then
+    if ! sleep_stop_idle_mtp || sleep_transfer_busy; then
         touch "$W/saver_nofreeze"
         t "sleep: transfer/install in progress, leaving android running"
     else
@@ -333,10 +349,6 @@ kobo_exit_sleep() {
             type status_write >/dev/null 2>&1 && status_write 2>/dev/null || true
             t "sleep: wifi restored after wakeup"
         ) </dev/null >>"$LOG" 2>&1 & )
-    fi
-    if [ -f "$W/sleep.mtp" ]; then
-        rm -f "$W/sleep.mtp"
-        ( ( type usb_mtp_start >/dev/null 2>&1 && usb_mtp_start ) </dev/null >>"$LOG" 2>&1 & )
     fi
     if [ -f "$W/sleep.bt" ]; then
         rm -f "$W/sleep.bt"
@@ -418,7 +430,7 @@ sleep_watch() {
             fi
             [ -f "$W/sleeping" ] || continue
             now=$(date +%s)
-            if ! kobo_is_charging && [ ! -f "$W/saver_nofreeze" ] && [ "$now" -ge "${SUSPEND_BACKOFF_UNTIL:-0}" ]; then
+            if ! sleep_ext_power && [ ! -f "$W/saver_nofreeze" ] && [ "$now" -ge "${SUSPEND_BACKOFF_UNTIL:-0}" ]; then
                 kobo_deep_suspend
                 ds_rc=$?
                 if [ "$ds_rc" -eq 0 ]; then
@@ -428,13 +440,13 @@ sleep_watch() {
                 elif [ "$ds_rc" -eq 2 ]; then
                     SUSPEND_BACKOFF_UNTIL=0
                     kobo_exit_sleep
-                elif ! kobo_is_charging; then
+                elif ! sleep_ext_power; then
                     SUSPEND_BACKOFF_UNTIL=$(( $(date +%s) + 120 ))
                 fi
             fi
             continue
         fi
-        # Idle timeout check (runs both on battery and while charging; deep mem suspend is skipped while charging)
+        # Check idle time on battery and on external power.
         to=$(sleep_timeout_get)
         case "$to" in ''|0|*[!0-9]*) continue ;; esac
         last=$(stat -c %Y "$W/lastinput" 2>/dev/null || echo 0)
@@ -450,7 +462,7 @@ sleep_watch() {
     chmod 644 "$X/lasttouch" 2>/dev/null || true
                 continue
             fi
-            t "sleep: idle ${to}s reached (charging=$(kobo_is_charging && echo 1 || echo 0))"
+            t "sleep: idle ${to}s reached (extpwr=$(sleep_ext_power && echo 1 || echo 0))"
             kobo_enter_sleep
         fi
     done

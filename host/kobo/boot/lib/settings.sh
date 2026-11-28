@@ -79,7 +79,7 @@ settings_defaults() {
     KEY_NEXT_LONG=clear
     KEY_PREV_LONG=back
     KEY_LONG_MS=500
-    USB_MTP=1
+    USB_MTP=0
     BT_BRIDGE=auto
     VD_AUDIO=auto
     BT_PT_MAP=volume
@@ -193,7 +193,7 @@ settings_read() {
         KFB_SCROLLSTYLE|KFB_SCROLLWFM|KFB_SETTLE|KFB_SETTLE2|KFB_SKIA_OPT|KFB_SMOOTH|KFB_TOUCH_RAW|\
         KFB_Y8|LCD_DENSITY|LOGD_SIZE|LOOP_READAHEAD_KB|MAX_STARTING_BG|MODEL_ID|PAGE_KEYS|PAGE_KEYS_MAP|\
         PAGE_KEYS_SWAP|PROC_LIMIT|RAM_MB|READAHEAD_KB|SLEEP_TIMEOUT|SLIM|SOC|SQUEEZE_MB|STORAGE_AUTO|\
-        SWAPFILE_MB|SYSTEM_APP|SYSTEM_FONT|TIME_12_24|TOUCH_EDGE_PX|TOUCH_SWAP_XY|USB_MTP|USE_EPD|\
+        SWAPFILE_MB|SYSTEM_APP|SYSTEM_FONT|TIME_12_24|TOUCH_EDGE_PX|TOUCH_SWAP_XY|USE_EPD|\
         VD_AUDIO|VD_UPDATE_BACKUP|VM_DIRTY_BG_RATIO|VM_DIRTY_RATIO|VM_MIN_FREE_KB|VM_SWAPPINESS|\
         WEREAD_GCTYPE|WEREAD_HEAP_GROWTH|WEREAD_HEAP_MAXFREE|WEREAD_HEAP_MINFREE|WIFI_PS|ZRAM_MB) export "$k=$v" ;;
         esac
@@ -229,13 +229,26 @@ settings_load() {
             settings_read "$SYS/settings.app"
         fi
     fi
+    # Ignore legacy MTP settings on disk. Only a live session can enable MTP here.
+    if type usb_mtp_running >/dev/null 2>&1 && usb_mtp_running; then
+        USB_MTP=1
+    else
+        USB_MTP=0
+    fi
 }
 
 settings_publish() {
-    _sptmp="$X/settings.tmp.$$"
-    { for k in KFB_CONTRAST KFB_DITHER KFB_FLASH KFB_INVERT KFB_LIGHTF KFB_DARKEN KFB_MODE KFB_SETTLE KFB_HOLD KFB_ANIM_MODE KFB_ANIM_DIR KFB_ANIM_STEPS KFB_ANIM_MIN KFB_IMG KFB_SMOOTH KFB_REAGL_MIN KFB_SCROLLDU KFB_GCN KFB_NEWWIN KFB_ECLIPSE KFB_DARKCRUSH KFB_HEAVY_FLASH KFB_IMG_DITHER KFB_SKIA_OPT KFB_FONT_GAMMA IDLE_CAP_MS IDLE_CAP_KHZ FL_TIMEOUT KFB_GESTURES KFB_ROTATE KFB_AUTO_ROTATE PAGE_KEYS_MAP PAGE_KEYS_SWAP KEY_NEXT_LONG KEY_PREV_LONG KEY_LONG_MS DNS_MODE G_TL G_TR G_BL G_BR G_EDGE_BACK G_EDGE_PANEL G_EDGE_LIGHT G_EDGE_LIGHT_SWAP G_EDGE_THIRDS G_EB_L G_EB_M G_EB_R G_EB_HOLD G_EB_HOLD_MS G_TWO_TAP G_TWO_LONG G_TWO_BACK G_TWO_SLIDE G_EDGE_SENS G_BACK_EXCLUDE G_TWO_TAP_ACT G_TWO_LONG_ACT STORAGE_AUTO USB_MTP WIFI_PS APP_COMPILE TIME_12_24 GESTURE_HINT BOOST_MS BOOST_KHZ KFB_SCROLLDELAY KFB_SCROLLSTYLE KFB_SCROLLWFM FAST_DRAG; do
+    local publish_pid
+    { read -r publish_pid _ < /proc/self/stat; } 2>/dev/null || publish_pid=$$
+    _sptmp="$X/settings.tmp.$publish_pid"
+    { for k in KFB_CONTRAST KFB_DITHER KFB_FLASH KFB_INVERT KFB_LIGHTF KFB_DARKEN KFB_MODE KFB_SETTLE KFB_HOLD KFB_ANIM_MODE KFB_ANIM_DIR KFB_ANIM_STEPS KFB_ANIM_MIN KFB_IMG KFB_SMOOTH KFB_REAGL_MIN KFB_SCROLLDU KFB_GCN KFB_NEWWIN KFB_ECLIPSE KFB_DARKCRUSH KFB_HEAVY_FLASH KFB_IMG_DITHER KFB_SKIA_OPT KFB_FONT_GAMMA IDLE_CAP_MS IDLE_CAP_KHZ FL_TIMEOUT KFB_GESTURES KFB_ROTATE KFB_AUTO_ROTATE PAGE_KEYS_MAP PAGE_KEYS_SWAP KEY_NEXT_LONG KEY_PREV_LONG KEY_LONG_MS DNS_MODE G_TL G_TR G_BL G_BR G_EDGE_BACK G_EDGE_PANEL G_EDGE_LIGHT G_EDGE_LIGHT_SWAP G_EDGE_THIRDS G_EB_L G_EB_M G_EB_R G_EB_HOLD G_EB_HOLD_MS G_TWO_TAP G_TWO_LONG G_TWO_BACK G_TWO_SLIDE G_EDGE_SENS G_BACK_EXCLUDE G_TWO_TAP_ACT G_TWO_LONG_ACT STORAGE_AUTO WIFI_PS APP_COMPILE TIME_12_24 GESTURE_HINT BOOST_MS BOOST_KHZ KFB_SCROLLDELAY KFB_SCROLLSTYLE KFB_SCROLLWFM FAST_DRAG; do
           eval "echo $k=\${GLOB_$k:-\$$k}"
-      done; } > "$_sptmp" \
+      done
+      if type usb_mtp_running >/dev/null 2>&1 && usb_mtp_running; then
+          echo USB_MTP=1
+      else
+          echo USB_MTP=0
+      fi; } > "$_sptmp" \
         && printf 'SYSTEM_FONT=%s\nSYSTEM_FONT_LIVE=%s\n' "$SYSTEM_FONT" "$(cat "$W/sysfont/android" 2>/dev/null)" >> "$_sptmp" \
         && mv -f "$_sptmp" "$X/settings" \
         || rm -f "$_sptmp" 2>/dev/null
@@ -243,27 +256,27 @@ settings_publish() {
 }
 
 settings_apply() {
+    local line k v mtp_request=
     sfile=$W/settings.apply.$$.$(cut -d' ' -f1 /proc/uptime | tr -d .)
     mv -f "$X/ctl/settings.new" "$sfile" 2>/dev/null || return 0
     dns_changed=0
     tf_changed=0
-    mtp_changed=0
     mode_changed=0
     smooth_in_batch=0
     if [ ! -f "$sfile" ] || [ -L "$sfile" ]; then
         rm -f "$sfile"
         return 1
     fi
-    local line k v
     while IFS= read -r line || [ -n "$line" ]; do
         settings_parse_line "$line" update || continue
         case "$k" in
-            KFB_CONTRAST|KFB_DITHER|KFB_FLASH|KFB_INVERT|KFB_LIGHTF|KFB_DARKEN|KFB_MODE|KFB_SETTLE|KFB_HOLD|KFB_ANIM_MODE|KFB_ANIM_DIR|KFB_ANIM_STEPS|KFB_ANIM_MIN|KFB_IMG|KFB_SMOOTH|KFB_REAGL_MIN|KFB_SCROLLDU|KFB_GCN|KFB_NEWWIN|KFB_ECLIPSE|KFB_DARKCRUSH|KFB_HEAVY_FLASH|KFB_IMG_DITHER|KFB_SKIA_OPT|KFB_FONT_GAMMA|IDLE_CAP_MS|IDLE_CAP_KHZ|FL_TIMEOUT|KFB_GESTURES|KFB_ROTATE|KFB_AUTO_ROTATE|PAGE_KEYS_MAP|PAGE_KEYS_SWAP|KEY_NEXT_LONG|KEY_PREV_LONG|KEY_LONG_MS|DNS_MODE|G_TL|G_TR|G_BL|G_BR|G_EDGE_BACK|G_EDGE_PANEL|G_EDGE_LIGHT|G_EDGE_LIGHT_SWAP|G_EDGE_THIRDS|G_EB_L|G_EB_M|G_EB_R|G_EB_HOLD|G_EB_HOLD_MS|G_TWO_TAP|G_TWO_LONG|G_TWO_BACK|G_TWO_SLIDE|G_EDGE_SENS|G_BACK_EXCLUDE|G_TWO_TAP_ACT|G_TWO_LONG_ACT|STORAGE_AUTO|USB_MTP|WIFI_PS|APP_COMPILE|TIME_12_24|GESTURE_HINT|BOOST_MS|BOOST_KHZ|KFB_SCROLLDELAY|KFB_SCROLLSTYLE|KFB_SCROLLWFM|FAST_DRAG|SLEEP_TIMEOUT)
+            USB_MTP)
+                case "$v" in 0|1) mtp_request=$v ;; esac ;;
+            KFB_CONTRAST|KFB_DITHER|KFB_FLASH|KFB_INVERT|KFB_LIGHTF|KFB_DARKEN|KFB_MODE|KFB_SETTLE|KFB_HOLD|KFB_ANIM_MODE|KFB_ANIM_DIR|KFB_ANIM_STEPS|KFB_ANIM_MIN|KFB_IMG|KFB_SMOOTH|KFB_REAGL_MIN|KFB_SCROLLDU|KFB_GCN|KFB_NEWWIN|KFB_ECLIPSE|KFB_DARKCRUSH|KFB_HEAVY_FLASH|KFB_IMG_DITHER|KFB_SKIA_OPT|KFB_FONT_GAMMA|IDLE_CAP_MS|IDLE_CAP_KHZ|FL_TIMEOUT|KFB_GESTURES|KFB_ROTATE|KFB_AUTO_ROTATE|PAGE_KEYS_MAP|PAGE_KEYS_SWAP|KEY_NEXT_LONG|KEY_PREV_LONG|KEY_LONG_MS|DNS_MODE|G_TL|G_TR|G_BL|G_BR|G_EDGE_BACK|G_EDGE_PANEL|G_EDGE_LIGHT|G_EDGE_LIGHT_SWAP|G_EDGE_THIRDS|G_EB_L|G_EB_M|G_EB_R|G_EB_HOLD|G_EB_HOLD_MS|G_TWO_TAP|G_TWO_LONG|G_TWO_BACK|G_TWO_SLIDE|G_EDGE_SENS|G_BACK_EXCLUDE|G_TWO_TAP_ACT|G_TWO_LONG_ACT|STORAGE_AUTO|WIFI_PS|APP_COMPILE|TIME_12_24|GESTURE_HINT|BOOST_MS|BOOST_KHZ|KFB_SCROLLDELAY|KFB_SCROLLSTYLE|KFB_SCROLLWFM|FAST_DRAG|SLEEP_TIMEOUT)
                 [ -n "$v" ] || continue
                 settings_conf_set "$k" "$v" || t "settings: failed writing $k (disk full?)"
                 [ "$k" = DNS_MODE ] && dns_changed=1
                 [ "$k" = TIME_12_24 ] && tf_changed=1
-                [ "$k" = USB_MTP ] && mtp_changed=1
                 [ "$k" = KFB_MODE ] && mode_changed=1
                 [ "$k" = KFB_SMOOTH ] && smooth_in_batch=1 ;;
             SYSTEM_FONT)
@@ -280,8 +293,20 @@ settings_apply() {
     if [ "$mode_changed" = 1 ] && [ "$smooth_in_batch" = 0 ]; then
         settings_conf_set KFB_SMOOTH 0 || true
     fi
+    if [ -n "$mtp_request" ]; then
+        settings_conf_set USB_MTP 0 || t "settings: failed writing USB_MTP (disk full?)"
+    fi
     rm -f "$sfile"
     settings_load
+    case "$mtp_request" in
+        0) type usb_mtp_stop >/dev/null 2>&1 && usb_mtp_stop ;;
+        1) type usb_mtp_start >/dev/null 2>&1 && USB_MTP=1 usb_mtp_start ;;
+    esac
+    if type usb_mtp_running >/dev/null 2>&1 && usb_mtp_running; then
+        USB_MTP=1
+    else
+        USB_MTP=0
+    fi
     settings_publish
     epd_send ANIM "$KFB_ANIM_MODE" "$KFB_ANIM_DIR" "$KFB_ANIM_STEPS" "$KFB_ANIM_MIN"
     epd_send SET "$KFB_CONTRAST" "$KFB_DITHER" "$KFB_FLASH" "$KFB_INVERT" "$KFB_MODE" "$KFB_SETTLE" "${KFB_LIGHTF:-0}" "${KFB_DARKEN:-0}"
@@ -293,13 +318,6 @@ settings_apply() {
     gestures_write
     [ "$dns_changed" = 1 ] && ( ( dns_apply ) </dev/null >>"$LOG" 2>&1 & )
     [ "$tf_changed" = 1 ] && type time_format_apply >/dev/null 2>&1 && ( ( time_format_apply ) </dev/null >>"$LOG" 2>&1 & )
-    if [ "$mtp_changed" = 1 ]; then
-        if [ "${USB_MTP:-1}" = 0 ]; then
-            type usb_mtp_stop >/dev/null 2>&1 && usb_mtp_stop
-        else
-            type usb_mtp_start >/dev/null 2>&1 && usb_mtp_start
-        fi
-    fi
     rotate_apply
     status_write
 }

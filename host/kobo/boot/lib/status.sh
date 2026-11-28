@@ -39,8 +39,11 @@ offline_upd_find() {
 }
 
 status_write() {
+    local status_pid ext
+    { read -r status_pid _ < /proc/self/stat; } 2>/dev/null || status_pid=$$
     bat=$(kobo_battery)
     kobo_is_charging && chg=1 || chg=0
+    kobo_ext_power && ext=1 || ext=0
     fl=$(kobo_light_get)
     warm=$(kobo_warmth_get)
     wifi=$(kobo_wifi_enabled)
@@ -58,10 +61,11 @@ status_write() {
         ou_f=${_ou_p##*/}
         if [ -z "$sver" ] || vd_ver_gt "$ou_v" "$sver"; then ou_new=1; fi
     fi
-    _stmp="$X/ctl/status.tmp.$$"
+    _stmp="$X/ctl/status.tmp.$status_pid"
     {
         echo "battery=${bat:-0}"
         echo "charging=${chg:-0}"
+        echo "extpwr=$ext"
         echo "light=${fl:-0}"
         echo "lightmax=${KOBO_BL_MAX:-100}"
         echo "warmth=${warm:-0}"

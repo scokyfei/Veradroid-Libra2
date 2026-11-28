@@ -125,7 +125,7 @@ wifi_ps_tick() {
                     _wifi_ps_busy=1
                     _wifi_ps_rx_hold=1
                 fi
-                if [ "$_wifi_ps_busy" = 1 ] || { type kobo_is_charging >/dev/null 2>&1 && kobo_is_charging; } ||
+                if [ "$_wifi_ps_busy" = 1 ] || kobo_ext_power ||
                     wifi_ssh_active || [ -f "$W/fwd.id" ] || alive "$W/installing"; then
                     wifi_ps_off "$_wifi_ps_start"
                 elif [ -f "$W/wifi.ps" ] || [ "$_wifi_ps_start" = off ]; then
@@ -182,11 +182,11 @@ hostnet_fix_rules() {
 net_start() {
     hostnet_fix_rules
     hostnet_write
-    # Default to awake power-saving LPS=2 (ips=0); stay at LPS=0 while charging or during SSH.
+    # Default to awake power-saving LPS=2 (ips=0). Keep LPS off on external power or during SSH.
     case "${WIFI_PS:-auto}" in
         off) wifi_ps_off ;;
         auto)
-            if { type kobo_is_charging >/dev/null 2>&1 && kobo_is_charging; } || wifi_ssh_active; then
+            if kobo_ext_power || wifi_ssh_active; then
                 wifi_ps_off
             else
                 wifi_ps_set lps

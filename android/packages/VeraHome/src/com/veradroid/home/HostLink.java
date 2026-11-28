@@ -169,7 +169,9 @@ final class HostLink {
                 int lv = b.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1), sc = b.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100);
                 if (lv >= 0 && sc > 0) {
                     st.put("battery", String.valueOf(lv * 100 / sc));
-                    st.put("charging", b.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1) == android.os.BatteryManager.BATTERY_STATUS_CHARGING ? "1" : "0");
+                    int status = b.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1);
+                    st.put("charging", (status == android.os.BatteryManager.BATTERY_STATUS_CHARGING
+                            || status == android.os.BatteryManager.BATTERY_STATUS_FULL) ? "1" : "0");
                 }
             }
         } catch (Throwable ignored) { }

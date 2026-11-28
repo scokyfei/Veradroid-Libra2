@@ -33,12 +33,10 @@ final class Ui {
             int level = bi.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1);
             int scale = bi.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100);
             int status = bi.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1);
-            int plugged = bi.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0);
             int pct = (level >= 0 && scale > 0) ? (level * 100 / scale) : -1;
             if (pct > 100) pct = 100;
             int chg = (status == android.os.BatteryManager.BATTERY_STATUS_CHARGING
-                    || status == android.os.BatteryManager.BATTERY_STATUS_FULL
-                    || plugged > 0) ? 1 : 0;
+                    || status == android.os.BatteryManager.BATTERY_STATUS_FULL) ? 1 : 0;
             if (pct >= 0) return new int[] { pct, chg };
         } catch (Throwable ignored) { }
         return null;

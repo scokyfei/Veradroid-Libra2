@@ -235,7 +235,8 @@ echo "$VD" > "$W/vd"
 container_start || { sh "$VD/boot/stop.sh" >/dev/null 2>&1; exit 1; }
 bat_baseline
 net_start
-type usb_mtp_start >/dev/null 2>&1 && usb_mtp_start
+type usb_mtp_stop >/dev/null 2>&1 && usb_mtp_stop
+settings_publish
 type bt_restore_boot >/dev/null 2>&1 && bt_restore_boot
 echo "$APP" > "$X/ctl/app"
 splash_update 20
