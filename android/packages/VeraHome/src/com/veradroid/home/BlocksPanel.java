@@ -551,6 +551,7 @@ final class BlocksPanel {
             handler.postDelayed(new Runnable() { @Override public void run() { HostLink.cmd("clear"); } }, 500);
         }
         else if ("xfer".equals(id)) {
+            if (HostLink.isKobo()) { finish(); SettingsActivity.openTransfer(ctx); return; }
             Transfer t = Transfer.get(ctx);
             if (t.running()) t.stop(); else if (!t.start()) VeraToast.show(ctx, "传输没打开：" + t.lastError());
             HostLink.cmd("status");

@@ -34,6 +34,8 @@ final class BlocksHome {
     static final int HOME = 0, FILES = 1, APPS = 2, ME = 3;
     static final int S_DISPLAY = 10, S_POWER = 11, S_STORAGE = 12, S_ABOUT = 13, S_CARDS = 14, S_LIBRARY = 15, S_CONTROLS = 16, S_UI = 17, S_DISPLAY_ADV = 18;
     static final int S_FONT_MANAGEMENT = 19;
+    static final int S_SETTINGS = 20, S_KEYS = 21, S_IME = 22, S_POWER_ADV = 23, S_NETWORK_ADV = 24,
+        S_LAYOUT = 25, S_WALLPAPER = 26, S_PERFORMANCE = 27, S_DIAGNOSTICS = 28, S_DEVICE_INFO = 29;
     /** 经典设置的各类做成的方块设置页：S_CATS = 分类列表（全部设置），S_CATS + 1 + t = 第 t 类。只在点进去时搭，回到标签页时拆掉。 */
     static final int S_CATS = 30;
     static int catKey(int t) { return S_CATS + 1 + Math.max(-1, Math.min(HomeActivity.CAT_COUNT - 1, t)); }
@@ -122,6 +124,22 @@ final class BlocksHome {
         push(t == HomeActivity.CAT_DISPLAY && HostLink.isKobo() ? S_DISPLAY : catKey(t));
     }
 
+    void settingsEntry(boolean transfer) {
+        trail.clear();
+        backTo = transfer ? -1 : S_SETTINGS;
+        if (!transfer) return;
+        View v = currentView();
+        if (v == null) return;
+        android.widget.ScrollView scroll = HomeActivity.findScroll(v);
+        View section = v.findViewWithTag("settingsTransfer");
+        if (scroll == null || section == null) return;
+        scroll.post(new Runnable() { @Override public void run() {
+            if (currentView() != v) return;
+            scroll.scrollTo(0, section.getTop());
+            if (scroll instanceof PageScrollView) ((PageScrollView) scroll).firePage();
+        } });
+    }
+
     void go(int key) { Blocks.swipe(a, order(key) >= order(cur) ? Blocks.DIR_LEFT : Blocks.DIR_RIGHT, Blocks.KIND_PAGE); show(key); a.changed(); }
     int current() { return cur < 0 ? HOME : cur; }
     int dp(int v) { return Ui.dp(a, v); }
@@ -205,7 +223,15 @@ final class BlocksHome {
         // 首页：卡片的排列没变时只换掉数据变了的那几张卡片（天气取回来、统计变了、封面做好……），不整页重搭
         if (v != null && key == HOME && patchHome()) { sigs.put(key, s); return v; }
         View nv = build(key);
-        if (v != null) body.removeView(v);
+        if (v != null) {
+            if (key >= S_DISPLAY) {
+                android.widget.ScrollView scroll = HomeActivity.findScroll(v);
+                if (scroll instanceof PageScrollView && scroll.getHeight() > 0) {
+                    scrollPositions.put(key, ((PageScrollView) scroll).currentPage() - 1);
+                }
+            }
+            body.removeView(v);
+        }
         nv.setVisibility(View.GONE);
         body.addView(nv, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         pages.put(key, nv);
@@ -267,6 +293,10 @@ final class BlocksHome {
 
     boolean back() {
         if (cur >= 10) {
+            if (a.standalone && trail.isEmpty() && (cur == S_SETTINGS || backTo < 0)) {
+                a.finish();
+                return true;
+            }
             Blocks.swipe(a, Blocks.DIR_RIGHT, Blocks.KIND_PAGE);
             show(trail.isEmpty() ? backTo : trail.remove(trail.size() - 1));
             a.changed();
@@ -1431,6 +1461,13 @@ final class BlocksHome {
         }
         content.addView(r2, Blocks.gap(a, 8));
         // 设置分类
+        if (HostLink.isKobo()) {
+            content.addView(settings.topic("全部设置", "显示 · 按键 · 休眠 · 传书 · 外观 · 系统", new View.OnClickListener() {
+                @Override public void onClick(View v) { SettingsActivity.open(a); }
+            }), Blocks.gap(a, 10));
+            pg.addView(paged(content), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+            return pg;
+        }
         LinearLayout sh = new LinearLayout(a);
         sh.setGravity(Gravity.BOTTOM);
         sh.addView(Ui.text(a, "设备与设置", 16, true), Blocks.weight(1));

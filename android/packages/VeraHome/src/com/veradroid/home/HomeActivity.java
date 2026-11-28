@@ -543,7 +543,11 @@ public class HomeActivity extends Activity {
         long tv = Theme.version();
         if (tv != themeVer) { themeVer = tv; wallApplied = ""; }   // 在传书网页换了壁纸 / 图标
         if (!standalone && shownStyle != null && !shownStyle.equals(styleName(Blocks.on(this)))) applyStyle(styleName(Blocks.on(this)));
-        if (standalone) { if (appsLoadedAt == 0) reload(); refreshStatus(); }
+        if (standalone) {
+            if (appsLoadedAt == 0) reload();
+            refreshStatus();
+            if (blocks != null) blocks.dataChanged();
+        }
         else if (!inSettings) {
             // Returning from an app does not change the launcher list; keep the existing e-ink grid.
             if (restoring) {
@@ -583,7 +587,8 @@ public class HomeActivity extends Activity {
                     handler.post(new Runnable() { @Override public void run() {
                         if (!resumed || isFinishing()) return;
                         refreshStatus();
-                        if (blocks != null && Blocks.on(HomeActivity.this) && (blocks.current() == BlocksHome.S_STORAGE || blocks.current() == BlocksHome.S_ABOUT)) blocks.dataChanged();
+                        if (blocks != null && (blocks.current() == BlocksHome.S_STORAGE || blocks.current() == BlocksHome.S_ABOUT
+                            || blocks.current() == BlocksHome.S_NETWORK_ADV || blocks.current() == BlocksHome.S_POWER)) blocks.dataChanged();
                     } });
                 }
             };
@@ -641,7 +646,7 @@ public class HomeActivity extends Activity {
         // 单独的设置页：在根页（“我的”）按返回就关掉，回到原来的应用
         if (standalone && !inSettings && blocks != null && Blocks.on(this) && blocks.current() == BlocksHome.ME) { finish(); return; }
         if (inSettings) settingsBack();
-        else if (blocks != null && Blocks.on(this)) blocks.back();
+        else if (blocks != null && (Blocks.on(this) || standalone && HostLink.isKobo())) blocks.back();
         else if (libPage != null && libPage.searching()) libPage.endSearch();
     }
 
@@ -771,6 +776,11 @@ public class HomeActivity extends Activity {
     /** 换界面风格（经典 / 方块）：存下来，马上按新风格显示主页（一次刷新）。 */
     void setStyle(String style) {
         prefs.edit().putString(Blocks.STYLE_KEY, style).commit();
+        if (standalone && blocks != null && HostLink.isKobo()) {
+            blocks.show(blocks.current());
+            changed();
+            return;
+        }
         applyStyle(style);
     }
 
@@ -934,8 +944,16 @@ public class HomeActivity extends Activity {
         warmBmp = null; warmCv = null;
     }
 
-    /** 面板 / 宿主里的“设置”：方块风格打开“我的”（方块的设置），经典风格打开经典设置。 */
+    /** Kobo 的设置入口共用独立页面，其他机型继续按各桌面风格打开设置。 */
     private void openSettingsEntry() {
+        if (HostLink.isKobo()) {
+            if (!standalone) { SettingsActivity.open(this); return; }
+            boolean transfer = getIntent().getBooleanExtra("transfer", false);
+            showBlocks(transfer ? BlocksHome.S_STORAGE : BlocksHome.S_SETTINGS);
+            if (blocks != null) blocks.settingsEntry(transfer);
+            changed();
+            return;
+        }
         if (Blocks.on(this)) { tab = -1; blocksReturn = -1; showBlocks(BlocksHome.ME); changed(); }
         else showSettings();
     }
@@ -1212,7 +1230,10 @@ public class HomeActivity extends Activity {
             .items(new String[] { "传书", "软件商店", "使用统计", "全部设置", "整屏刷新一次", "回到 Kobo", "关机…" }, new VeraDialog.OnPick() {
                 @Override public void onPick(int which) {
                     switch (which) {
-                    case 0: startActivity(new Intent(HomeActivity.this, TransferActivity.class).addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)); overridePendingTransition(0, 0); break;
+                    case 0:
+                        if (HostLink.isKobo()) SettingsActivity.openTransfer(HomeActivity.this);
+                        else { startActivity(new Intent(HomeActivity.this, TransferActivity.class).addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)); overridePendingTransition(0, 0); }
+                        break;
                     case 1: startActivity(new Intent(HomeActivity.this, StoreActivity.class).addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)); overridePendingTransition(0, 0); break;
                     case 2: startActivity(new Intent(HomeActivity.this, StatsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)); overridePendingTransition(0, 0); break;
                     case 3: tab = -1; openSettingsEntry(); changed(); break;
@@ -2262,7 +2283,7 @@ public class HomeActivity extends Activity {
         if (!viewWorkAllowed()) return;
         if (tab > CAT_DISPLAY_FONTS || tab < -1) tab = -1;
         // 方块风格：经典设置的各类都是方块的设置页（BlocksHome 里的 S_CATS 一组）。这里的“重画设置页”就是重画当前那一页。
-        if (blocks != null && Blocks.on(this)) {
+        if (blocks != null && (Blocks.on(this) || standalone && HostLink.isKobo())) {
             int cur = blocks.current();
             if (cur >= 10) { blocks.invalidate(cur); showBlocks(cur); }
             else if (tab < 0) { showBlocks(BlocksHome.ME); }
@@ -2590,29 +2611,11 @@ public class HomeActivity extends Activity {
             hostChoice(list, host, "右下角长按", "在屏幕右下角按住约 2 秒。", "G_BR", ACT_L, ACT_V, "none");
             break;
         case 3:
-            section(list, "应用网格");
-            localChoice(list, "每行应用数", "列越多图标越小。", "cols", new String[] { "2 个", "3 个", "4 个", "5 个" }, 2, 3);
-            localChoice(list, "应用排序", "最近使用：刚用过的在前；最久未用：很久没打开的在前；名称拼音；包名字母；最近安装：新装的在前。", "sort", SORTS, 0, 0);
+            fillAppGridSettings(list);
             action(list, "软件商店", "安装和更新为墨水屏挑过的应用。", "打开", new View.OnClickListener() {
                 @Override public void onClick(View v) { startActivity(new Intent(HomeActivity.this, StoreActivity.class)); overridePendingTransition(0, 0); }
             });
-            section(list, "壁纸与图标");
-            final boolean hasWall = Theme.hasWallpaper();
-            action(list, "桌面壁纸", (hasWall ? "当前：已设置。" : "当前：没有壁纸（白底）。")
-                + "从内部存储的 VeraDroid/wallpaper、Pictures、Download 或 Kobo 的 documents 里选一张图；传书网页的“主题”页也能上传。转成灰度，只在主页（方块风格是“首页”标签）显示。",
-                "选择", new View.OnClickListener() {
-                @Override public void onClick(View v) { pickWallpaper(); }
-            });
-            if (hasWall) {
-                localChoice(list, "壁纸铺法", "铺满：放大到盖满屏幕，多出来的裁掉；完整显示：整张图都看得到，空出来的地方留白；原大小：不缩放，放在正中间。", "wallmode", WALLMODE_L, 0, 0);
-                localChoice(list, "壁纸深浅", "20% 最淡，文字最清楚；原图最深。", "wallpaperdim", DIM_L, 0, 2);
-                localChoice(list, "卡片遮盖（方块风格）", "方块风格的首页上，卡片怎么盖住壁纸。实心白卡片：卡片里是白纸，文字最清楚，壁纸只在卡片之间露出来；半透明、通透：卡片里也透出一点壁纸。", Blocks.WALLCARD_KEY, Blocks.WALLCARD_L, 0, 0);
-                action(list, "不用壁纸", "回到白底。图片文件不会被删掉。", "去掉", new View.OnClickListener() {
-                    // 先问一句：这个按钮在设置页中间，翻页 / 点下一行时一下误触就把壁纸去掉了（测试机实测）
-                    @Override public void onClick(View v) { confirm("不用壁纸？", "主页回到白底。图片文件不会被删掉，之后可以在“桌面壁纸”里重新选。", new Runnable() {
-                        @Override public void run() { Theme.clearWallpaper(); themeVer = Theme.version(); wallApplied = ""; showSettings(); } }); }
-                });
-            }
+            fillWallpaperSettings(list);
             localChoice(list, "图标样式", "原样：应用自己的图标；黑白描框：转成灰度，外面加一圈黑色圆角框，桌面更整齐。单个应用的图标可以长按它换。", "iconstyle", ICONSTYLE_L, 0, 0);
             section(list, "外观");
             if (!bs) {
@@ -2739,18 +2742,7 @@ public class HomeActivity extends Activity {
             }
             section(list, "恢复与卸载");
             action(list, "恢复默认设置", "显示、手势、系统和桌面设置回到默认值。已安装的应用和数据不受影响。", "恢复", new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    confirm("恢复默认设置？", "显示、手势、系统和桌面设置都会回到默认值。", new Runnable() { @Override public void run() {
-                        prefs.edit().remove("cols").remove("sort").remove("size").remove("flashui").remove("iconstyle").remove("wallmode").remove("navmode").commit();
-                        NavBarService.apply(HomeActivity.this);   // 导航方式回到“手势”：下面又把手势打开了，按键条不能还留着
-                        // 不写死数值：KEY=default 让宿主删掉用户改过的值，回到宿主的默认（含机型默认，比如 PW5 的抖动关、REAGL 50%）。
-                        // 以前这里写 KFB_DITHER=3 等固定值，把 PW5 的机型默认又盖回去了。
-                        StringBuilder r = new StringBuilder();
-                        for (String k : RESET_KEYS) r.append(k).append("=default\n");
-                        HostLink.settings(r.toString());
-                        handler.postDelayed(new Runnable() { @Override public void run() { showSettings(); changed(); } }, 1200);
-                    } });
-                }
+                @Override public void onClick(View v) { resetSettingsDialog(); }
             });
             if (!kobo) {
                 action(list, "卸载 VeraDroid", "退出 Android，删除 VeraDroid 系统和 Android 数据；Books、书和绑定 token 保留。需要重新安装才能使用。", "卸载", new View.OnClickListener() {
@@ -2780,6 +2772,80 @@ public class HomeActivity extends Activity {
                 });
             }
         }
+    }
+
+    LinearLayout koboAppearanceSection(boolean wallpaper) {
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setPadding(dp(16), 0, dp(16), dp(8));
+        bs = true;
+        try {
+            if (wallpaper) {
+                fillWallpaperSettings(list);
+                section(list, "状态栏与字重");
+                localChoice(list, "界面字重", "方块风格的界面字体粗细。", Fonts.WEIGHT_KEY, Fonts.WEIGHT_L, 0, 2);
+                localSwitch(list, "状态栏", "在别的应用顶部显示时间和电量，点它打开下拉面板。", "statusbar", true);
+            } else {
+                fillAppGridSettings(list);
+                localChoice(list, "图标样式", "长按应用图标可为单个应用更换图标。", "iconstyle", ICONSTYLE_L, 0, 0);
+                localSwitch(list, "书库", "关闭后隐藏书库并暂停扫描。", "library", true);
+                if (!Blocks.on(this)) localSwitch(list, "单手模式", "将主页顶栏和应用移到下半屏。", OneHand.KEY, false);
+            }
+        } finally {
+            bs = false;
+            bGroup = null;
+        }
+        return list;
+    }
+
+    void addKoboTextSize(LinearLayout group) {
+        bs = true;
+        bGroup = group;
+        try {
+            localChoice(group, "文字与图标大小", "调整桌面和设置页。", "size", SIZES, 0, 1);
+        } finally {
+            bs = false;
+            bGroup = null;
+        }
+    }
+
+    private void fillAppGridSettings(LinearLayout list) {
+        section(list, "应用网格");
+        localChoice(list, "每行应用数", "列越多图标越小。", "cols", new String[] { "2 个", "3 个", "4 个", "5 个" }, 2, 3);
+        localChoice(list, "应用排序", "最近使用：刚用过的在前；最久未用：很久没打开的在前；名称拼音；包名字母；最近安装：新装的在前。", "sort", SORTS, 0, 0);
+    }
+
+    private void fillWallpaperSettings(LinearLayout list) {
+        section(list, "壁纸与图标");
+        final boolean hasWall = Theme.hasWallpaper();
+        action(list, "桌面壁纸", (hasWall ? "当前：已设置。" : "当前：没有壁纸（白底）。")
+            + "从内部存储的 VeraDroid/wallpaper、Pictures、Download 或 Kobo 的 documents 里选一张图；传书网页的“主题”页也能上传。转成灰度，只在主页（方块风格是“首页”标签）显示。",
+            "选择", new View.OnClickListener() {
+            @Override public void onClick(View v) { pickWallpaper(); }
+        });
+        if (hasWall) {
+            localChoice(list, "壁纸铺法", "铺满：放大到盖满屏幕，多出来的裁掉；完整显示：整张图都看得到，空出来的地方留白；原大小：不缩放，放在正中间。", "wallmode", WALLMODE_L, 0, 0);
+            localChoice(list, "壁纸深浅", "20% 最淡，文字最清楚；原图最深。", "wallpaperdim", DIM_L, 0, 2);
+            localChoice(list, "卡片遮盖（方块风格）", "方块风格的首页上，卡片怎么盖住壁纸。实心白卡片：卡片里是白纸，文字最清楚，壁纸只在卡片之间露出来；半透明、通透：卡片里也透出一点壁纸。", Blocks.WALLCARD_KEY, Blocks.WALLCARD_L, 0, 0);
+            action(list, "不用壁纸", "回到白底。图片文件不会被删掉。", "去掉", new View.OnClickListener() {
+                // 先问一句：这个按钮在设置页中间，翻页 / 点下一行时一下误触就把壁纸去掉了（测试机实测）
+                @Override public void onClick(View v) { confirm("不用壁纸？", "主页回到白底。图片文件不会被删掉，之后可以在“桌面壁纸”里重新选。", new Runnable() {
+                    @Override public void run() { Theme.clearWallpaper(); themeVer = Theme.version(); wallApplied = ""; showSettings(); } }); }
+            });
+        }
+    }
+
+    void resetSettingsDialog() {
+        confirm("恢复默认设置？", "显示、手势、导航和部分桌面布局会恢复默认。已安装的应用、书籍和应用数据会保留。", new Runnable() { @Override public void run() {
+            prefs.edit().remove("cols").remove("sort").remove("size").remove("flashui").remove("iconstyle").remove("wallmode").remove("navmode").commit();
+            NavBarService.apply(HomeActivity.this);   // 导航方式回到“手势”：下面又把手势打开了，按键条不能还留着
+            // 不写死数值：KEY=default 让宿主删掉用户改过的值，回到宿主的默认（含机型默认，比如 PW5 的抖动关、REAGL 50%）。
+            // 以前这里写 KFB_DITHER=3 等固定值，把 PW5 的机型默认又盖回去了。
+            StringBuilder r = new StringBuilder();
+            for (String k : RESET_KEYS) r.append(k).append("=default\n");
+            HostLink.settings(r.toString());
+            handler.postDelayed(new Runnable() { @Override public void run() { showSettings(); changed(); } }, 1200);
+        } });
     }
 
     private void openDisplayDetail(int detail) {

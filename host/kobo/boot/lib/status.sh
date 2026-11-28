@@ -77,6 +77,7 @@ status_write() {
         lowmem && echo "lowmem=1" || echo "lowmem=0"
         echo "sysversion=${sver}"
         echo "imageclass=kobo-libra2"
+        echo "instance=${VD##*/}"
         echo "autoupdate=0"
         echo "update_available="
         echo "offline_upd=${ou_v}"

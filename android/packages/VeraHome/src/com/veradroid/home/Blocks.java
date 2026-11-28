@@ -368,7 +368,7 @@ final class Blocks {
         return t;
     }
 
-    /** 列表里一行可以点的条目：居中的中文 + 小字说明，右边一个 ›（“我的”页的设置分类）。 */
+    /** 可点击的设置行，标题和说明沿左边对齐，箭头靠右。 */
     static LinearLayout navRow(Context c, String zh, String hint, View.OnClickListener l) {
         LinearLayout r = new LinearLayout(c);
         r.setOrientation(LinearLayout.HORIZONTAL);
@@ -377,13 +377,13 @@ final class Blocks {
         r.setMinimumHeight(dp(c, 64));
         LinearLayout mid = new LinearLayout(c);
         mid.setOrientation(LinearLayout.VERTICAL);
-        mid.setGravity(Gravity.CENTER_HORIZONTAL);
+        mid.setGravity(Gravity.START);
         TextView t = Ui.text(c, zh, 18, true);
-        t.setGravity(Gravity.CENTER);
+        t.setGravity(Gravity.START);
         mid.addView(t);
         if (hint != null) {
             TextView h = Ui.text(c, hint, 12, false);
-            h.setGravity(Gravity.CENTER);
+            h.setGravity(Gravity.START);
             h.setSingleLine(true);
             h.setEllipsize(TextUtils.TruncateAt.END);
             mid.addView(h);

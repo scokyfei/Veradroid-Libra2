@@ -216,15 +216,15 @@ final class Books {
         out.add(new Font("系统默认", null));
         addFont(out, "/system/fonts/DroidSansFallback.ttf", "系统黑体");
         addFont(out, "/system/fonts/DroidSansMono.ttf", "等宽");
-        for (String dir : new String[] { "/data/media/0/KindleFonts", "/data/media/0/Fonts" }) {
+        String[] dirs = HostLink.isKobo() ? new String[] { "/data/media/0/Fonts" }
+            : new String[] { "/data/media/0/KindleFonts", "/data/media/0/Fonts" };
+        for (String dir : dirs) {
             File[] fs = new File(dir).listFiles();
             if (fs == null) continue;
             for (File f : fs) {
                 String n = f.getName().toLowerCase(Locale.US);
                 if (n.startsWith(".") || !(n.endsWith(".ttf") || n.endsWith(".otf") || n.endsWith(".ttc"))) continue;
-                // Kobo 自带的字体有几十个文件（各种字重、各国文字）：只挑常用的几种。
-                // 用户自己导入的字体（Fonts，传书网页上传进来的）一个不漏地列出来——以前这里也套了同一个过滤，
-                // 文件名里没有 song / heiti / kai 的导入字体在“系统字体”里看不到。
+                // 只过滤非 Kobo 宿主的内置字体；用户导入的字体全部参与选择。
                 if (dir.endsWith("/KindleFonts") && !wanted(n)) continue;
                 if (f.length() < 1024) continue;   // 空文件 / 没传完
                 // 字体商店下载的：用商店里的名字（文件名是给宿主用的字母数字）

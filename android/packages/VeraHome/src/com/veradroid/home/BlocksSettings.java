@@ -92,6 +92,7 @@ final class BlocksSettings {
             // “关于”页显示可用内存：每分钟算新的一次；其余按设置文件 + 偏好（和经典设置页同一个签名）
             return a.settingsSig() + (t == HomeActivity.CAT_ABOUT_ ? "|" + System.currentTimeMillis() / 60000 : "");
         }
+        if (key == BlocksHome.S_SETTINGS) return String.valueOf(BluetoothActivity.supported());
         Map<String, String> st = HostLink.kv(HostLink.CTL + "status");
         String cfg = new java.util.TreeMap<String, String>(HostLink.kv(HostLink.KFB + "settings")).toString();
         switch (key) {
@@ -101,10 +102,26 @@ final class BlocksSettings {
         case BlocksHome.S_DISPLAY_ADV: return cfg + "|" + prefs.getBoolean("flashui", false) + "|" + prefs.getString("system_font_name", "") + "|" + prefs.getBoolean("system_font_all", true);
         case BlocksHome.S_FONT_MANAGEMENT: return String.valueOf(prefs.getBoolean("system_font_all", true));
         case BlocksHome.S_CONTROLS: return cfg;
-        case BlocksHome.S_POWER: return cfg + st.get("sleep") + prefs.getBoolean("clock12", false) + "|" + prefs.getInt(Cleaner.LIMIT_KEY, Cleaner.defaultLimit()) + "|" + java.util.Calendar.getInstance().get(java.util.Calendar.DAY_OF_YEAR);
-        case BlocksHome.S_STORAGE: return cfg + "|" + st.get("wifi") + "|" + st.get("lanip") + "|" + st.get("ssh") + "|" + st.get("usbmtp") + "|" + st.get("usbconn") + "|" + st.get("extpwr") + "|" + st.get("charging") + "|" + Transfer.get(a).running() + "|" + prefs.getInt("xfer_idle", 30) + "|" + AdbWifi.on() + "|" + BlocksHome.storageUsed();
-        case BlocksHome.S_UI: return prefs.getString("name", "VeraDroid") + "|" + prefs.getString("quick", "") + "|" + prefs.getString("panelname", "") + "|" + Fonts.weight(a) + "|" + Blocks.caps(a) + "|" + Blocks.anim(a) + "|" + Blocks.on(a);
+        case BlocksHome.S_KEYS:
+        case BlocksHome.S_POWER_ADV: return cfg;
+        case BlocksHome.S_POWER:
+            return cfg + "|" + st.get("sleep") + "|" + prefs.getBoolean("clock12", false)
+                + "|" + prefs.getInt(Cleaner.LIMIT_KEY, Cleaner.defaultLimit()) + "|" + java.util.Calendar.getInstance().get(java.util.Calendar.DAY_OF_YEAR);
+        case BlocksHome.S_NETWORK_ADV: return cfg + "|" + st.get("lanip") + "|" + st.get("ssh");
+        case BlocksHome.S_STORAGE: return cfg + "|" + st.get("wifi") + "|" + st.get("lanip") + "|" + st.get("ssh")
+            + "|" + st.get("bton") + "|" + st.get("btdev") + "|" + st.get("btaudio") + "|" + st.get("usbmtp")
+            + "|" + st.get("usbconn") + "|" + st.get("extpwr") + "|" + st.get("charging") + "|" + Transfer.get(a).running()
+            + "|" + prefs.getInt("xfer_idle", 30) + (HostLink.isKobo() ? "" : "|" + AdbWifi.on() + "|" + BlocksHome.storageUsed());
+        case BlocksHome.S_UI: return prefs.getString("name", "VeraDroid") + "|" + prefs.getString("quick", "") + "|" + prefs.getString("panelname", "") + "|" + Fonts.weight(a) + "|" + Blocks.caps(a) + "|" + Blocks.anim(a) + "|" + Blocks.on(a) + "|" + prefs.getInt("size", 1);
+        case BlocksHome.S_LAYOUT:
+        case BlocksHome.S_WALLPAPER: return a.settingsSig() + "|" + Theme.version();
+        case BlocksHome.S_PERFORMANCE: return cfg + "|" + prefs.getInt(Cleaner.LIMIT_KEY, Cleaner.defaultLimit()) + "|" + compileSummary();
+        case BlocksHome.S_DEVICE_INFO: return cfg + "|" + st.get("instance") + "|" + st.get("sysversion") + "|" + System.currentTimeMillis() / 60000;
         case BlocksHome.S_CARDS: return prefs.getString(BlocksCards.KEY, BlocksCards.DEFAULT) + prefs.getString("blk_quick", "") + prefs.getString("wx_city", "") + prefs.getString("blk_readers", "") + a.appsVersion();
+        case BlocksHome.S_ABOUT:
+            if (HostLink.isKobo()) return st.get("sysversion") + "|" + st.get("offline_upd") + "|" + st.get("offline_upd_file")
+                + "|" + st.get("offline_upd_src") + "|" + st.get("offline_upd_newer") + "|" + BlocksHome.storageUsed();
+            // fall through
         default: return cfg + "|" + prefs.getString("name", "VeraDroid") + "|" + Token.bound(a) + "|" + Token.user(a) + "|" + a.appsVersion()
             + "|" + st.get("sysversion") + "|" + st.get("offline_upd") + "|" + st.get("offline_upd_file") + "|" + st.get("offline_upd_newer")
             + "|" + (System.currentTimeMillis() / 60000);
@@ -114,6 +131,7 @@ final class BlocksSettings {
     View build(int key) {
         if (BlocksHome.isCat(key)) {
             int t = key - BlocksHome.S_CATS - 1;
+            if (t == 2 && HostLink.isKobo()) return gestures(t);
             return shell(t < 0 ? "All settings" : CAT_EN[t], HomeActivity.catName(t), (LinearLayout) a.blocksCategory(t));
         }
         switch (key) {
@@ -125,6 +143,16 @@ final class BlocksSettings {
         case BlocksHome.S_STORAGE: return storage();
         case BlocksHome.S_UI: return appearance();
         case BlocksHome.S_CARDS: return cards();
+        case BlocksHome.S_SETTINGS: return settingsHome();
+        case BlocksHome.S_KEYS: return keySettings();
+        case BlocksHome.S_IME: return inputMethods();
+        case BlocksHome.S_POWER_ADV: return powerAdvanced();
+        case BlocksHome.S_NETWORK_ADV: return networkAdvanced();
+        case BlocksHome.S_LAYOUT: return shell("Layout & icons", "布局与图标", a.koboAppearanceSection(false));
+        case BlocksHome.S_WALLPAPER: return shell("Wallpaper & status bar", "壁纸与状态栏", a.koboAppearanceSection(true));
+        case BlocksHome.S_PERFORMANCE: return performance();
+        case BlocksHome.S_DIAGNOSTICS: return diagnostics();
+        case BlocksHome.S_DEVICE_INFO: return deviceInfo();
         default: return about();
         }
     }
@@ -162,6 +190,30 @@ final class BlocksSettings {
     private void add(LinearLayout g, View row) {
         if (g.getChildCount() > 1) g.addView(Blocks.hair(a));
         g.addView(row, Blocks.match());
+    }
+
+    View topic(String title, String hint, View.OnClickListener listener) {
+        View card = Blocks.navRow(a, title, hint, listener);
+        card.setBackground(Blocks.frame(a));
+        card.setPadding(dp(12), dp(10), dp(8) + Blocks.shade(a), dp(10) + Blocks.shade(a));
+        return card;
+    }
+
+    private void addTopic(LinearLayout c, String title, String hint, final int page) {
+        c.addView(topic(title, hint, new View.OnClickListener() {
+            @Override public void onClick(View v) { h.push(page); }
+        }), Blocks.gap(a, 8));
+    }
+
+    private View settingsHome() {
+        LinearLayout c = content();
+        addTopic(c, "显示与阅读", "刷新 · 字体 · 残影", BlocksHome.S_DISPLAY);
+        addTopic(c, "按键与输入", "翻页键 · 手势 · 输入法", BlocksHome.S_CONTROLS);
+        addTopic(c, "休眠与锁屏", "休眠 · 息灯 · 屏保 · PIN", BlocksHome.S_POWER);
+        addTopic(c, "连接与传书", BluetoothActivity.supported() ? "Wi-Fi · 蓝牙 · 传书" : "Wi-Fi · 传书", BlocksHome.S_STORAGE);
+        addTopic(c, "桌面与外观", "首页卡片 · 快捷面板 · 布局", BlocksHome.S_UI);
+        addTopic(c, "系统与维护", "存储 · 升级 · 备份", BlocksHome.S_ABOUT);
+        return shell("Settings", "设置", c);
     }
 
     /** 标签在左、宽控件（级别条 / 分段）占满右边的一行。 */
@@ -244,12 +296,12 @@ final class BlocksSettings {
         if (kobo) {
             add(fg, Blocks.row(a, "文字笔锋加黑", "Glyph edge darkening", new Blocks.Stepper(a, FONTGAMMA_L, idx(FONTGAMMA_V, cfg.get("KFB_FONT_GAMMA"), 2), new Blocks.Stepper.Listener() {
                 @Override public void onStep(int i) { host("KFB_FONT_GAMMA=" + FONTGAMMA_V[i]); } })));
-            c.addView(Blocks.navRow(a, "高级刷新", "局部刷新 · 图片灰度 · 抖动 · 翻页动画", new View.OnClickListener() {
-                @Override public void onClick(View v) { openAdvanced.run(); } }), Blocks.gap(a, 14));
-            c.addView(Blocks.navRow(a, "字体管理", "导入 · 下载 · 管理字体", new View.OnClickListener() {
-                @Override public void onClick(View v) { openFonts.run(); } }));
-            c.addView(Blocks.navRow(a, "按应用设置", "单独设置刷新 · 对比度 · 字号", new View.OnClickListener() {
-                @Override public void onClick(View v) { appDisplayPicker(); } }));
+            c.addView(topic("高级刷新", "局部刷新 · 图片灰度 · 抖动 · 翻页动画", new View.OnClickListener() {
+                @Override public void onClick(View v) { openAdvanced.run(); } }), Blocks.gap(a, 8));
+            c.addView(topic("字体管理", "导入 · 下载 · 管理字体", new View.OnClickListener() {
+                @Override public void onClick(View v) { openFonts.run(); } }), Blocks.gap(a, 8));
+            c.addView(topic("按应用设置", "单独设置刷新 · 对比度 · 字号", new View.OnClickListener() {
+                @Override public void onClick(View v) { appDisplayPicker(); } }), Blocks.gap(a, 8));
         } else {
             add(fg, Blocks.navRow(a, "应用优化", "单独给某个应用设刷新、全刷、对比度、字号、保持后台", new View.OnClickListener() {
                 @Override public void onClick(View v) { appDisplayPicker(); } }));
@@ -395,35 +447,69 @@ final class BlocksSettings {
         if (HostLink.isKobo()) {
             add(kr, Blocks.row(a, "重力感应自动旋转", "Auto rotate 0° / 180°", toggle("1".equals(cfg.get("KFB_AUTO_ROTATE")), new Icons.Toggle.Listener() {
                 @Override public void onToggle(boolean on) { host("KFB_AUTO_ROTATE=" + (on ? 1 : 0)); } })));
-            add(kr, Blocks.row(a, "实体翻页键映射", "Page-turn key map", new Blocks.Stepper(a, KEYMAP_L, idx(KEYMAP_V, cfg.get("PAGE_KEYS_MAP"), 0), new Blocks.Stepper.Listener() {
-                @Override public void onStep(int i) { host("PAGE_KEYS_MAP=" + KEYMAP_V[i]); } })));
             add(kr, Blocks.row(a, "翻页键功能互换", "Swap buttons", toggle("1".equals(cfg.get("PAGE_KEYS_SWAP")), new Icons.Toggle.Listener() {
                 @Override public void onToggle(boolean on) { host("PAGE_KEYS_SWAP=" + (on ? 1 : 0)); } })));
             add(kr, Blocks.row(a, "下一页键长按", "Next long press", new Blocks.Stepper(a, KEYLONG_L, idx(KEYLONG_V, cfg.get("KEY_NEXT_LONG"), 1), new Blocks.Stepper.Listener() {
                 @Override public void onStep(int i) { host("KEY_NEXT_LONG=" + KEYLONG_V[i]); } })));
             add(kr, Blocks.row(a, "上一页键长按", "Prev long press", new Blocks.Stepper(a, KEYLONG_L, idx(KEYLONG_V, cfg.get("KEY_PREV_LONG"), 2), new Blocks.Stepper.Listener() {
                 @Override public void onStep(int i) { host("KEY_PREV_LONG=" + KEYLONG_V[i]); } })));
-            add(kr, Blocks.row(a, "翻页键长按时长", "Long-press hold", new Blocks.Stepper(a, KEYLONG_MS_L, idx(KEYLONG_MS_V, cfg.get("KEY_LONG_MS"), 1), new Blocks.Stepper.Listener() {
-                @Override public void onStep(int i) { host("KEY_LONG_MS=" + KEYLONG_MS_V[i]); } })));
-            LinearLayout el = group(c, "边缘滑动调光 / 色温");
-            add(el, Blocks.row(a, "左右边缘滑动调光 / 色温", "Edge light & warmth", toggle(!"0".equals(cfg.get("G_EDGE_LIGHT")), new Icons.Toggle.Listener() {
-                @Override public void onToggle(boolean on) { host("G_EDGE_LIGHT=" + (on ? 1 : 0)); } })));
-            add(el, Blocks.row(a, "边缘调光 / 色温互换", "Swap light edges", toggle("1".equals(cfg.get("G_EDGE_LIGHT_SWAP")), new Icons.Toggle.Listener() {
-                @Override public void onToggle(boolean on) { host("G_EDGE_LIGHT_SWAP=" + (on ? 1 : 0)); } })));
         }
-        c.addView(Blocks.navRow(a, "更多手势设置", "底边上划返回 · 底边分三段 · 双指手势 · 四角长按 · 灵敏度", new View.OnClickListener() {
-            @Override public void onClick(View v) { h.openCat(2); } }), Blocks.gap(a, 14));
-        return shell("System / controls", "按键与手势操控", c);
+        if (HostLink.isKobo()) {
+            addTopic(c, "翻页键设置", "按键映射 · 长按时长", BlocksHome.S_KEYS);
+            addTopic(c, "触屏手势", "边缘 · 底边 · 双指 · 四角", BlocksHome.catKey(2));
+            addTopic(c, "中文输入法", "启用并切换输入法", BlocksHome.S_IME);
+        } else {
+            c.addView(Blocks.navRow(a, "更多手势设置", "底边上划返回 · 底边分三段 · 双指手势 · 四角长按 · 灵敏度", new View.OnClickListener() {
+                @Override public void onClick(View v) { h.openCat(2); } }), Blocks.gap(a, 14));
+        }
+        return shell("Keys & input", HostLink.isKobo() ? "按键与输入" : "按键与手势操控", c);
+    }
+
+    private View keySettings() {
+        LinearLayout c = content();
+        final Map<String, String> cfg = HostLink.kv(HostLink.KFB + "settings");
+        LinearLayout keys = group(c, "实体翻页键");
+        add(keys, Blocks.row(a, "实体翻页键映射", "Page-turn key map", new Blocks.Stepper(a, KEYMAP_L, idx(KEYMAP_V, cfg.get("PAGE_KEYS_MAP"), 0), new Blocks.Stepper.Listener() {
+                @Override public void onStep(int i) { host("PAGE_KEYS_MAP=" + KEYMAP_V[i]); } })));
+        add(keys, Blocks.row(a, "翻页键长按时长", "Long-press hold", new Blocks.Stepper(a, KEYLONG_MS_L, idx(KEYLONG_MS_V, cfg.get("KEY_LONG_MS"), 1), new Blocks.Stepper.Listener() {
+                @Override public void onStep(int i) { host("KEY_LONG_MS=" + KEYLONG_MS_V[i]); } })));
+        return shell("Page keys", "翻页键设置", c);
+    }
+
+    private View gestures(int category) {
+        LinearLayout c = (LinearLayout) a.blocksCategory(category);
+        Map<String, String> cfg = HostLink.kv(HostLink.KFB + "settings");
+        LinearLayout edge = group(c, "边缘调光");
+        add(edge, Blocks.row(a, "边缘滑动调光", "Edge light & warmth", toggle(!"0".equals(cfg.get("G_EDGE_LIGHT")), new Icons.Toggle.Listener() {
+            @Override public void onToggle(boolean on) { host("G_EDGE_LIGHT=" + (on ? 1 : 0)); } })));
+        add(edge, Blocks.row(a, "调光与色温互换", "Swap light edges", toggle("1".equals(cfg.get("G_EDGE_LIGHT_SWAP")), new Icons.Toggle.Listener() {
+            @Override public void onToggle(boolean on) { host("G_EDGE_LIGHT_SWAP=" + (on ? 1 : 0)); } })));
+        return shell("Gestures", "触屏手势", c);
+    }
+
+    private View inputMethods() {
+        LinearLayout c = content();
+        LinearLayout g = group(c, "输入法");
+        add(g, Blocks.navRow(a, "启用或切换输入法", "选择 Vera 输入法或其他已安装的输入法", new View.OnClickListener() {
+            @Override public void onClick(View v) { a.startActivity(new Intent(a, ImeSettingsActivity.class)); } }));
+        Intent test = new Intent().setClassName("com.veradroid.ime", "com.veradroid.ime.TestActivity");
+        if (test.resolveActivity(a.getPackageManager()) != null) {
+            add(g, Blocks.navRow(a, "测试输入", "打开输入框试用键盘", new View.OnClickListener() {
+                @Override public void onClick(View v) { a.startActivity(test); } }));
+        }
+        return shell("Input methods", "中文输入法", c);
     }
 
     // ------------------------------------------------------------------ 5. 桌面与外观
 
     private View appearance() {
         LinearLayout c = content();
+        final boolean kobo = HostLink.isKobo();
+        final boolean blocks = Blocks.on(a);
         LinearLayout hm = group(c, "首页与快捷面板");
         add(hm, Blocks.navRow(a, "首页卡片", "继续阅读 · 天气 · 日历 · 小部件排序与内容", new View.OnClickListener() {
             @Override public void onClick(View v) { h.push(BlocksHome.S_CARDS); } }));
-        add(hm, Blocks.navRow(a, "下拉面板的快捷开关", "最多 " + BlocksPanel.MAX_TILES + " 个：" + quickNames(), new View.OnClickListener() {
+        add(hm, Blocks.navRow(a, kobo ? "快捷面板" : "下拉面板的快捷开关", "当前：" + quickNames(), new View.OnClickListener() {
             @Override public void onClick(View v) { a.quickDialog(); } }));
         String devName = prefs.getString("name", "VeraDroid");
         if (devName.length() == 0) devName = "VeraDroid";
@@ -432,16 +518,22 @@ final class BlocksSettings {
         add(hm, Blocks.navRow(a, "面板名称", prefs.getString("panelname", "").length() == 0 ? "（不显示）" : prefs.getString("panelname", ""), new View.OnClickListener() {
             @Override public void onClick(View v) { a.textDialog("面板名称", "最多 16 个字；留空就不显示。", "panelname", "", 16); } }));
         LinearLayout ui = group(c, "界面风格与字体");
-        add(ui, Blocks.row(a, "界面风格", "Launcher style", new Blocks.Stepper(a, new String[] { "经典", "方块" }, 1, new Blocks.Stepper.Listener() {
-            @Override public void onStep(final int i) { if (i == 0) a.setStyle("classic"); } }).wrap()));
-        add(ui, Blocks.row(a, "界面字重", "UI font weight", new Blocks.Stepper(a, Fonts.WEIGHT_L, Fonts.weight(a), new Blocks.Stepper.Listener() {
+        add(ui, Blocks.row(a, "界面风格", "Launcher style", new Blocks.Stepper(a, new String[] { "经典", "方块" }, blocks ? 1 : 0, new Blocks.Stepper.Listener() {
+            @Override public void onStep(int i) { a.setStyle(i == 0 ? "classic" : "blocks"); } }).wrap()));
+        if (kobo) a.addKoboTextSize(ui);
+        else add(ui, Blocks.row(a, "界面字重", "UI font weight", new Blocks.Stepper(a, Fonts.WEIGHT_L, Fonts.weight(a), new Blocks.Stepper.Listener() {
             @Override public void onStep(int i) { prefs.edit().putInt(Fonts.WEIGHT_KEY, i).commit(); a.reloadBlocks(BlocksHome.S_UI); } })));
         add(ui, Blocks.row(a, "英文小字", "English captions", toggle(Blocks.caps(a), new Icons.Toggle.Listener() {
             @Override public void onToggle(boolean on) { prefs.edit().putBoolean(Blocks.CAPS_KEY, on).commit(); h.show(BlocksHome.S_UI); a.changed(); } })));
         add(ui, Blocks.row(a, "桌面动画", "E-ink animation", new Blocks.Stepper(a, Blocks.ANIM_L, Blocks.anim(a), new Blocks.Stepper.Listener() {
             @Override public void onStep(int i) { prefs.edit().putInt(Blocks.ANIM_KEY, i).apply(); } })));
-        c.addView(Blocks.navRow(a, "更多桌面与输入法设置", "应用网格 · 壁纸与图标 · 状态栏 · 软件商店 · 输入法", new View.OnClickListener() {
-            @Override public void onClick(View v) { h.openCat(3); } }), Blocks.gap(a, 14));
+        if (kobo) {
+            addTopic(c, "布局与图标", "应用网格 · 排序 · 图标", BlocksHome.S_LAYOUT);
+            addTopic(c, "壁纸与状态栏", "壁纸 · 界面字重 · 状态栏", BlocksHome.S_WALLPAPER);
+        } else {
+            c.addView(Blocks.navRow(a, "更多桌面与输入法设置", "应用网格 · 壁纸与图标 · 状态栏 · 软件商店 · 输入法", new View.OnClickListener() {
+                @Override public void onClick(View v) { h.openCat(3); } }), Blocks.gap(a, 14));
+        }
         return shell("System / appearance", "桌面与外观", c);
     }
 
@@ -451,7 +543,7 @@ final class BlocksSettings {
         LinearLayout c = content();
         Map<String, String> st = HostLink.kv(HostLink.CTL + "status");
         Map<String, String> cfg = HostLink.kv(HostLink.KFB + "settings");
-        LinearLayout g = group(c, "休眠与省电");
+        LinearLayout g = group(c, HostLink.isKobo() ? "休眠" : "休眠与省电");
         if (HostLink.num(st, "hassleeptime", 1) == 1) {
             int sl = HostLink.num(st, "sleep", 600), bi = 1;
             if (sl <= 0) bi = SLEEP_S.length - 1;
@@ -460,15 +552,42 @@ final class BlocksSettings {
                 @Override public void onStep(int i) { HostLink.cmd("sleeptime " + SLEEP_S[i]); } })));
         }
         if (HostLink.isKobo()) {
-            add(g, Blocks.row(a, "无操作自动息灯", "Light timeout", new Blocks.Stepper(a, FLTO_L, idx(FLTO_V, cfg.get("FL_TIMEOUT"), 0), new Blocks.Stepper.Listener() {
+            add(g, Blocks.row(a, "自动息灯", "Light timeout", new Blocks.Stepper(a, FLTO_L, idx(FLTO_V, cfg.get("FL_TIMEOUT"), 0), new Blocks.Stepper.Listener() {
                 @Override public void onStep(int i) { host("FL_TIMEOUT=" + FLTO_V[i]); } })));
-            add(g, Blocks.row(a, "阅读静止期 CPU 限频", "Idle CPU cap", new Blocks.Stepper(a, IDLECAP_L, idx(IDLECAP_V, cfg.get("IDLE_CAP_MS"), 1), new Blocks.Stepper.Listener() {
-                @Override public void onStep(int i) { host("IDLE_CAP_MS=" + IDLECAP_V[i]); } })));
+            TextView note = Ui.text(a, "只关前光，保留当前页面。", 12, false);
+            note.setPadding(dp(12), 0, dp(12), dp(8));
+            g.addView(note);
+
         }
         if (!HostLink.isKobo()) {
             add(g, Blocks.row(a, "回到 Kobo", "Return mode", new Blocks.Stepper(a, RETURN_L, idx(RETURN_V, cfg.get("RETURN_MODE"), 0), new Blocks.Stepper.Listener() {
                 @Override public void onStep(int i) { host("RETURN_MODE=" + RETURN_V[i]); } })));
         }
+        boolean kobo = HostLink.isKobo();
+        if (!kobo) {
+            addPowerActions(g);
+            addBackgroundApps(group(c, "后台应用"));
+        }
+        LinearLayout bg = group(c, kobo ? "锁屏" : "安全");
+        add(bg, Blocks.navRow(a, "锁屏密码", "开机 / 唤醒时输入 PIN", new View.OnClickListener() {
+            @Override public void onClick(View v) { a.startActivity(new Intent(a, LockSettingsActivity.class)); } }));
+        add(bg, Blocks.navRow(a, "屏保", "休眠时显示的图片", new View.OnClickListener() {
+            @Override public void onClick(View v) { a.startActivity(new Intent(a, ScreensaverActivity.class)); } }));
+        if (kobo) addTopic(c, "高级省电", "静止限频", BlocksHome.S_POWER_ADV);
+        else addClock(group(c, "时间与日期"), cfg);
+        return shell("Sleep & lock", kobo ? "休眠与锁屏" : "电源与省电", c);
+    }
+
+    private View powerAdvanced() {
+        LinearLayout c = content();
+        Map<String, String> cfg = HostLink.kv(HostLink.KFB + "settings");
+        LinearLayout g = group(c, "闲置时省电");
+        add(g, Blocks.row(a, "阅读静止期 CPU 限频", "Idle CPU cap", new Blocks.Stepper(a, IDLECAP_L, idx(IDLECAP_V, cfg.get("IDLE_CAP_MS"), 1), new Blocks.Stepper.Listener() {
+                @Override public void onStep(int i) { host("IDLE_CAP_MS=" + IDLECAP_V[i]); } })));
+        return shell("Power saving", "高级省电", c);
+    }
+
+    private void addPowerActions(LinearLayout g) {
         LinearLayout btns = new LinearLayout(a);
         btns.setPadding(dp(10), dp(10), dp(10), dp(10));
         btns.addView(Blocks.button(a, "回 Kobo", false, new View.OnClickListener() { @Override public void onClick(View v) { HostLink.cmd("exit"); } }), Blocks.weight(1));
@@ -477,7 +596,9 @@ final class BlocksSettings {
         View s2 = new View(a); btns.addView(s2, Blocks.lp(dp(8), 1));
         btns.addView(Blocks.button(a, "关机…", true, new View.OnClickListener() { @Override public void onClick(View v) { a.powerMenu(); } }), Blocks.weight(1));
         add(g, btns);
-        LinearLayout bg = group(c, "后台与安全");
+    }
+
+    private void addBackgroundApps(LinearLayout g) {
         LinearLayout tools = new LinearLayout(a);
         tools.setPadding(dp(10), dp(10), dp(10), dp(10));
         tools.addView(Blocks.button(a, "切换应用", false, new View.OnClickListener() { @Override public void onClick(View v) {
@@ -489,7 +610,7 @@ final class BlocksSettings {
             Cleaner.run(a, null, new Cleaner.Done() { @Override public void done(int stopped, long freedMb) { clean.setText(stopped == 0 ? "没有后台应用" : "已清理 " + stopped + " 个 · 约 " + freedMb + " MB"); } });
         } });
         tools.addView(clean, Blocks.weight(1));
-        add(bg, tools);
+        add(g, tools);
         LinearLayout bk = new LinearLayout(a);
         bk.setOrientation(LinearLayout.VERTICAL);
         bk.addView(Blocks.row(a, "后台保留应用", "Background apps", new Blocks.Stepper(a, Cleaner.LIMIT_L, Math.max(0, Math.min(4, prefs.getInt(Cleaner.LIMIT_KEY, Cleaner.defaultLimit()))), new Blocks.Stepper.Listener() {
@@ -497,12 +618,10 @@ final class BlocksSettings {
         TextView bkHint = Ui.text(a, "前台以外最多留几个自己装的应用在后台，多出来的（最久没用的）在换应用 3 秒后停掉，省内存。应用长按 → 保持后台 的不算。", 12, false);
         bkHint.setPadding(dp(12), 0, dp(12), dp(10));
         bk.addView(bkHint);
-        add(bg, bk);
-        add(bg, Blocks.navRow(a, "锁屏密码", "开机 / 唤醒时输入 PIN", new View.OnClickListener() {
-            @Override public void onClick(View v) { a.startActivity(new Intent(a, LockSettingsActivity.class)); } }));
-        add(bg, Blocks.navRow(a, "屏保", "休眠时显示的图片", new View.OnClickListener() {
-            @Override public void onClick(View v) { a.startActivity(new Intent(a, ScreensaverActivity.class)); } }));
-        LinearLayout t = group(c, "时间与日期");
+        add(g, bk);
+    }
+
+    private void addClock(LinearLayout t, Map<String, String> cfg) {
         add(t, Blocks.row(a, "制式", "Format", new Blocks.Stepper(a, TIME_L, idx(TIME_V, cfg.get("TIME_12_24"), 0), new Blocks.Stepper.Listener() {
             @Override public void onStep(int i) {
                 host("TIME_12_24=" + TIME_V[i]);
@@ -517,7 +636,6 @@ final class BlocksSettings {
         TextView note = Ui.text(a, "日期、时间和时区跟 Kobo 同步（Kobo 联网自动对时）。要改请回到 Kobo 的“设置 → 日期和时间”。", 12, false);
         note.setPadding(dp(12), dp(6), dp(12), dp(10));
         add(t, note);
-        return shell("System / power", "电源与省电", c);
     }
 
     // ------------------------------------------------------------------ 4. 网络与传书存储
@@ -531,26 +649,25 @@ final class BlocksSettings {
         String ip = st.get("lanip");
         add(n, Blocks.row(a, "Wi-Fi", "Wireless", toggle(wifiOn, new Icons.Toggle.Listener() {
             @Override public void onToggle(boolean on) { HostLink.cmd("wifi " + (on ? 1 : 0)); HostLink.cmd("status"); } })));
-        add(n, Blocks.navRow(a, "Wi-Fi 网络", "切换已保存的网络，或连接附近的新网络", new View.OnClickListener() {
+        add(n, Blocks.navRow(a, "Wi-Fi 网络", ip != null && !ip.isEmpty() ? "已连接 · " + ip : wifiOn ? "未连接" : "Wi-Fi 已关闭", new View.OnClickListener() {
             @Override public void onClick(View v) { WifiActivity.open(a); } }));
-        int sshPort = HostLink.num(st, "ssh", 0);
-        String ipPart = !wifiOn ? "未连接（Wi-Fi 已关）" : (ip == null || ip.trim().length() == 0 ? "未连接" : ip.trim());
-        String sshPart = sshPort > 0 ? "SSH 运行中 (:" + sshPort + ")" : "SSH 未运行";
-        add(n, Blocks.row(a, "当前 IP / SSH", "IP address · SSH", Ui.text(a, ipPart + "  ·  " + sshPart, 14, false)));
-        if (BluetoothActivity.supported()) add(n, Blocks.navRow(a, "蓝牙设备", "翻页器 · 蓝牙耳机 / 音箱（A2DP 音频）", new View.OnClickListener() {
-            @Override public void onClick(View v) { BluetoothActivity.open(a); } }));
-        add(n, Blocks.row(a, "DNS", "Domain name resolver", new Blocks.Stepper(a, DNS_L, idx(DNS_V, cfg.get("DNS_MODE"), 0), new Blocks.Stepper.Listener() {
-            @Override public void onStep(int i) { host("DNS_MODE=" + DNS_V[i]); } })));
-        if (HostLink.isKobo()) {
-            add(n, Blocks.row(a, "Wi-Fi 省电", "Wi-Fi power saving", new Blocks.Stepper(a, WIFIPS_L, idx(WIFIPS_V, cfg.get("WIFI_PS"), 0), new Blocks.Stepper.Listener() {
-                @Override public void onStep(int i) { host("WIFI_PS=" + WIFIPS_V[i]); } })));
+        boolean kobo = HostLink.isKobo();
+        if (BluetoothActivity.supported()) {
+            String device = st.get("btaudio");
+            String btHint = !kobo ? "翻页器 · 蓝牙耳机 / 音箱"
+                : !"1".equals(st.get("bton")) ? "蓝牙已关闭" : device != null && !device.isEmpty() ? device : "蓝牙已开启";
+            add(n, Blocks.navRow(a, "蓝牙设备", btHint, new View.OnClickListener() {
+                @Override public void onClick(View v) { BluetoothActivity.open(a); } }));
         }
-        if (HostLink.isKobo()) {
-            LinearLayout u = group(c, "USB 电脑传输 (MTP)");
+        if (!kobo) addNetworkDetails(n, st, cfg);
+        LinearLayout transfer = kobo ? group(c, "传书") : null;
+        if (transfer != null) transfer.setTag("settingsTransfer");
+        if (kobo) {
+            LinearLayout u = transfer;
             String mtpStatus = st.get("usbmtp");
             boolean mtpOn = mtpStatus != null ? "1".equals(mtpStatus) : "1".equals(cfg.get("USB_MTP"));
             boolean mtpConn = "1".equals(st.get("usbconn"));
-            add(u, Blocks.row(a, "USB MTP 存储直连", "USB MTP transfer", toggle(mtpOn, new Icons.Toggle.Listener() {
+            add(u, Blocks.row(a, "USB 传书", "USB MTP transfer", toggle(mtpOn, new Icons.Toggle.Listener() {
                 @Override public void onToggle(boolean on) {
                     host("USB_MTP=" + (on ? 1 : 0));
                     a.handler().postDelayed(new Runnable() { @Override public void run() { if (h.current() == BlocksHome.S_STORAGE) { h.show(BlocksHome.S_STORAGE); a.changed(); } } }, 900);
@@ -558,16 +675,14 @@ final class BlocksSettings {
             boolean mtpActive = mtpOn && mtpConn;
             boolean cable = mtpConn || "1".equals(st.get("extpwr")) || "1".equals(st.get("charging"));
             String mtpMsg = mtpActive
-                ? "已连接电脑：可直接读写 VeraDroid（安卓存储）与 Kobo Onboard，传输中自动防休眠，拔线后自动关闭以保障充电。"
-                : mtpOn
-                    ? "等待电脑连接（3 分钟无连接或休眠后自动关闭，避免影响充电；Mac 请使用 OpenMTP）。"
-                    : cable ? "USB 已接入，仅充电（需要传书连电脑时再开启上方开关）。"
-                    : "默认关闭以保障正常快充；需要连接电脑传书时再开启，拔线后自动关闭。";
+                ? "已连接电脑 · 拔线后自动关闭"
+                : mtpOn ? "等待电脑连接"
+                    : cable ? "USB 已接入，仅充电" : "未连接电脑";
             TextView mtpNote = Ui.text(a, mtpMsg, 13, mtpActive);
             mtpNote.setPadding(dp(12), dp(6), dp(12), dp(10));
             add(u, mtpNote);
         }
-        LinearLayout w = group(c, "Web 文件管理");
+        LinearLayout w = kobo ? transfer : group(c, "Web 文件管理");
         final Transfer t = Transfer.get(a);
         add(w, Blocks.row(a, "网页传书", "Web file manager", toggle(t.running(), new Icons.Toggle.Listener() {
             @Override public void onToggle(boolean on) {
@@ -575,18 +690,19 @@ final class BlocksSettings {
                 HostLink.cmd("status");
                 a.handler().postDelayed(new Runnable() { @Override public void run() { if (h.current() == BlocksHome.S_STORAGE) { h.show(BlocksHome.S_STORAGE); a.changed(); } } }, 900);
             } })));
-        int xi = 1;
-        for (int i = 0; i < XFER_IDLE_V.length; i++) if (XFER_IDLE_V[i] == prefs.getInt("xfer_idle", 30)) xi = i;
-        add(w, Blocks.row(a, "自动关闭", "Stop web transfer after idle", new Blocks.Stepper(a, XFER_IDLE_L, xi, new Blocks.Stepper.Listener() {
-            @Override public void onStep(int i) { prefs.edit().putInt("xfer_idle", XFER_IDLE_V[i]).commit(); t.setIdleMinutes(XFER_IDLE_V[i]); } })));
-        TextView addr = Ui.text(a, t.running() ? (ip == null || ip.length() == 0 ? "正在获取地址…" : "http://" + ip + ":" + t.port()) + "\nPIN  " + t.pin()
-            : "打开后，手机和 Kobo 连同一个 Wi-Fi，在浏览器里输入这里显示的地址和 PIN。", t.running() ? 20 : 13, t.running());
-        addr.setPadding(dp(12), dp(8), dp(12), dp(10));
-        add(w, addr);
-        add(w, Blocks.navRow(a, "传书页面", "大字显示地址和 PIN", new View.OnClickListener() {
-            @Override public void onClick(View v) { a.startActivity(new Intent(a, TransferActivity.class).addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)); a.overridePendingTransition(0, 0); } }));
-        if (!HostLink.isKobo()) {
-            // 无线调试（adb）：需要内核 IPv6 支持，Kobo 4.1.15 内核未启用 IPv6 故隐藏
+        if (!kobo || t.running()) {
+            int xi = 1;
+            for (int i = 0; i < XFER_IDLE_V.length; i++) if (XFER_IDLE_V[i] == prefs.getInt("xfer_idle", 30)) xi = i;
+            add(w, Blocks.row(a, "自动关闭", "Stop web transfer after idle", new Blocks.Stepper(a, XFER_IDLE_L, xi, new Blocks.Stepper.Listener() {
+                @Override public void onStep(int i) { prefs.edit().putInt("xfer_idle", XFER_IDLE_V[i]).commit(); t.setIdleMinutes(XFER_IDLE_V[i]); } })));
+            TextView addr = Ui.text(a, t.running() ? (ip == null || ip.length() == 0 ? "正在获取地址…" : "http://" + ip + ":" + t.port()) + "\nPIN  " + t.pin()
+                : "打开后，手机和 Kobo 连同一个 Wi-Fi，在浏览器里输入这里显示的地址和 PIN。", t.running() ? 20 : 13, t.running());
+            addr.setPadding(dp(12), dp(8), dp(12), dp(10));
+            add(w, addr);
+        }
+        if (!kobo) {
+            add(w, Blocks.navRow(a, "传书页面", "大字显示地址和 PIN", new View.OnClickListener() {
+                @Override public void onClick(View v) { a.startActivity(new Intent(a, TransferActivity.class).addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)); a.overridePendingTransition(0, 0); } }));
             add(w, Blocks.row(a, "无线调试 (adb)", "adb over Wi-Fi", toggle(AdbWifi.on(), new Icons.Toggle.Listener() {
                 @Override public void onToggle(boolean on) {
                     AdbWifi.set(a, on, 30, new Runnable() { @Override public void run() { if (h.current() == BlocksHome.S_STORAGE) { h.show(BlocksHome.S_STORAGE); a.changed(); } } });
@@ -595,6 +711,31 @@ final class BlocksSettings {
             adbNote.setPadding(dp(12), dp(4), dp(12), dp(10));
             add(w, adbNote);
         }
+        if (kobo) addTopic(c, "高级网络", "DNS · Wi-Fi 省电 · IP 与 SSH", BlocksHome.S_NETWORK_ADV);
+        else addStorageSummary(c);
+        return shell("Network & transfer", kobo ? "连接与传书" : "网络与传书存储", c);
+    }
+
+    private View networkAdvanced() {
+        LinearLayout c = content();
+        addNetworkDetails(group(c, "网络参数"), HostLink.kv(HostLink.CTL + "status"), HostLink.kv(HostLink.KFB + "settings"));
+        return shell("Advanced network", "高级网络", c);
+    }
+
+    private void addNetworkDetails(LinearLayout group, Map<String, String> st, Map<String, String> cfg) {
+        String ip = st.get("lanip");
+        int sshPort = HostLink.num(st, "ssh", 0);
+        add(group, Blocks.row(a, "当前 IP", "IP address", Ui.text(a, ip == null || ip.isEmpty() ? "未连接" : ip, 14, false)));
+        add(group, Blocks.row(a, "SSH", "SSH status", Ui.text(a, sshPort > 0 ? "运行中 (:" + sshPort + ")" : "未运行", 14, false)));
+        add(group, Blocks.row(a, "DNS", "Domain name resolver", new Blocks.Stepper(a, DNS_L, idx(DNS_V, cfg.get("DNS_MODE"), 0), new Blocks.Stepper.Listener() {
+            @Override public void onStep(int i) { host("DNS_MODE=" + DNS_V[i]); } })));
+        if (HostLink.isKobo()) {
+            add(group, Blocks.row(a, "Wi-Fi 省电", "Wi-Fi power saving", new Blocks.Stepper(a, WIFIPS_L, idx(WIFIPS_V, cfg.get("WIFI_PS"), 0), new Blocks.Stepper.Listener() {
+                @Override public void onStep(int i) { host("WIFI_PS=" + WIFIPS_V[i]); } })));
+        }
+    }
+
+    private void addStorageSummary(LinearLayout c) {
         LinearLayout g = group(c, "存储");
         LinearLayout use = new LinearLayout(a);
         use.setOrientation(LinearLayout.VERTICAL);
@@ -610,7 +751,6 @@ final class BlocksSettings {
         add(g, use);
         add(g, Blocks.navRow(a, "存储空间", "调大调小 Android 的空间、快满时自动扩大", new View.OnClickListener() {
             @Override public void onClick(View v) { a.startActivity(new Intent(a, StorageActivity.class)); } }));
-        return shell("Storage / network", "网络与传书存储", c);
     }
 
     private String quickNames() {
@@ -676,26 +816,12 @@ final class BlocksSettings {
 
     private View about() {
         LinearLayout c = content();
-        LinearLayout m = group(c, "系统维护");
-        boolean kobo = HostLink.isKobo();
-        final Map<String, String> cfg = HostLink.kv(HostLink.KFB + "settings");
-        if (kobo) {
-            String accSub = Token.bound(a)
-                ? "已绑定" + (Token.user(a).length() > 0 ? "（" + Token.user(a) + "）" : "") + " · 点击更换或退出绑定"
-                : "未绑定 · 绑定 veradroid.wenjin.jp 账号后可下载商店应用与字体";
-            add(m, Blocks.navRow(a, "商店账号", accSub, new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    StoreNet.bindDialog(a, null, new Runnable() {
-                        @Override public void run() { h.show(h.current()); a.changed(); }
-                    });
-                }
-            }));
-            boolean hasWeRead = a.findApp("com.tencent.weread.eink") != null;
-            add(m, Blocks.navRow(a, "系统运行状态与维护",
-                hasWeRead ? "内存 / CPU / USB / 蓝牙 · 微信读书压库与加速" : "内存 / ZRAM / CPU / USB / 蓝牙 · 一键释放内存",
-                new View.OnClickListener() {
-                    @Override public void onClick(View v) { wrMaintDialog(hasWeRead); }
-                }));
+        if (HostLink.isKobo()) {
+            LinearLayout m = group(c, "存储与更新");
+            long free = -1;
+            try { free = new android.os.StatFs("/data/media/0").getAvailableBytes(); } catch (RuntimeException ignored) { }
+            add(m, Blocks.navRow(a, "存储空间", free < 0 ? "查看容量与自动扩容" : "剩余 " + gb(free), new View.OnClickListener() {
+                @Override public void onClick(View v) { a.startActivity(new Intent(a, StorageActivity.class)); } }));
             final Map<String, String> st = HostLink.kv(HostLink.CTL + "status");
             final String curVer = st.get("sysversion") != null && st.get("sysversion").length() > 0 ? st.get("sysversion") : h.version();
             final String updVer = st.get("offline_upd") != null ? st.get("offline_upd") : "";
@@ -703,7 +829,7 @@ final class BlocksSettings {
             final String updSrc = st.get("offline_upd_src") != null ? st.get("offline_upd_src") : "";
             final boolean updNewer = "1".equals(st.get("offline_upd_newer"));
             String updSub = updVer.length() > 0
-                ? ("发现升级包 v" + updVer + "（" + updFile + "）" + (updNewer ? " · 点击重启升级" : " · 不高于当前版本"))
+                ? ("当前 v" + curVer + " · 已发现 v" + updVer + (updNewer ? " · 点击重启升级" : " · 不高于当前版本"))
                 : ("当前 v" + curVer + " · 放入升级包后可一键离线升级");
             add(m, Blocks.navRow(a, "离线系统升级", updSub, new View.OnClickListener() {
                 @Override public void onClick(View v) { offlineUpgradeDialog(curVer, updVer, updFile, updSrc, updNewer); }
@@ -711,50 +837,94 @@ final class BlocksSettings {
             add(m, Blocks.navRow(a, "配置备份与还原", "备份显示、手势与桌面布局到 Kobo 盘，随时一键还原", new View.OnClickListener() {
                 @Override public void onClick(View v) { cfgBackupDialog(); }
             }));
-            add(m, Blocks.navRow(a, "导出诊断日志包", "一键打包日志到 Kobo 盘根目录（插 USB 线可直接拷出）", new View.OnClickListener() {
-                @Override public void onClick(View v) { diagExportDialog(); }
-            }));
+            c.addView(new TaskCards.Update(a, false), Blocks.match());
+            addTopic(c, "应用性能", "后台保留 · 预编译", BlocksHome.S_PERFORMANCE);
+            addTopic(c, "运行诊断", "系统状态 · 微信读书维护 · 日志", BlocksHome.S_DIAGNOSTICS);
+            addTopic(c, "设备信息", "机型 · 版本 · 日期与时间", BlocksHome.S_DEVICE_INFO);
+            c.addView(topic("恢复默认设置", "恢复显示、手势和桌面等设置", new View.OnClickListener() {
+                @Override public void onClick(View v) { a.resetSettingsDialog(); }
+            }), Blocks.gap(a, 14));
+        } else {
+            LinearLayout m = group(c, "系统维护");
+            String[][] rows = {
+                { "系统与性能", "Wi-Fi 省电 · 低内存 · Kobo 界面 · 应用编译" },
+                { "检查系统更新", "有新版本优先下载增量补丁" },
+                { "使用统计", "电量和阅读时长，只在本机" },
+                { "问题反馈", "连同系统日志一起上传" },
+                { "设备与管理", "导出完整系统日志 · 恢复默认设置" } };
+            for (int i = 0; i < rows.length; i++) {
+                final int k = i;
+                add(m, Blocks.navRow(a, rows[i][0], rows[i][1], new View.OnClickListener() { @Override public void onClick(View v) {
+                    switch (k) {
+                    case 0: HostSettingsActivity.open(a, "system"); break;
+                    case 1: a.fullUpdateDialog(); break;
+                    case 2: a.startActivity(new Intent(a, StatsActivity.class)); a.overridePendingTransition(0, 0); break;
+                    case 3: a.feedbackDialog(); break;
+                    default: h.openCat(5); break;
+                    }
+                } }));
+            }
+            c.addView(new TaskCards.Update(a, false), Blocks.gap(a, 14));
+            addDeviceDetails(group(c, "设备信息"));
         }
-        String[][] rows = {
-            { "系统与性能", "Wi-Fi 省电 · 低内存 · Kobo 界面 · 应用编译" },
-            { "检查系统更新", "有新版本优先下载增量补丁" },
-            { "使用统计", "电量和阅读时长，只在本机" },
-            { "问题反馈", "连同系统日志一起上传" },
-            { kobo ? "恢复默认与底层日志" : "设备与管理", kobo ? "恢复默认设置 · 底层完整日志存档" : "导出完整系统日志 · 恢复默认设置" } };
-        for (int i = 0; i < rows.length; i++) {
-            if (kobo && (i == 0 || i == 1 || i == 3)) continue;
-            final int k = i;
-            add(m, Blocks.navRow(a, rows[i][0], rows[i][1], new View.OnClickListener() { @Override public void onClick(View v) {
-                switch (k) {
-                case 0: HostSettingsActivity.open(a, "system"); break;
-                case 1: a.fullUpdateDialog(); break;
-                case 2: a.startActivity(new Intent(a, StatsActivity.class)); a.overridePendingTransition(0, 0); break;
-                case 3: a.feedbackDialog(); break;
-                default: h.openCat(5); break;
-                }
-            } }));
-        }
-        if (kobo) {
-            LinearLayout cp = group(c, "应用预编译");
-            boolean autoComp = !"off".equals(cfg.get("APP_COMPILE"));
-            add(cp, Blocks.row(a, "自动预编译新装应用", "Auto AOT compile", toggle(autoComp, new Icons.Toggle.Listener() {
-                @Override public void onToggle(boolean on) { host("APP_COMPILE=" + (on ? "auto" : "off")); } })));
-            final TextView compBtn = Blocks.button(a, "立即优化", false, null);
-            final TextView compNote = Ui.text(a, compileSummary(), 13, false);
-            compNote.setPadding(dp(12), dp(4), dp(12), dp(10));
-            compBtn.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    HostLink.cmd("compile all");
-                    compNote.setText("已提交后台编译，正在检查待优化的应用…");
-                    VeraToast.show(a, "已开始后台应用预编译");
-                }
-            });
-            add(cp, Blocks.row(a, "立即优化全部应用", "Compile apps now", compBtn));
-            cp.addView(compNote);
-        }
-        // 系统更新的进度（宿主写 ctl/update.status；没有在更新时不占地方）
-        c.addView(new TaskCards.Update(a, false), Blocks.gap(a, 14));
-        LinearLayout g = group(c, "设备信息");
+        return shell("System & maintenance", "系统与维护", c);
+    }
+
+    private View performance() {
+        LinearLayout c = content();
+        Map<String, String> cfg = HostLink.kv(HostLink.KFB + "settings");
+        addBackgroundApps(group(c, "后台应用"));
+        LinearLayout cp = group(c, "应用预编译");
+        boolean autoComp = !"off".equals(cfg.get("APP_COMPILE"));
+        add(cp, Blocks.row(a, "自动预编译新装应用", "Auto AOT compile", toggle(autoComp, new Icons.Toggle.Listener() {
+            @Override public void onToggle(boolean on) { host("APP_COMPILE=" + (on ? "auto" : "off")); } })));
+        final TextView compBtn = Blocks.button(a, "立即优化", false, null);
+        final TextView compNote = Ui.text(a, compileSummary(), 13, false);
+        compNote.setPadding(dp(12), dp(4), dp(12), dp(10));
+        compBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                HostLink.cmd("compile all");
+                compNote.setText("已提交后台编译，正在检查待优化的应用…");
+                VeraToast.show(a, "已开始后台应用预编译");
+            }
+        });
+        add(cp, Blocks.row(a, "立即优化全部应用", "Compile apps now", compBtn));
+        cp.addView(compNote);
+        return shell("Application performance", "应用性能", c);
+    }
+
+    private View diagnostics() {
+        LinearLayout c = content();
+        LinearLayout g = group(c, "状态与日志");
+        final boolean hasWeRead = a.findApp("com.tencent.weread.eink") != null;
+        add(g, Blocks.navRow(a, "系统运行状态与维护", hasWeRead ? "内存 · CPU · 微信读书维护" : "内存 · CPU · USB · 蓝牙", new View.OnClickListener() {
+            @Override public void onClick(View v) { wrMaintDialog(hasWeRead); } }));
+        add(g, Blocks.navRow(a, "导出诊断日志包", "保存到 Kobo 盘根目录", new View.OnClickListener() {
+            @Override public void onClick(View v) { diagExportDialog(); } }));
+        add(g, Blocks.navRow(a, "保存完整系统日志", "保存到 Diagnostics，可能包含书名和网址", new View.OnClickListener() {
+            @Override public void onClick(View v) { HostLink.cmd("diag"); VeraToast.show(a, "正在收集系统日志…"); } }));
+        add(g, Blocks.navRow(a, "使用统计", "查看本机阅读时长和电量", new View.OnClickListener() {
+            @Override public void onClick(View v) { a.startActivity(new Intent(a, StatsActivity.class)); } }));
+        addPowerActions(group(c, "设备操作"));
+        return shell("Diagnostics", "运行诊断", c);
+    }
+
+    private View deviceInfo() {
+        LinearLayout c = content();
+        Map<String, String> st = HostLink.kv(HostLink.CTL + "status");
+        LinearLayout g = group(c, "系统信息");
+        String instance = st.get("instance");
+        String name = "veradroid-libra2-dev".equals(instance) ? "开发版"
+            : "Veradroid-Libra2".equals(instance) ? "安装版" : instance;
+        if (name != null && !name.isEmpty()) add(g, Blocks.row(a, "运行实例", "Instance", Ui.text(a, name, 15, false)));
+        String version = st.get("sysversion");
+        if (version != null && !version.isEmpty()) add(g, Blocks.row(a, "VeraDroid 版本", "VeraDroid version", Ui.text(a, version, 15, false)));
+        addDeviceDetails(g);
+        addClock(group(c, "日期与时间"), HostLink.kv(HostLink.KFB + "settings"));
+        return shell("Device information", "设备信息", c);
+    }
+
+    private void addDeviceDetails(LinearLayout g) {
         android.app.ActivityManager am = (android.app.ActivityManager) a.getSystemService(android.content.Context.ACTIVITY_SERVICE);
         android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
         am.getMemoryInfo(mi);
@@ -764,7 +934,6 @@ final class BlocksSettings {
         add(g, Blocks.row(a, "内存", "Memory", Ui.text(a, (mi.availMem >> 20) + " / " + (mi.totalMem >> 20) + " MB 可用", 15, false)));
         add(g, Blocks.row(a, "原作者", "Original author", Ui.text(a, "ajie · wenjin.jp", 15, false)));
         add(g, Blocks.row(a, "kobo系统移植优化", "Kobo port", Ui.text(a, "Scokyfei", 15, false)));
-        return shell("System / maintenance", "系统与维护", c);
     }
 
     private static String readWrMaint() {
