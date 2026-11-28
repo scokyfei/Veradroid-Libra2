@@ -901,10 +901,11 @@ public final class KoboWeReadOpt {
     /* ---------------------------------------------------------------------- */
     private static final class SyncThrottle implements Runnable, InvocationHandler {
         private static final long WINDOW_MS = 12L * 3600 * 1000;
+        private static final long PAGING_MS = 30 * 1000L;
         private static final String[][] TARGETS = {
             { "holder:getBookDetailService", "com.tencent.weread.bookdetailservice.model.BaseBookDetailService", "LoadBookLightRead", "0" },
             { "of:com.tencent.weread.bestmarkcontentservice.model.BestMarkContentService", "com.tencent.weread.bestmarkcontentservice.model.BaseBestMarkContentService", "LoadBestBookMarks", "0" },
-            { "holder:getBookReviewListService", "com.tencent.weread.bookreviewlistservice.model.BaseBookReviewListService", "LoadBookChapterReviewList", "0,1" },
+            { "holder:getBookReviewListService", "com.tencent.weread.bookreviewlistservice.model.BaseBookReviewListService", "LoadBookChapterReviewList", "0,1,2" },
         };
         private final Application app;
         private final Handler handler;
@@ -912,12 +913,18 @@ public final class KoboWeReadOpt {
         private final Map<Object, Object> real = new IdentityHashMap<Object, Object>();
         private final Map<String, Long> last = new HashMap<String, Long>();
         private File store;
-        private Method emptyMethod;
+        private ClassLoader loader;
+        private Class<?> obsClass, action1Class;
+        private Method emptyMethod, doOnNextMethod;
         private int polls, passed, skipped;
 
         private SyncThrottle(Application app, Handler h) { this.app = app; this.handler = h; }
 
         static void start(Application app) {
+            if (new File("/data/local/tmp/kobo-syncthrottle-disabled").exists()) {
+                Log.i(TAG, "SYNC_THROTTLE disabled");
+                return;
+            }
             Handler h = new Handler(Looper.getMainLooper());
             h.postDelayed(new SyncThrottle(app, h), 500);
         }
@@ -937,9 +944,19 @@ public final class KoboWeReadOpt {
         }
 
         private void install(ClassLoader cl, File file) throws Exception {
+            loader = cl;
             store = file;
             load();
-            emptyMethod = Class.forName("rx.Observable", true, cl).getMethod("empty");
+            obsClass = Class.forName("rx.Observable", true, cl);
+            emptyMethod = obsClass.getMethod("empty");
+            try {
+                action1Class = Class.forName("rx.functions.Action1", false, cl);
+                doOnNextMethod = obsClass.getMethod("doOnNext", action1Class);
+            } catch (Exception | LinkageError err) {
+                action1Class = null;
+                doOnNextMethod = null;
+                Log.w(TAG, "SYNC_THROTTLE doOnNext unavailable err=" + err);
+            }
             Object holder = Class.forName("com.tencent.weread.serviceholder.ServiceHolder", true, cl).getField("INSTANCE").get(null);
             Object companion = Class.forName("com.tencent.weread.network.WRKotlinService", true, cl).getField("Companion").get(null);
             int wrapped = 0;
@@ -980,31 +997,67 @@ public final class KoboWeReadOpt {
             Object target;
             synchronized (this) { row = targets.get(proxy); target = real.get(proxy); }
             if (target == null) throw new IllegalStateException("SyncThrottle: unknown proxy");
-            if (row != null && method.getName().equals(row[2]) && args != null) {
+            try {
+                if (row == null || !method.getName().equals(row[2]) || args == null) {
+                    return method.invoke(target, args);
+                }
                 StringBuilder key = new StringBuilder(row[2]);
                 for (String idx : row[3].split(",")) {
                     int k = Integer.parseInt(idx);
                     key.append('/').append(k < args.length ? args[k] : "?");
                 }
-                String k = key.toString();
+                final String k = key.toString();
                 long now = System.currentTimeMillis();
                 boolean pass;
                 synchronized (this) {
                     Long t = last.get(k);
-                    pass = t == null || now - t >= WINDOW_MS || now < t;
-                    if (pass) {
-                        last.put(k, now);
-                        save(now);
-                        passed++;
-                    } else {
-                        skipped++;
-                    }
+                    pass = t == null || now - t >= WINDOW_MS || now < t || now - t < PAGING_MS;
+                    if (pass) passed++;
+                    else skipped++;
+                    Log.i(TAG, "SYNC_THROTTLE " + (pass ? "pass " : "skip ") + k + " passed=" + passed + " skipped=" + skipped);
                 }
-                Log.i(TAG, "SYNC_THROTTLE " + (pass ? "pass " : "skip ") + k + " passed=" + passed + " skipped=" + skipped);
                 if (!pass) return emptyMethod.invoke(null);
+                Object res = method.invoke(target, args);
+                if (res != null && obsClass != null && obsClass.isInstance(res)
+                        && doOnNextMethod != null && action1Class != null) {
+                    try {
+                        Object action = Proxy.newProxyInstance(loader, new Class<?>[] { action1Class },
+                                new InvocationHandler() {
+                                    public Object invoke(Object actionProxy, Method actionMethod, Object[] actionArgs) {
+                                        String name = actionMethod.getName();
+                                        if (actionMethod.getDeclaringClass() == Object.class) {
+                                            if ("equals".equals(name)) return actionProxy == actionArgs[0];
+                                            if ("hashCode".equals(name)) return System.identityHashCode(actionProxy);
+                                            if ("toString".equals(name)) {
+                                                return "SyncThrottle.Action1@" + Integer.toHexString(System.identityHashCode(actionProxy));
+                                            }
+                                        }
+                                        if ("call".equals(name)) recordSuccess(k);
+                                        return null;
+                                    }
+                                });
+                        res = doOnNextMethod.invoke(res, action);
+                    } catch (Exception | LinkageError err) {
+                        Log.w(TAG, "SYNC_THROTTLE doOnNext err=" + err);
+                    }
+                } else {
+                    recordSuccess(k);
+                }
+                return res;
+            } catch (InvocationTargetException e) {
+                throw e.getCause();
             }
-            try { return method.invoke(target, args); }
-            catch (InvocationTargetException e) { throw e.getCause(); }
+        }
+
+        private void recordSuccess(String k) {
+            long doneAt = System.currentTimeMillis();
+            synchronized (this) {
+                Long prev = last.get(k);
+                if (prev == null || doneAt - prev >= PAGING_MS || doneAt < prev) {
+                    last.put(k, doneAt);
+                    save(doneAt);
+                }
+            }
         }
 
         private void load() {
@@ -1016,17 +1069,20 @@ public final class KoboWeReadOpt {
                     int n = 0, r;
                     while (n < b.length && (r = in.read(b, n, b.length - n)) > 0) n += r;
                 } finally { in.close(); }
+                long now = System.currentTimeMillis();
                 for (String line : new String(b, "UTF-8").split("\n")) {
                     int tab = line.indexOf('\t');
                     if (tab > 0) {
                         try {
                             String k = line.substring(tab + 1);
+                            long ts = Long.parseLong(line.substring(0, tab));
+                            if (now - ts >= WINDOW_MS || now < ts) continue;
                             if (k.startsWith("LoadBookChapterReviewList/")) {
                                 int s1 = k.indexOf('/', 26);
                                 int s2 = s1 > 0 ? k.indexOf('/', s1 + 1) : -1;
-                                if (s2 > 0) k = k.substring(0, s2);
+                                if (s2 <= 0 || s2 + 1 >= k.length()) continue;
                             }
-                            last.put(k, Long.parseLong(line.substring(0, tab)));
+                            last.put(k, ts);
                         } catch (NumberFormatException ignored) {}
                     }
                 }

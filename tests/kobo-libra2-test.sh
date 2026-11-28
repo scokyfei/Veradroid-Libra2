@@ -198,6 +198,9 @@ grep -q 'kobo-weread-opt.jar' "$TOP/host/kobo/boot/lib/container.sh" \
     && grep -q 'FontSizeCache' "$TOP/tools/kobo/weread-opt/KoboWeReadOpt.java" \
     && grep -q 'FontMap' "$TOP/tools/kobo/weread-opt/KoboWeReadOpt.java" \
     && grep -q 'SyncThrottle' "$TOP/tools/kobo/weread-opt/KoboWeReadOpt.java" \
+    && grep -q '"LoadBookChapterReviewList", "0,1,2"' "$TOP/tools/kobo/weread-opt/KoboWeReadOpt.java" \
+    && grep -q 'PAGING_MS' "$TOP/tools/kobo/weread-opt/KoboWeReadOpt.java" \
+    && grep -q 'doOnNext' "$TOP/tools/kobo/weread-opt/KoboWeReadOpt.java" \
     && grep -q 'MarkUsersCache' "$TOP/tools/kobo/weread-opt/KoboWeReadOpt.java" \
     && grep -q 'ChapterPrefetch' "$TOP/tools/kobo/weread-opt/KoboWeReadOpt.java" \
     && grep -q 'MemoryTrim' "$TOP/tools/kobo/weread-opt/KoboWeReadOpt.java" \
