@@ -34,7 +34,8 @@ input_touch_start() {
     gestures_write
 
     ge=${TOUCH_EDGE_PX:-120}; case "$ge" in ''|*[!0-9]*) ge=120 ;; esac
-    getop=${TOUCH_EDGE_TOP_PX:-52}; case "$getop" in ''|*[!0-9]*) getop=52 ;; esac
+    getop=${TOUCH_EDGE_TOP_PX:-120}; case "$getop" in ''|*[!0-9]*) getop=120 ;; esac
+    gehold=${TOUCH_EDGE_HOLD_MS:-140}; case "$gehold" in ''|*[!0-9]*) gehold=140 ;; esac
     extra=
     [ "${TOUCH_SWAP_XY:-1}" = 1 ] && extra="$extra --swap-xy"
     [ "${TOUCH_FLIP_X:-0}" = 1 ] && extra="$extra --flip-x"
@@ -45,7 +46,7 @@ input_touch_start() {
     "$VD/bin/veradroid-input" "$REAL" "$W/input.log" "$VD/boot/action.sh" \
         --w "${viewWidth:-1264}" --h "${viewHeight:-1680}" \
         --edge "$ge" --edge-top "$getop" --window "${G_WINDOW:-25}" \
-        --edge-hold $((ge / 2)) --edge-swipe $((ge * 2 / 3)) \
+        --edge-hold "$gehold" --edge-swipe $((ge * 2 / 3)) \
         --edge-back "${KFB_EDGE_BACK:-1}" --corner-ms 2000 \
         --flag "$W/nogestures" --inject "$W/inject" \
         --gconf "$W/gestures" --fg "$X/fg" \

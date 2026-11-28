@@ -481,7 +481,10 @@ static void action(const char *name, const char *arg)
         struct sched_param sp0;
         memset(&sp0, 0, sizeof(sp0));
         sched_setscheduler(0, SCHED_OTHER, &sp0);
-        setpriority(PRIO_PROCESS, 0, 0);
+        int interactive = !strcmp(name, "panel") || !strcmp(name, "home") ||
+                          !strcmp(name, "switch") || !strcmp(name, "back") ||
+                          !strcmp(name, "appopt") || !strcmp(name, "eb");
+        setpriority(PRIO_PROCESS, 0, interactive ? -4 : 0);
         setsid();
         execlp("sh", "sh", ACT, name, arg ? arg : "", (char *)NULL);
         _exit(127);

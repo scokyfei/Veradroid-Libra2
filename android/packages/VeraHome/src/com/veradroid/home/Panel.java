@@ -41,6 +41,7 @@ import java.util.Map;
  */
 final class Panel {
     private static Panel instance;
+    private static long lastOpenAt;
 
     /** 打开面板（已经开着就什么都不做）。任何线程以外的地方都从主线程调。 */
     /** 打开面板时前台的 activity（包名/类名，不算 PanelActivity）。前台换成别的 activity（按了 HOME、切了应用、开了新页面）就收起面板。 */
@@ -55,6 +56,7 @@ final class Panel {
         // 拿旧值当“打开时在前台的页面”，下一次检查一看前台“变了”就把刚打开的面板收起（Voyage 模拟器：打开 2.5 秒自己收起）
         String top = HostService.topActivity(c);
         openedOver = top != null && !top.endsWith("/com.veradroid.home.PanelActivity") ? top : HostService.fgAct;
+        lastOpenAt = android.os.SystemClock.uptimeMillis();
         if (Blocks.on(c)) { if (instance != null && instance.showing) instance.finish(); BlocksPanel.open(c); return; }
         BlocksPanel.close();
         Context app = c.getApplicationContext();
@@ -66,8 +68,17 @@ final class Panel {
         instance.open();
     }
 
-    static void close() { openedOver = null; if (instance != null) instance.finish(); BlocksPanel.close(); }
+    static void close() {
+        lastOpenAt = 0L;
+        openedOver = null;
+        if (instance != null) instance.finish();
+        BlocksPanel.close();
+    }
     static boolean isOpen() { return (instance != null && instance.showing) || BlocksPanel.isOpen(); }
+    static boolean recentlyOpened(long ms) {
+        long dt = android.os.SystemClock.uptimeMillis() - lastOpenAt;
+        return isOpen() && lastOpenAt > 0L && dt >= 0L && dt < ms;
+    }
 
     private final Context ctx;
     private final WindowManager wm;

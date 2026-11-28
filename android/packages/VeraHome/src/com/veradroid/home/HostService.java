@@ -282,8 +282,13 @@ public class HostService extends Service {
             String act = name.substring(4);
             if (act.equals("lock")) { LockScreen.show(this); return; }
             if (LockScreen.showing()) return;   // 锁着时不让手势打开面板 / 切换应用 / 回桌面（回 Kobo 由宿主自己做，不经过这里）
-            if (act.equals("panel")) { if (Panel.isOpen()) Panel.close(); else Panel.open(this); }
-            else if (Panel.isOpen() && act.equals("back")) Panel.close();
+            if (act.equals("panel")) {
+                if (Panel.isOpen()) {
+                    if (!Panel.recentlyOpened(1500L)) Panel.close();
+                } else {
+                    Panel.open(this);
+                }
+            } else if (Panel.isOpen() && act.equals("back")) Panel.close();
             else if (act.equals("switch")) { Panel.close(); start(SwitcherActivity.class); }
             else if (act.equals("appopt")) appOpt();
             else if (act.equals("home")) { Panel.close(); goHome(false); }
