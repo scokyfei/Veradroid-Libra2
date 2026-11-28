@@ -103,6 +103,33 @@ FB=/sys/class/graphics/fb0
 DOCS_DIR=/mnt/onboard/Documents
 KLIB_MP=/kindle_library
 
+# Publish a complete VeraHome-owned trigger into the sticky ctl directory.
+ctl_emit() {
+    local vh_uid mode tmp
+    [ -d "$X/ctl" ] || return 1
+    vh_uid=
+    { IFS= read -r vh_uid < "$W/verahome.uid"; } 2>/dev/null || vh_uid=
+    case "$vh_uid" in
+        ''|*[!0-9]*) vh_uid=$(stat -c '%g' "$X/ctl/cmd" 2>/dev/null) ;;
+        *) [ "$vh_uid" -gt 0 ] 2>/dev/null || vh_uid=$(stat -c '%g' "$X/ctl/cmd" 2>/dev/null) ;;
+    esac
+    tmp=$(umask 077; mktemp "$W/.ctl.$1.XXXXXX") || return 1
+    if [ "$#" -ge 2 ] && ! printf '%s\n' "$2" > "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    mode=0644
+    case "$vh_uid" in
+        ''|*[!0-9]*) ;;
+        *) [ "$vh_uid" -gt 0 ] 2>/dev/null && mode=0660 ;;
+    esac
+    chmod "$mode" "$tmp" &&
+        { [ "$mode" = 0644 ] || chown "$vh_uid:$vh_uid" "$tmp"; } &&
+        mv -f "$tmp" "$X/ctl/$1" && return 0
+    rm -f "$tmp"
+    return 1
+}
+
 [ -f "$VD/boot/lib/kobo.sh" ] && . "$VD/boot/lib/kobo.sh"
 
 # ART virtual address layout: legacy 0.8.7+ images set ro.vd.artbase=0x30000000.

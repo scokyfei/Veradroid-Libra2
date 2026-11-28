@@ -84,6 +84,7 @@ public class VeraImeService extends InputMethodService {
     private PinyinDict dict;
     private PinyinDecoder decoder;
     private UserDict user;
+    private boolean engineLoadAttempted;
     /** a candidate chosen for the first part of the pinyin; the rest is still being chosen */
     private static final class Pick {
         final String text, raw;
@@ -110,7 +111,6 @@ public class VeraImeService extends InputMethodService {
         SharedPreferences sp = getSharedPreferences("ime", MODE_PRIVATE);
         predictOn = sp.getBoolean("predict", true);
         learnOn = sp.getBoolean("learn", true);
-        openEngine();
     }
 
     private int dp(float v) {
@@ -291,14 +291,15 @@ public class VeraImeService extends InputMethodService {
 
     @Override public void onStartInputView(EditorInfo info, boolean restarting) {
         super.onStartInputView(info, restarting);
+        ensureEngine();
         boolean back = editHiddenAt > 0 && SystemClock.uptimeMillis() - editHiddenAt < 2000
             && info != null && editHiddenPkg != null && editHiddenPkg.equals(info.packageName);
         editHiddenAt = 0;
         if (back && !editMode && root != null) {
             editMode = true;
             buildKeyboard();
-            updateCandidates();
         }
+        updateCandidates();
     }
 
     @Override public void onFinishInput() {
@@ -307,6 +308,32 @@ public class VeraImeService extends InputMethodService {
         predictions = null;
         saveUser();
         super.onFinishInput();
+    }
+
+    @Override public void onDestroy() {
+        saveUser();
+        super.onDestroy();
+    }
+
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level < TRIM_MEMORY_UI_HIDDEN || isInputViewShown()
+                || (dict == null && decoder == null && user == null)) return;
+        saveUser();
+        // The disk queue will finish pending saves before the next engine load.
+        userRevision++;
+        savingRevision = -1;
+        pinyin.setLength(0);
+        picks.clear();
+        predictions = null;
+        clearContext();
+        justPicked = false;
+        if (bar != null) bar.setSource(null);
+        decoder = null;
+        dict = null;
+        user = null;
+        engineLoadAttempted = false;
+        Log.i(TAG, "trimmed pinyin engine (level=" + level + ")");
     }
 
     /** The cursor moved somewhere we did not put it: the last commit is no context any more, 联想 goes away. */
@@ -350,7 +377,9 @@ public class VeraImeService extends InputMethodService {
         }
     }
 
-    private void openEngine() {
+    private void ensureEngine() {
+        if (engineLoadAttempted) return;
+        engineLoadAttempted = true;
         long t0 = SystemClock.uptimeMillis();
         String source = "VPY1";
         try {
@@ -450,6 +479,7 @@ public class VeraImeService extends InputMethodService {
     }
 
     private void clearUser() {
+        ensureEngine();
         USER_GENERATION.incrementAndGet();
         userRevision++;
         if (user != null) user.clear();
@@ -479,7 +509,8 @@ public class VeraImeService extends InputMethodService {
             bar.setSource(null);
             return;
         }
-        if (decoder == null) {
+        if (composingNow()) ensureEngine();
+        if (engineLoadAttempted && decoder == null) {
             composing.setText(pinyin.length() == 0 ? "拼音词库不可用" : "拼音词库不可用 · " + pinyin);
             bar.setSource(null);
             return;
@@ -512,6 +543,7 @@ public class VeraImeService extends InputMethodService {
 
     /** A candidate was tapped (or chosen with space / punctuation). */
     private void pick(int index) {
+        ensureEngine();
         if (!composingNow()) {
             List<PinyinDecoder.Cand> p = predictions;
             if (p == null || index >= p.size()) return;
@@ -549,6 +581,7 @@ public class VeraImeService extends InputMethodService {
 
     /** Everything is chosen: commit it, learn it, show what may follow. */
     private void finish() {
+        ensureEngine();
         StringBuilder t = new StringBuilder();
         for (Pick p : picks) t.append(p.text);
         String text = t.toString();
@@ -571,7 +604,7 @@ public class VeraImeService extends InputMethodService {
             userRevision++;
         }
         int last = picks.isEmpty() ? -1 : picks.get(picks.size() - 1).cand.lastId();
-        if (last < 0 && decoder != null && !picks.isEmpty() && text.length() > 0) {
+        if (last < 0 && dict != null && decoder != null && !picks.isEmpty() && text.length() > 0) {
             // a phrase of the user's own: the dictionary's followers of its last character
             int[] syl = decoder.syllables(picks.get(picks.size() - 1).cand);
             if (syl != null && syl.length > 0) last = dict.find(new int[] { syl[syl.length - 1] }, text.substring(text.length() - 1));
@@ -589,6 +622,7 @@ public class VeraImeService extends InputMethodService {
 
     /** choose the best candidate until nothing is left (space, punctuation) */
     private void finishAll() {
+        if (composingNow()) ensureEngine();
         for (int guard = 0; guard < 64 && hasLetters(); guard++) {
             if (decoder == null || (decoder.decode(pinyin.toString(), contextId()) != null && !decoder.has(0))) {
                 picks.add(new Pick(pinyin.toString().replace("'", ""), pinyin.toString(), new PinyinDecoder.Cand()));
@@ -604,6 +638,7 @@ public class VeraImeService extends InputMethodService {
     /** 联想: what may follow the last commit, in the bar */
     private void suggest() {
         predictions = null;
+        if (predictOn && (ctxId >= 0 || ctxText != null)) ensureEngine();
         if (predictOn && decoder != null && (ctxId >= 0 || ctxText != null)) {
             long t0 = SystemClock.uptimeMillis();
             List<PinyinDecoder.Cand> p = decoder.predict(ctxId, ctxText, 40);
@@ -682,6 +717,7 @@ public class VeraImeService extends InputMethodService {
     }
 
     private String clearLabel() {
+        ensureEngine();
         int n = user == null ? 0 : user.phraseCount() + user.pairCount();
         return "清除输入记录（" + n + " 条）";
     }
@@ -1209,6 +1245,7 @@ public class VeraImeService extends InputMethodService {
     /** space: the first candidate (normally the whole sentence); nothing typed: a space */
     private void space() {
         if (chinese && composingNow()) {
+            ensureEngine();
             if (decoder != null && hasLetters() && decoder.has(0)) pick(0);
             else finishAll();
             return;

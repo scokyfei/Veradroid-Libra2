@@ -110,9 +110,12 @@ st_notify() { mkdir -p "$VD/state" 2>/dev/null || true; _sn_t="$ST_NOTIFY.tmp.$$
 st_notify_last() { st_notify "result $(sed -n 's/^result=//p' "$ST_LAST" | tr -cd 'a-z') $(sed -n 's/^op=//p' "$ST_LAST" | tr -cd 'a-z') $(sed -n 's/^from=//p' "$ST_LAST" | tr -cd '0-9') $(sed -n 's/^to=//p' "$ST_LAST" | tr -cd '0-9')"; }
 
 st_notify_flush() {
+    local message
     [ -f "$ST_NOTIFY" ] && [ -d "$X/ctl" ] && [ -f "$W/booted" ] || return 0
-    _snf_t="$X/ctl/storage.notice.tmp.$$"
-    cp "$ST_NOTIFY" "$_snf_t" 2>/dev/null && chmod 644 "$_snf_t" && mv -f "$_snf_t" "$X/ctl/storage.notice" && rm -f "$ST_NOTIFY" || rm -f "$_snf_t" 2>/dev/null
+    { IFS= read -r message < "$ST_NOTIFY"; } 2>/dev/null || return 0
+    if ctl_emit storage.notice "$message" 2>/dev/null; then
+        rm -f "$ST_NOTIFY"
+    fi
 }
 
 st_check() {

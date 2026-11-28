@@ -48,7 +48,12 @@ fi
 
 echo "== $(date) start (Kobo Libra 2) app=${1:-$SYSTEM_APP}"
 APP=${1:-$SYSTEM_APP}
-open_app() { echo "$APP" > "$X/ctl/app.tmp" && mv -f "$X/ctl/app.tmp" "$X/ctl/app"; t "open: $APP"; }
+open_app() {
+    if ctl_emit app "$APP"; then
+        case "$APP" in home|com.veradroid.home) ;; *) input_launch_uncap ;; esac
+        t "open: $APP"
+    fi
+}
 
 start_helpers() {
     kill "$(cat "$W/cmd.pid" 2>/dev/null)" "$(cat "$W/guard.pid" 2>/dev/null)" 2>/dev/null || true
@@ -238,7 +243,7 @@ net_start
 type usb_mtp_stop >/dev/null 2>&1 && usb_mtp_stop
 settings_publish
 type bt_restore_boot >/dev/null 2>&1 && bt_restore_boot
-echo "$APP" > "$X/ctl/app"
+open_app
 splash_update 20
 dedup_start
 

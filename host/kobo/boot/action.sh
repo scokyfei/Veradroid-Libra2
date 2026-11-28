@@ -28,6 +28,33 @@ fi
 send() { kill -0 "$(cat "$W/cmd.pid" 2>/dev/null)" 2>/dev/null || return 0; ( echo "$1" > "$X/ctl/cmd" ) & }
 power_send() { [ -p "$W/power.fifo" ] && ( echo "$1" > "$W/power.fifo" ) & }
 
+# Keep this helper in sync with lib/common.sh without loading it for actions.
+ctl_emit() {
+    local vh_uid mode tmp
+    [ -d "$X/ctl" ] || return 1
+    vh_uid=
+    { IFS= read -r vh_uid < "$W/verahome.uid"; } 2>/dev/null || vh_uid=
+    case "$vh_uid" in
+        ''|*[!0-9]*) vh_uid=$(stat -c '%g' "$X/ctl/cmd" 2>/dev/null) ;;
+        *) [ "$vh_uid" -gt 0 ] 2>/dev/null || vh_uid=$(stat -c '%g' "$X/ctl/cmd" 2>/dev/null) ;;
+    esac
+    tmp=$(umask 077; mktemp "$W/.ctl.$1.XXXXXX") || return 1
+    if [ "$#" -ge 2 ] && ! printf '%s\n' "$2" > "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    mode=0644
+    case "$vh_uid" in
+        ''|*[!0-9]*) ;;
+        *) [ "$vh_uid" -gt 0 ] 2>/dev/null && mode=0660 ;;
+    esac
+    chmod "$mode" "$tmp" &&
+        { [ "$mode" = 0644 ] || chown "$vh_uid:$vh_uid" "$tmp"; } &&
+        mv -f "$tmp" "$X/ctl/$1" && return 0
+    rm -f "$tmp"
+    return 1
+}
+
 POS=t
 # Skip the optional badge if neither timeout syntax is available.
 fifo_put() {
@@ -88,7 +115,7 @@ run_action() {
         ''|none) ;;
         back|home|panel|switch|appopt)
             case "$1" in back) hint back "BACK|返回" ;; home) hint home "HOME|桌面" ;; panel) hint panel "PANEL|面板" ;; switch) hint switch "SWITCH APPS|切换" ;; esac
-            touch "$X/ctl/act.$1"; watch_ctl "act.$1" ;;
+            ctl_emit "act.$1" && watch_ctl "act.$1" ;;
         kindle|return) hint kindle "KOBO|返回 Kobo"; send exit ;;
         clear|refresh) hint clear "REFRESH|清残影"; [ -p "$X/epd.fifo" ] && kill -0 "$(cat "$W/epd.pid" 2>/dev/null)" 2>/dev/null && fifo_put FULL ;;
         invert) hint invert "INVERT|反色"; send invert ;;
@@ -108,7 +135,7 @@ run_action() {
             else hint wifi "WI-FI|Wi-Fi 开"; send "wifi 1"; fi ;;
         app.*)
             pkg=${1#app.}
-            case "$pkg" in ''|*[!A-Za-z0-9._]*) ;; *) hint app "OPEN APP|打开应用"; echo "$pkg" > "$X/ctl/app.tmp" && mv -f "$X/ctl/app.tmp" "$X/ctl/app"; watch_ctl app ;; esac ;;
+            case "$pkg" in ''|*[!A-Za-z0-9._]*) ;; *) hint app "OPEN APP|打开应用"; ctl_emit app "$pkg" && watch_ctl app ;; esac ;;
     esac
 }
 

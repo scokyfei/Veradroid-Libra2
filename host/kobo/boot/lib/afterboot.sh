@@ -133,7 +133,8 @@ apk_failed() { # $1 = apk  $2 = 原因（中文）  $3 = pm 原始输出（可�
 notice() {
     [ -d $X/ctl ] || return 0
     n=$(date +%s)$$
-    printf '%s\n%s\n' "$1" "$2" > $X/ctl/notice.$n.tmp && chmod 666 $X/ctl/notice.$n.tmp && mv -f $X/ctl/notice.$n.tmp $X/ctl/notice.$n
+    ctl_emit "notice.$n" "$1
+$2"
 }
 
 # 开机完成后的数据自检：检查 PackageManager 是否在本次开机误删了用户 0 的数据（uiderrors.txt 里新出现 "Destroying user"）。

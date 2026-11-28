@@ -70,7 +70,7 @@
  *   and no screen change, and leaves the file --idle-mark. On the next touch-down, before the frame is forwarded, this
  *   program writes THAWED to --idle-freezer (the container's freezer.state), wakes the container's network helper
  *   (SIGCONT to the pid in --slirp-pid) and removes the mark: Android's input reader then reads the queued touch as usual.
- *   --touch-stamp FILE gets its modification time set on every touch-down (the host's "last input" clock).
+ *   --touch-stamp FILE and --touch-stamp2 FILE track touch-downs and key presses by modification time.
  *
  * Stuck contacts: Android must never keep a contact down that the panel no longer has. Every frame
  *   read from a protocol-B panel names its slot (ABS_MT_SLOT is added when the driver left it out), so frames that a
@@ -443,10 +443,28 @@ static void emit(int fd, int type, int code, int value)
     if (write(fd, &e, sizeof(e)) < 0) { /* device gone */ }
 }
 
+static void key_emit(int code, int val, int type)
+{
+    struct input_event event = {
+        .type = type,
+        .code = type == EV_KEY ? code : SYN_REPORT,
+        .value = type == EV_KEY ? val : 0,
+    };
+    ssize_t n;
+    do { n = write(kfd, &event, sizeof(event)); } while (n < 0 && errno == EINTR);
+    if (n != (ssize_t)sizeof(event))
+        logf_("key_tap write failed: code=%d val=%d (%s)", code, val,
+              n < 0 ? strerror(errno) : "short write");
+}
+
 static void key_tap(int code)
 {
-    emit(kfd, EV_KEY, code, 1); emit(kfd, EV_SYN, SYN_REPORT, 0);
-    emit(kfd, EV_KEY, code, 0); emit(kfd, EV_SYN, SYN_REPORT, 0);
+    if (kfd < 0) return;
+    key_emit(code, 1, EV_KEY);
+    key_emit(code, 1, EV_SYN);
+    usleep(12000);
+    key_emit(code, 0, EV_KEY);
+    key_emit(code, 0, EV_SYN);
 }
 
 static void epd_dir(int dir);
@@ -806,6 +824,7 @@ static int idle_cap_probed = 0, idle_cap_on = 0;
 static char idle_cap_orig[24], idle_cap_target[24];
 static unsigned long n_idle_cap = 0;
 static long long last_activity_ms = 0;
+static long long launch_uncap_until = 0;
 static int fl_dimmed = 0, fl_saved_br = 0;
 static void el_init(void);
 static int el_read(int side);
@@ -909,10 +928,34 @@ static void boost_end(void)
 
 /* ---- idle freeze: thaw on touch (see the header) ---- */
 static const char *IDLE_MARK = NULL, *IDLE_FZ = NULL, *SLIRP_PID = NULL, *TOUCH_STAMP = NULL;
+static const char *TOUCH_STAMP2 = NULL;
 static unsigned long n_thaw = 0;
+
+static void touch_stamp(const char *path)
+{
+    if (!path) return;
+    const int flags = O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+    int fd = open(path, flags);
+    if (fd < 0 && errno == ENOENT) {
+        fd = open(path, flags | O_CREAT | O_EXCL, 0644);
+        if (fd >= 0) fchmod(fd, 0644);
+        else if (errno == EEXIST) fd = open(path, flags);
+    }
+    if (fd >= 0) {
+        futimens(fd, NULL);
+        close(fd);
+    }
+}
+
+static void touch_stamps(void)
+{
+    touch_stamp(TOUCH_STAMP);
+    touch_stamp(TOUCH_STAMP2);
+}
+
 static void idle_thaw(void)
 {
-    if (TOUCH_STAMP) { int fd = open(TOUCH_STAMP, O_WRONLY | O_CREAT, 0644); if (fd >= 0) { futimens(fd, NULL); close(fd); } }
+    touch_stamps();
     if (!IDLE_MARK || !IDLE_FZ || access(IDLE_MARK, F_OK) != 0) return;
     struct timespec a, b;
     clock_gettime(CLOCK_MONOTONIC, &a);
@@ -1831,6 +1874,17 @@ static void inject_cmd(int fd)
     char *save = NULL;
     for (char *line = strtok_r(buf, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
         int x1, y1, x2, y2, ms;
+        if (!strncmp(line, "launch", 6) && (line[6] == 0 || line[6] == ' ')) {
+            char *end;
+            long duration = strtol(line + 6, &end, 10);
+            if (end == line + 6) duration = 20000;
+            ms = duration < 1000 ? 1000 : duration > 30000 ? 30000 : (int)duration;
+            activity_touch();
+            long long until = now_ms() + ms;
+            if (until > launch_uncap_until) launch_uncap_until = until;
+            logf_("inject launch uncap %dms", ms);
+            continue;
+        }
         last_hw_ms = now_ms();
         if (!strncmp(line, "reset", 5) && (line[5] == 0 || line[5] == ' ')) {
             touch_reset(line[5] ? line + 6 : "host");
@@ -2101,7 +2155,11 @@ static void keydev_read(void)
                 continue;
             }
             if (ev.type != EV_KEY) continue;
-            if (ev.value == 1) input_state(state_active);
+            if (ev.value == 1) {
+                input_state(state_active);
+                if (key_sleeping || ev.code == KEY_POWER || ev.code == KEY_F1)
+                    touch_stamps();
+            }
             if (ev.code == KEY_POWER) {
                 /* A snapshot of a held power key must never arm a sleep/wake toggle. */
                 if (ev.value == 1) key_power_armed = 1;
@@ -2174,6 +2232,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--idle-freezer") && i + 1 < argc) IDLE_FZ = argv[++i];
         else if (!strcmp(argv[i], "--slirp-pid") && i + 1 < argc) SLIRP_PID = argv[++i];
         else if (!strcmp(argv[i], "--touch-stamp") && i + 1 < argc) TOUCH_STAMP = argv[++i];
+        else if (!strcmp(argv[i], "--touch-stamp2") && i + 1 < argc) TOUCH_STAMP2 = argv[++i];
         else if (!strcmp(argv[i], "--state") && i + 1 < argc) state_path = argv[++i];
         else if (!strcmp(argv[i], "--cpufreq") && i + 1 < argc) {   /* cpufreq dir of the CPU(s) to boost, e.g. /sys/devices/system/cpu/cpu0/cpufreq */
             const char *d = argv[++i];
@@ -2279,9 +2338,11 @@ int main(int argc, char **argv)
         long long now_t = now_ms();
         if (boost_until && now_t >= boost_until) boost_end();
         if (!last_activity_ms) last_activity_ms = now_t;
+        long long cap_at = last_activity_ms + IDLE_CAP_MS;
+        if (launch_uncap_until > cap_at) cap_at = launch_uncap_until;
         if (!paused && !is_sleeping() && !count_active()) {
             long long idle_ms = now_t - last_activity_ms;
-            if (!idle_cap_on && IDLE_CAP_MS > 0 && !boost_on && idle_ms >= IDLE_CAP_MS) idle_cap_begin();
+            if (!idle_cap_on && IDLE_CAP_MS > 0 && !boost_on && now_t >= cap_at) idle_cap_begin();
             if (!fl_dimmed && FL_TIMEOUT > 0 && idle_ms >= (long long)FL_TIMEOUT * 1000LL) {
                 el_init();
                 int cur_br = el_read(0);
@@ -2318,7 +2379,7 @@ int main(int argc, char **argv)
         if (!paused && !is_sleeping() && !count_active()) {
             long long idle_ms = now_t - last_activity_ms;
             if (!idle_cap_on && IDLE_CAP_MS > 0 && CPUFREQ_MAX[0] && (!idle_cap_probed || idle_cap_target[0])) {
-                long long left = IDLE_CAP_MS - idle_ms;
+                long long left = cap_at - now_t;
                 if (left < 10) left = 10;
                 if (pto < 0 || left < pto) pto = (int)(left > 60000 ? 60000 : left);
             }

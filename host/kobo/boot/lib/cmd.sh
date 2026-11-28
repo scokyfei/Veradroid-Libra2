@@ -1,6 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Host command listener ($X/ctl/cmd) for VeraDroid on Kobo Libra 2.
 
+input_launch_uncap() {
+    [ -p "$W/inject" ] && alive "$W/input.pid" || return 0
+    (
+        vd_timeout_init
+        [ "$VD_TMO_STYLE" != none ] || exit 0
+        vd_timeout 1 sh -c 'printf "%s\n" "launch 20000" > "$1"' sh "$W/inject"
+    ) </dev/null >/dev/null 2>&1 &
+}
+
 numeric() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; }
 [ -f "$VD/boot/lib/appprof.sh" ] && . "$VD/boot/lib/appprof.sh"
 
@@ -122,7 +131,7 @@ opt_run() {
 
 cmd_listen() {
     cmdfifo=$X/ctl/cmd
-    cmd_fifo_permissions prepare || { t "cmd: cannot secure $cmdfifo"; return 1; }
+    cmd_fifo_permissions listen || { t "cmd: cannot secure $cmdfifo"; return 1; }
     exec 3<>"$cmdfifo" || return 1
     { IFS= read -r _bgtrim_fg < "$X/fg"; } 2>/dev/null || _bgtrim_fg=
     while :; do
@@ -202,7 +211,11 @@ cmd_listen() {
                     t "screenshot failed"
                 fi
             fi ;;
-        fg)      type bgnice_fg_watch >/dev/null 2>&1 && bgnice_fg_watch "$a"
+        fg)      case "$a" in
+                     ''|home|com.veradroid.home) ;;
+                     *) [ "$a" = "$(cat "$W/appprof.pkg" 2>/dev/null)" ] || input_launch_uncap ;;
+                 esac
+                 type bgnice_fg_watch >/dev/null 2>&1 && bgnice_fg_watch "$a"
                  type appprof_fg >/dev/null 2>&1 && appprof_fg "$a"
                  type bgnice_tick >/dev/null 2>&1 && bgnice_tick ;;
         appset)  type appprof_set >/dev/null 2>&1 && appprof_set "$a" ;;

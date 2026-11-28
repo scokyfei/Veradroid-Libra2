@@ -34,6 +34,7 @@ import android.util.Log;
 import android.util.SparseArray;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.content.res.AssetManager;
 import android.graphics.Typeface;
 import android.util.LruCache;
@@ -44,13 +45,17 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.FileReader;
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Array;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -81,6 +86,7 @@ public final class KoboWeReadOpt {
             RMonitorStopper.start(app);
             SegPrestart.start(app);
             OpenBoost.start(app);
+            ComposeChainFix.start(app);
         } else if ("com.tencent.weread.eink:seg".equals(procName)) {
             Log.i(TAG, "OPT_INIT proc=seg");
             SegDictRelease.start(app);
@@ -1355,31 +1361,118 @@ public final class KoboWeReadOpt {
     /* ---------------------------------------------------------------------- */
     /* 9. MemoryTrim                                                          */
     /* ---------------------------------------------------------------------- */
-    private static final class MemoryTrim implements Runnable {
+    private static final class MemoryTrim implements Runnable, Application.ActivityLifecycleCallbacks {
         private static final long PERIOD_MS = 30000;
         private static final long HEAP_EVERY_MS = 120000;
         private static final long APP_EVERY_MS = 300000;
-        private static final int HEAP_BELOW_KB = 85 * 1024;
+        private static final int HEAP_BELOW_KB = 125 * 1024;
         private static final int HEAP_EMERGENCY_KB = 60 * 1024;
-        private static final int APP_BELOW_KB = 65 * 1024;
+        private static final int APP_BELOW_KB = 75 * 1024;
+        private static final int MAIN_RSS_HIGH_KB = 175 * 1024;
+        private static final int BOOK_CLOSE_RSS_KB = 155 * 1024;
+        private static final long BOOK_CLOSE_DELAY_MS = 5000;
+        private static final long BOOK_CLOSE_QUIET_MS = 3000;
         private static final long TOUCH_QUIET_MS = 6000;
         private static final int TRIM_MEMORY_RUNNING_CRITICAL = 15;
 
         private final Application app;
         private final boolean mainProc;
+        private final Handler main;
+        private int openReaders;
+        private volatile int readerGeneration;
+        private Runnable bookClose;
         private long lastHeap, lastApp;
         private int failures;
 
         private MemoryTrim(Application app, boolean mainProc) {
             this.app = app;
             this.mainProc = mainProc;
+            main = mainProc ? new Handler(Looper.getMainLooper()) : null;
         }
 
         static void start(Application app, boolean mainProc) {
-            Thread t = new Thread(new MemoryTrim(app, mainProc), "kobo-mem-trim");
+            MemoryTrim trim = new MemoryTrim(app, mainProc);
+            if (mainProc) app.registerActivityLifecycleCallbacks(trim);
+            Thread t = new Thread(trim, "kobo-mem-trim");
             t.setDaemon(true);
             t.setPriority(Thread.MIN_PRIORITY);
             t.start();
+        }
+
+        private static boolean isReader(Activity a) {
+            return "com.tencent.weread.ReaderFragmentActivity".equals(a.getClass().getName());
+        }
+
+        private void cancelBookClose() {
+            readerGeneration++;
+            if (bookClose != null) {
+                main.removeCallbacks(bookClose);
+                bookClose = null;
+            }
+        }
+
+        @Override public void onActivityCreated(Activity a, Bundle b) {
+            if (!isReader(a)) return;
+            openReaders++;
+            cancelBookClose();
+        }
+
+        @Override public void onActivityDestroyed(Activity a) {
+            if (!isReader(a)) return;
+            if (openReaders > 0) openReaders--;
+            cancelBookClose();
+            if (openReaders > 0 || readSelfRssKb() <= BOOK_CLOSE_RSS_KB) return;
+            final int generation = readerGeneration;
+            bookClose = new Runnable() {
+                @Override public void run() {
+                    bookClose = null;
+                    Thread t = new Thread(new Runnable() {
+                        @Override public void run() {
+                            try {
+                                trimHeap(readMemAvailableKb(), generation);
+                            } catch (Throwable err) {
+                                Log.w(TAG, "MEM_TRIM book_close err=" + err);
+                            }
+                        }
+                    }, "kobo-book-close-trim");
+                    t.setDaemon(true);
+                    t.setPriority(Thread.MIN_PRIORITY);
+                    t.start();
+                }
+            };
+            main.postDelayed(bookClose, BOOK_CLOSE_DELAY_MS);
+        }
+
+        @Override public void onActivityStarted(Activity a) {}
+        @Override public void onActivityResumed(Activity a) {}
+        @Override public void onActivityPaused(Activity a) {}
+        @Override public void onActivityStopped(Activity a) {}
+        @Override public void onActivitySaveInstanceState(Activity a, Bundle b) {}
+
+        private synchronized void trimHeap(int avail, Integer bookGeneration) throws Exception {
+            long now = SystemClock.uptimeMillis();
+            if (now - lastHeap < HEAP_EVERY_MS) return;
+            boolean afterBook = bookGeneration != null;
+            boolean emergency = avail > 0 && avail < HEAP_EMERGENCY_KB;
+            if (afterBook) {
+                if (bookGeneration != readerGeneration || recentlyTouched(BOOK_CLOSE_QUIET_MS)) return;
+            } else if (!emergency && recentlyTouched(TOUCH_QUIET_MS)) {
+                return;
+            }
+            lastHeap = now;
+            int before = readSelfRssKb();
+            Class<?> vm = Class.forName("dalvik.system.VMRuntime");
+            Object rt = vm.getMethod("getRuntime").invoke(null);
+            try {
+                /* Give GC CPU time on the single-core Cortex-A9. */
+                Process.setThreadPriority(0);
+                vm.getMethod("concurrentGC").invoke(rt);
+                vm.getMethod("trimHeap").invoke(rt);
+            } finally {
+                try { Process.setThreadPriority(12); } catch (Throwable ignored) {}
+            }
+            Log.i(TAG, "MEM_TRIM " + (afterBook ? "book_close" : "heap") + " proc=" + (mainProc ? "main" : "seg")
+                    + " avail_kb=" + avail + " rss_kb=" + before + "->" + readSelfRssKb());
         }
 
         private static void pruneBusReport(Application app) {
@@ -1419,34 +1512,20 @@ public final class KoboWeReadOpt {
                     Thread.sleep(PERIOD_MS);
                     int avail = readMemAvailableKb();
                     now = SystemClock.uptimeMillis();
-                    boolean emergency = avail < HEAP_EMERGENCY_KB;
-                    if (avail > 0 && avail < HEAP_BELOW_KB && now - lastHeap >= HEAP_EVERY_MS
-                            && (emergency || !recentlyTouched(TOUCH_QUIET_MS))
+                    boolean emergency = avail > 0 && avail < HEAP_EMERGENCY_KB;
+                    if (((avail > 0 && avail < HEAP_BELOW_KB) || (mainProc && readSelfRssKb() > MAIN_RSS_HIGH_KB))
                             && (mainProc || emergency || !SegDictRelease.isBusy())) {
-                        lastHeap = now;
-                        int before = readSelfRssKb();
-                        Class<?> vm = Class.forName("dalvik.system.VMRuntime");
-                        Object rt = vm.getMethod("getRuntime").invoke(null);
-                        try {
-                            /* Give GC CPU time on the single-core Cortex-A9. */
-                            Process.setThreadPriority(0);
-                            vm.getMethod("concurrentGC").invoke(rt);
-                            vm.getMethod("trimHeap").invoke(rt);
-                        } finally {
-                            try { Process.setThreadPriority(12); } catch (Throwable ignored) {}
-                        }
-                        Log.i(TAG, "MEM_TRIM heap proc=" + (mainProc ? "main" : "seg")
-                                + " avail_kb=" + avail + " rss_kb=" + before + "->" + readSelfRssKb());
+                        trimHeap(avail, null);
                     }
                     if (mainProc && avail > 0 && avail < APP_BELOW_KB && now - lastApp >= APP_EVERY_MS
                             && (emergency || !recentlyTouched(TOUCH_QUIET_MS))) {
                         lastApp = now;
                         final Class<?> atc = Class.forName("android.app.ActivityThread");
                         final Object at = atc.getMethod("currentActivityThread").invoke(null);
-                        if (at != null && Looper.getMainLooper() != null) {
+                        if (at != null) {
                             final Method handle = findMethod(atc, "handleTrimMemory", int.class);
                             final int a = avail;
-                            new Handler(Looper.getMainLooper()).post(new Runnable() {
+                            main.post(new Runnable() {
                                 public void run() {
                                     try {
                                         int before = readSelfRssKb();
@@ -1467,6 +1546,400 @@ public final class KoboWeReadOpt {
                     Log.w(TAG, "MEM_TRIM err=" + err);
                 }
             }
+        }
+    }
+    /* ---------------------------------------------------------------------- */
+    /* 10. ComposeChainFix                                                    */
+    /* ---------------------------------------------------------------------- */
+    private static final class ComposeChainFix implements Runnable, Application.ActivityLifecycleCallbacks,
+            ViewTreeObserver.OnGlobalLayoutListener, ViewTreeObserver.OnDrawListener {
+        private static final long SCAN_MS = 300, QUIET_MS = 4000;
+        private static final long HASH_SEED = 0xcbf29ce484222325L;
+        private static final long HASH_PRIME = 0x100000001b3L;
+
+        private final Application app;
+        private final ClassLoader loader;
+        private final Handler main = new Handler(Looper.getMainLooper());
+        private final Class<?> composeView, wrapped, composition, recomposer, callback, state, pair;
+        private final Class<?> scopeBase, chain, ref, style;
+        private final Field viewWrapped, wrappedComposition, parent, table, stateLock, compositions, slots;
+        private final Field callbackState, constraintSet, scope, tasks, chainId, chainRefs, chainStyle;
+        private final Field refId, styleKind, bias;
+        private final Field[] pairFields;
+        private final Map<Class<?>, Field[]> valueFields = new HashMap<>();
+
+        private volatile Activity activity;
+        private View decor;
+        private ViewTreeObserver observer;
+        private long nextScan, scanUntil;
+        private boolean scanPending, loggedSuppression;
+        private volatile boolean disabled;
+
+        static void start(Application app) {
+            try {
+                if (new File("/data/local/tmp/kobo-composefix-disabled").exists()) return;
+                app.registerActivityLifecycleCallbacks(new ComposeChainFix(app));
+            } catch (Throwable err) {
+                logDisabled(err);
+            }
+        }
+
+        private ComposeChainFix(Application app) throws ReflectiveOperationException {
+            this.app = app;
+            loader = app.getClassLoader();
+            composeView = load("androidx.compose.ui.platform.AbstractComposeView").asSubclass(ViewGroup.class);
+            wrapped = load("androidx.compose.ui.platform.WrappedComposition").asSubclass(load("A.s"));
+            composition = load("A.v").asSubclass(load("A.s"));
+            recomposer = load("A.r0").asSubclass(load("A.t"));
+            Class<?> slotTable = load("A.F0");
+            callback = load("A0.k$b");
+            state = load("A.b0");
+            Method getValue = state.getMethod("getValue");
+            Method setValue = state.getMethod("setValue", Object.class);
+            if (!state.isInterface() || getValue.getReturnType() != Object.class
+                    || setValue.getReturnType() != void.class || Modifier.isStatic(getValue.getModifiers())
+                    || Modifier.isStatic(setValue.getModifiers()))
+                throw new NoSuchMethodException("A.b0 getValue/setValue");
+            Class<?> set = load("A0.q");
+            scopeBase = load("A0.i");
+            Class<?> inlineScope = load("A0.m").asSubclass(scopeBase);
+            chain = load("A0.i$c");
+            ref = load("A0.g");
+            style = load("A0.d");
+            pair = load("Z3.l");
+
+            viewWrapped = field(composeView, "d", load("A.s"));
+            wrappedComposition = field(wrapped, "c", load("A.s"));
+            parent = field(composition, "b", load("A.t"));
+            table = field(composition, "g", slotTable);
+            stateLock = field(recomposer, "e", Object.class);
+            compositions = field(recomposer, "h", List.class);
+            slots = field(slotTable, "d", Object[].class);
+            callbackState = field(callback, "b", state);
+            constraintSet = field(callback, "c", set);
+            scope = field(set, "b", inlineScope);
+            tasks = field(scopeBase, "a", List.class);
+            chainId = field(chain, "b", int.class);
+            chainRefs = field(chain, "c", Array.newInstance(ref, 0).getClass());
+            chainStyle = field(chain, "d", style);
+            refId = field(ref, "a", Object.class);
+            styleKind = field(style, "a", load("E0.e$b").asSubclass(Enum.class));
+            bias = field(style, "b", Float.class);
+            pairFields = declaredValues(pair);
+            if (pairFields.length != 2 || pairFields[0].getType() != Object.class
+                    || pairFields[1].getType() != Object.class)
+                throw new NoSuchFieldException("Z3.l pair values");
+        }
+
+        private Class<?> load(String name) throws ClassNotFoundException {
+            return Class.forName(name, false, loader);
+        }
+
+        private static Field field(Class<?> owner, String name, Class<?> type) throws NoSuchFieldException {
+            Field f = owner.getDeclaredField(name);
+            if (f.getType() != type || Modifier.isStatic(f.getModifiers()))
+                throw new NoSuchFieldException(owner.getName() + "." + name + ": expected " + type.getName());
+            f.setAccessible(true);
+            return f;
+        }
+
+        private static void logDisabled(Throwable err) {
+            Log.w(TAG, "COMPOSE_CHAIN_FIX disabled: " + err);
+        }
+
+        private void disable(Throwable err) {
+            synchronized (this) {
+                if (disabled) return;
+                disabled = true;
+                logDisabled(err);
+            }
+            if (Looper.myLooper() == main.getLooper()) unregister();
+            else main.post(new Runnable() {
+                @Override public void run() { unregister(); }
+            });
+        }
+
+        private void unregister() {
+            detach();
+            try { app.unregisterActivityLifecycleCallbacks(this); } catch (Throwable ignored) {}
+        }
+
+        @Override public void onActivityResumed(Activity a) {
+            if (disabled || !"com.tencent.weread.WeReadFragmentActivity".equals(a.getClass().getName())) return;
+            detach();
+            if (disabled) return;
+            try {
+                decor = a.getWindow().getDecorView();
+                observer = decor.getViewTreeObserver();
+                observer.addOnGlobalLayoutListener(this);
+                observer.addOnDrawListener(this);
+                activity = a;
+                onGlobalLayout();
+            } catch (Throwable err) {
+                disable(err);
+            }
+        }
+
+        @Override public void onActivityPaused(Activity a) { if (activity == a) detach(); }
+        @Override public void onActivityDestroyed(Activity a) { if (activity == a) detach(); }
+        @Override public void onActivityCreated(Activity a, Bundle b) {}
+        @Override public void onActivityStarted(Activity a) {}
+        @Override public void onActivityStopped(Activity a) {}
+        @Override public void onActivitySaveInstanceState(Activity a, Bundle b) {}
+
+        private void detach() {
+            activity = null;
+            main.removeCallbacks(this);
+            scanPending = false;
+            nextScan = scanUntil = 0;
+            View oldDecor = decor;
+            ViewTreeObserver oldObserver = observer;
+            decor = null;
+            observer = null;
+            if (oldDecor == null) return;
+            try {
+                // A pre-attach observer can merge into the window's live observer.
+                ViewTreeObserver live = oldDecor.getViewTreeObserver();
+                removeListeners(live);
+                if (oldObserver != live) removeListeners(oldObserver);
+            } catch (Throwable err) {
+                disable(err);
+            }
+        }
+
+        private void removeListeners(ViewTreeObserver tree) {
+            if (tree == null || !tree.isAlive()) return;
+            tree.removeOnGlobalLayoutListener(this);
+            tree.removeOnDrawListener(this);
+        }
+
+        @Override public void onGlobalLayout() {
+            if (disabled || activity == null) return;
+            if (!observer.isAlive()) {
+                // Android 7.1 carries layout listeners across attach and drops draw listeners.
+                try {
+                    observer = decor.getViewTreeObserver();
+                    observer.removeOnDrawListener(this);
+                    observer.addOnDrawListener(this);
+                } catch (Throwable err) {
+                    disable(err);
+                    return;
+                }
+            }
+            scanUntil = SystemClock.uptimeMillis() + QUIET_MS;
+            arm();
+        }
+
+        @Override public void onDraw() {
+            if (disabled || activity == null || scanPending) return;
+            long now = SystemClock.uptimeMillis();
+            if (now < nextScan) return;
+            scanUntil = now + QUIET_MS;
+            arm();
+        }
+
+        private void arm() {
+            if (scanPending) return;
+            scanPending = main.postAtTime(this, Math.max(nextScan, SystemClock.uptimeMillis()));
+        }
+
+        @Override public void run() {
+            scanPending = false;
+            if (disabled || activity == null) return;
+            long now = SystemClock.uptimeMillis();
+            nextScan = now + SCAN_MS;
+            try {
+                Map<Object, Object> roots = new IdentityHashMap<>();
+                if (!findRoots(decor, roots)) return;
+                boolean patched = false;
+                Map<Object, Boolean> visited = new IdentityHashMap<>();
+                for (Map.Entry<Object, Object> root : roots.entrySet()) {
+                    Object impl = root.getKey();
+                    if (visited.put(impl, true) == null) patched |= scanSlots(impl);
+                    Object r = root.getValue();
+                    if (visited.put(r, true) != null) continue;
+                    List<?> known;
+                    synchronized (stateLock.get(r)) {
+                        known = new ArrayList<>((List<?>) compositions.get(r));
+                    }
+                    for (Object other : known) {
+                        if (composition.isInstance(other) && visited.put(other, true) == null)
+                            patched |= scanSlots(other);
+                    }
+                }
+                if (patched) scanUntil = SystemClock.uptimeMillis() + QUIET_MS;
+                if (now < scanUntil || recentlyTouched(QUIET_MS)) arm();
+            } catch (Throwable err) {
+                disable(err);
+            }
+        }
+
+        private boolean findRoots(View view, Map<Object, Object> roots) throws IllegalAccessException {
+            boolean found = composeView.isInstance(view);
+            if (found) {
+                Object raw = viewWrapped.get(view);
+                if (wrapped.isInstance(raw)) {
+                    Object inner = wrappedComposition.get(raw);
+                    if (composition.isInstance(inner)) {
+                        Object context = parent.get(inner);
+                        if (recomposer.isInstance(context)) roots.put(inner, context);
+                    }
+                }
+            }
+            if (view instanceof ViewGroup) {
+                ViewGroup group = (ViewGroup) view;
+                for (int i = 0; i < group.getChildCount(); i++) found |= findRoots(group.getChildAt(i), roots);
+            }
+            return found;
+        }
+
+        private boolean scanSlots(Object impl) throws IllegalAccessException {
+            boolean patched = false;
+            for (Object slot : (Object[]) slots.get(table.get(impl))) {
+                if (callback.isInstance(slot)) patched |= patch(slot);
+                else if (pair.isInstance(slot)) {
+                    for (Field f : pairFields) {
+                        Object value = f.get(slot);
+                        if (callback.isInstance(value)) patched |= patch(value);
+                    }
+                }
+            }
+            return patched;
+        }
+
+        private boolean patch(Object helper) throws IllegalAccessException {
+            Object orig = callbackState.get(helper);
+            if (orig == null || Proxy.isProxyClass(orig.getClass())) return false;
+            final Object layoutScope = scope.get(constraintSet.get(helper));
+            Object proxy = Proxy.newProxyInstance(loader, new Class<?>[] {state}, new InvocationHandler() {
+                private boolean hasLastSig;
+                private long lastSig;
+
+                @Override public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+                    if (!disabled && activity != null && "setValue".equals(method.getName())
+                            && args != null && args.length == 1) {
+                        try {
+                            List<?> list = (List<?>) tasks.get(layoutScope);
+                            boolean hasChain = false;
+                            for (Object task : list) {
+                                if (chain.isInstance(task)) { hasChain = true; break; }
+                            }
+                            if (hasChain) {
+                                // Packed creates a new style each pass. Helper values stay stable across recompositions.
+                                long sig = mix(HASH_SEED, list.size());
+                                for (Object task : list) sig = taskSignature(sig, task);
+                                if (hasLastSig && sig == lastSig) {
+                                    logSuppression();
+                                    return null;
+                                }
+                                lastSig = sig;
+                            }
+                            hasLastSig = hasChain;
+                        } catch (Throwable err) {
+                            disable(err);
+                        }
+                    }
+                    try {
+                        return method.invoke(orig, args);
+                    } catch (InvocationTargetException err) {
+                        throw err.getCause();
+                    }
+                }
+            });
+            callbackState.set(helper, proxy);
+            return true;
+        }
+
+        private synchronized void logSuppression() {
+            if (loggedSuppression) return;
+            loggedSuppression = true;
+            Log.i(TAG, "COMPOSE_CHAIN_FIX suppressed_loop");
+        }
+
+        private long taskSignature(long h, Object task) throws IllegalAccessException {
+            if (task == null) return mix(h, 0);
+            h = text(h, task.getClass().getName());
+            if (!chain.isInstance(task)) return fieldsSignature(h, task, 0);
+            h = mix(h, chainId.getInt(task));
+            Object[] refs = (Object[]) chainRefs.get(task);
+            h = mix(h, refs == null ? -1 : refs.length);
+            if (refs != null) {
+                for (Object item : refs)
+                    h = valueSignature(h, item, 0);
+            }
+            return valueSignature(h, chainStyle.get(task), 0);
+        }
+
+        private static long mix(long h, long value) { return (h ^ value) * HASH_PRIME; }
+
+        private static long text(long h, String value) {
+            h = mix(h, value.length());
+            for (int i = 0; i < value.length(); i++) h = mix(h, value.charAt(i));
+            return h;
+        }
+
+        private long valueSignature(long h, Object value, int depth) throws IllegalAccessException {
+            if (value == null) return mix(h, 0);
+            if (value instanceof View || value instanceof Context || scopeBase.isInstance(value)
+                    || recomposer.isInstance(value)) return mix(h, 1);
+            Class<?> type = value.getClass();
+            h = text(h, type.getName());
+            if (value instanceof String) return text(h, (String) value);
+            if (value instanceof Boolean) return mix(h, (Boolean) value ? 1 : 0);
+            if (value instanceof Character) return mix(h, (Character) value);
+            if (value instanceof Float) return mix(h, Float.floatToIntBits((Float) value));
+            if (value instanceof Number) {
+                Number n = (Number) value;
+                return mix(mix(h, n.longValue()), Double.doubleToLongBits(n.doubleValue()));
+            }
+            if (value instanceof Enum) {
+                Enum<?> e = (Enum<?>) value;
+                return text(mix(h, e.ordinal()), e.name());
+            }
+            if (style.isInstance(value)) {
+                h = valueSignature(h, styleKind.get(value), depth);
+                return valueSignature(h, bias.get(value), depth);
+            }
+            if (depth <= 2 && ref.isInstance(value)) return valueSignature(h, refId.get(value), depth + 1);
+            if (depth >= 2) return h;
+            if (type.isArray()) {
+                int size = Array.getLength(value);
+                h = mix(h, size);
+                for (int i = 0; i < size; i++)
+                    h = valueSignature(h, Array.get(value, i), depth + 1);
+                return h;
+            }
+            return type.getName().startsWith("A0.") ? fieldsSignature(h, value, depth) : h;
+        }
+
+        private long fieldsSignature(long h, Object value, int depth) throws IllegalAccessException {
+            Field[] fields = cachedFields(value.getClass());
+            h = mix(h, fields.length);
+            for (Field f : fields) h = valueSignature(h, f.get(value), depth + 1);
+            return h;
+        }
+
+        private synchronized Field[] cachedFields(Class<?> type) {
+            Field[] fields = valueFields.get(type);
+            if (fields == null) {
+                fields = declaredValues(type);
+                valueFields.put(type, fields);
+            }
+            return fields;
+        }
+
+        private static Field[] declaredValues(Class<?> type) {
+            Field[] fields = type.getDeclaredFields();
+            Arrays.sort(fields, new Comparator<Field>() {
+                @Override public int compare(Field a, Field b) { return a.getName().compareTo(b.getName()); }
+            });
+            int count = 0;
+            for (Field f : fields) {
+                if (Modifier.isStatic(f.getModifiers())) continue;
+                f.setAccessible(true);
+                fields[count++] = f;
+            }
+            return Arrays.copyOf(fields, count);
         }
     }
 }

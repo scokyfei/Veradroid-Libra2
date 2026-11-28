@@ -42,19 +42,35 @@ verahome_uid() {
 }
 
 cmd_fifo_permissions() {
-    local vh_uid
+    local vh_uid uid_tmp trigger
     [ -p "$X/ctl/cmd" ] && [ ! -L "$X/ctl/cmd" ] &&
         [ "$(stat -c %u "$X/ctl/cmd" 2>/dev/null)" = 0 ] || return 1
     chmod 0600 "$X/ctl/cmd" || return 1
+    # A listener (re)start can overlap a freshly published first-boot request.
+    if [ "$1" != listen ]; then
+        for trigger in "$X"/ctl/act.* "$X/ctl/app" "$X/ctl/lock.reset" \
+                       "$X"/ctl/notice.* "$X/ctl/storage.notice"; do
+            [ -f "$trigger" ] && [ ! -L "$trigger" ] || continue
+            if [ "$(stat -c '%u' "$trigger" 2>/dev/null)" = 0 ]; then
+                rm -f "$trigger" || return 1
+            fi
+        done
+    fi
     vh_uid=$(verahome_uid)
     if [ -n "$vh_uid" ]; then
-        chown "0:$vh_uid" "$X/ctl/cmd" && chmod 0660 "$X/ctl/cmd"
-    elif [ "$1" = prepare ] && [ ! -f "$W/boot_completed" ] &&
+        chown "0:$vh_uid" "$X/ctl/cmd" && chmod 0660 "$X/ctl/cmd" || return 1
+        uid_tmp=$(mktemp "$W/verahome.uid.XXXXXX") || return 1
+        printf '%s\n' "$vh_uid" > "$uid_tmp" && chmod 0644 "$uid_tmp" &&
+            mv -f "$uid_tmp" "$W/verahome.uid" && return 0
+        rm -f "$uid_tmp"
+        return 1
+    elif { [ "$1" = prepare ] || [ "$1" = listen ]; } && [ ! -f "$W/boot_completed" ] &&
         [ ! -e "$SYS/data/system/packages.xml" ] &&
         [ ! -e "$SYS/data/system/packages.xml.bak" ] &&
         [ ! -s "$SYS/data/system/packages.list" ]; then
-        chmod 0666 "$X/ctl/cmd"
+        rm -f "$W/verahome.uid" && chmod 0666 "$X/ctl/cmd"
     else
+        rm -f "$W/verahome.uid" || return 1
         chown 0:0 "$X/ctl/cmd" || return 1
         t "cmd: VeraHome UID unavailable; FIFO restricted to root"
     fi
