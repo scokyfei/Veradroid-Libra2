@@ -20,9 +20,13 @@ done
 sleep 1
 
 [ -s "$PROF" ] || { echo "weread-speed-profile: no non-empty profile at $PROF" >&2; exit 2; }
-mkdir -p "$(dirname "$REF_PROF")" 2>/dev/null || true
-cp -f "$PROF" "$REF_PROF" 2>/dev/null || true
-chmod 644 "$PROF" "$REF_PROF" 2>/dev/null || true
+mkdir -p "$(dirname "$REF_PROF")"
+cp -f "$PROF" "$REF_PROF"
+chmod 644 "$PROF" "$REF_PROF"
+
+odex_filter() {
+    dd if="$1" bs=4096 count=4 2>/dev/null | tr '\0' '\n' | sed -n '/^compiler-filter$/{n;p;q;}'
+}
 
 ODEX=
 for o in "$SYS"/data/app/"$PKG"-*/oat/arm/base.odex; do
@@ -31,13 +35,18 @@ done
 [ -n "$ODEX" ] || { echo "weread-speed-profile: base.odex not found" >&2; exit 3; }
 
 echo "Profile: $(ls -lh "$PROF" | awk '{print $5, $NF}')"
-echo "Before:  $(ls -lh "$ODEX" | awk '{print $5}') filter=$(dd if="$ODEX" bs=4096 count=4 2>/dev/null | tr '\0' '\n' | sed -n '/^compiler-filter$/{n;p;q;}')"
+echo "Before:  $(ls -lh "$ODEX" | awk '{print $5}') filter=$(odex_filter "$ODEX")"
 
 # Stop WeRead before recompiling so it never maps a half-written odex
-sh "$VD/boot/ashell.sh" "am force-stop $PKG" >/dev/null 2>&1 || true
+sh "$VD/boot/ashell.sh" "am force-stop $PKG" >/dev/null
 sleep 1
 
 # Single-threaded dex2oat to keep peak RSS low on 512 MB RAM
-sh "$VD/boot/ashell.sh" "setprop dalvik.vm.dex2oat-threads 1; setprop dalvik.vm.dex2oat-flags --no-watch-dog; cmd package compile -m speed-profile -f $PKG"
+rc=0
+result=$(sh "$VD/boot/ashell.sh" "setprop dalvik.vm.dex2oat-threads 1; setprop dalvik.vm.dex2oat-flags --no-watch-dog; cmd package compile -m speed-profile -f $PKG") || rc=$?
+printf '%s\n' "$result"
+[ "$rc" -eq 0 ] && printf '%s\n' "$result" | grep -qx Success || exit 4
 
-echo "After:   $(ls -lh "$ODEX" | awk '{print $5}') filter=$(dd if="$ODEX" bs=4096 count=4 2>/dev/null | tr '\0' '\n' | sed -n '/^compiler-filter$/{n;p;q;}')"
+filter=$(odex_filter "$ODEX")
+echo "After:   $(ls -lh "$ODEX" | awk '{print $5}') filter=$filter"
+[ "$filter" = speed-profile ]

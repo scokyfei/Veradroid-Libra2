@@ -329,6 +329,7 @@ cmd_listen() {
 }
 
 wrmaint_status() {
+    _status_tmp=$(mktemp "$X/wrmaint.txt.XXXXXX") || return 1
     _ma=$(awk '/^MemAvailable:/{printf "%.1f MB", $2/1024}' /proc/meminfo 2>/dev/null)
     _zr=$(awk '{printf "%.1f MB", $1/1024/1024}' /sys/block/zram0/compr_data_size 2>/dev/null)
     _cf=$(awk '{printf "%d MHz", $1/1000}' /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq 2>/dev/null)
@@ -370,51 +371,71 @@ wrmaint_status() {
             echo "微信读书热点包 (base.odex)：${_odex:-未编译}"
             echo "微信读书 WAL：${_wal_kb} KB　|　日志：${_log_mb:-0} MB　|　残包：${_zip_mb:-0} MB"
         fi
-    } > "$X/wrmaint.txt.tmp" && mv -f "$X/wrmaint.txt.tmp" "$X/wrmaint.txt"
+    } > "$_status_tmp" && chmod 644 "$_status_tmp" && mv -f "$_status_tmp" "$X/wrmaint.txt" ||
+        { rm -f "$_status_tmp"; return 1; }
+}
+
+wrmaint_clean() {
+    _wr="$SYS/data/data/com.tencent.weread.eink"
+    [ -d "$_wr" ] || return 1
+    rm -rf "$_wr/files/log"/* \
+           "$_wr/files/logs"/* \
+           "$_wr/files/BusReport"/* \
+           "$_wr/files"/wr.log.* \
+           "$_wr/cache/downloader"/*.zip || return 1
+    adb_sh '
+        failed=0
+        for f in /data/data/com.tencent.weread.eink/databases/WRAccount \
+                 /data/data/com.tencent.weread.eink/databases/*/WRBook \
+                 /data/data/com.tencent.weread.eink/databases/*/WRReader \
+                 /data/data/com.tencent.weread.eink/databases/WRBook \
+                 /data/data/com.tencent.weread.eink/databases/WRReader; do
+            [ -f "$f" ] || continue
+            if result=$(/system/xbin/sqlite3 -batch -bail -list -noheader -cmd ".timeout 1500" "$f" \
+                    "PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);"); then
+                case "$result" in "0|0|0"|"0|-1|-1") continue ;; esac
+            fi
+            echo "wrmaint: checkpoint failed for $f (${result:-no result})" >&2
+            failed=1
+        done
+        exit "$failed"'
+}
+
+wrmaint_profile() {
+    if [ -f "$VD/boot/weread-speed-profile.sh" ]; then
+        sh "$VD/boot/weread-speed-profile.sh"
+    else
+        sh "$VD/tools/weread-speed-profile.sh"
+    fi
+}
+
+wrmaint_result() {
+    _result_tmp=$(mktemp "$X/ctl/wrmaint.$1.XXXXXX") || return 1
+    printf 'request=%s\nstate=%s\n' "$2" "$3" > "$_result_tmp" &&
+        chmod 644 "$_result_tmp" && mv -f "$_result_tmp" "$X/ctl/wrmaint.$1.result" ||
+        { rm -f "$_result_tmp"; return 1; }
 }
 
 wrmaint_cmd() {
-    case "$1" in
-        wal)
-            echo "正在清理微信读书日志/安装残包并压缩 SQLite WAL..." > "$X/wrmaint.txt"
-            _wr="$SYS/data/data/com.tencent.weread.eink"
-            rm -rf "$_wr/files/log"/* \
-                   "$_wr/files/logs"/* \
-                   "$_wr/files/BusReport"/* \
-                   "$_wr/files"/wr.log.* \
-                   "$_wr/cache/downloader"/*.zip 2>/dev/null || true
-            # Checkpoint WeRead SQLite WAL via Android's built-in /system/xbin/sqlite3 (zero KOReader dependency).
-            adb_sh 'if [ -x /system/xbin/sqlite3 ]; then
-                for f in /data/data/com.tencent.weread.eink/databases/WRAccount \
-                         /data/data/com.tencent.weread.eink/databases/*/WRBook \
-                         /data/data/com.tencent.weread.eink/databases/*/WRReader \
-                         /data/data/com.tencent.weread.eink/databases/WRBook \
-                         /data/data/com.tencent.weread.eink/databases/WRReader; do
-                    [ -f "$f" ] || continue
-                    /system/xbin/sqlite3 "$f" "PRAGMA busy_timeout=1500; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;" >/dev/null 2>&1 || true
-                done
-            fi' >/dev/null 2>&1 || true
-            wrmaint_status
-            echo "✔ 日志/残包清理与数据库 WAL 压缩已完成" >> "$X/wrmaint.txt"
-            epd_send BADGE 1200 t clear "DONE|微信读书维护完成" >/dev/null 2>&1 || true
-            ;;
-        profile)
-            echo "正在采集热点并刷新微信读书 speed-profile 编译（后台执行约 1–2 分钟）..." > "$X/wrmaint.txt"
-            if [ -f "$VD/boot/weread-speed-profile.sh" ]; then
-                sh "$VD/boot/weread-speed-profile.sh" >>"$LOG" 2>&1 || true
-            elif [ -f "$VD/tools/weread-speed-profile.sh" ]; then
-                sh "$VD/tools/weread-speed-profile.sh" >>"$LOG" 2>&1 || true
-            elif type weread_profile_refresh >/dev/null 2>&1; then
-                weread_profile_refresh >>"$LOG" 2>&1 || true
-            fi
-            wrmaint_status
-            echo "✔ 微信读书热点加速编译已刷新" >> "$X/wrmaint.txt"
-            epd_send BADGE 1200 t clear "DONE|热点编译刷新完成" >/dev/null 2>&1 || true
-            ;;
-        *)
-            wrmaint_status
-            ;;
+    _job=${1%% *}
+    case "$_job" in
+        wal|profile) ;;
+        *) wrmaint_status; return ;;
     esac
+    _request=${1#* }
+    [ "$_request" != "$1" ] || _request=0
+    numeric "$_request" || return 1
+    _lock="$W/wrmaint.$_job.lock"
+    mkdir "$_lock" 2>/dev/null || return 1
+    trap 'rmdir "$_lock"' EXIT
+    wrmaint_result "$_job" "$_request" running || return 1
+    _state=failed
+    case "$_job" in
+        wal) wrmaint_clean && _state=complete ;;
+        profile) wrmaint_profile && _state=complete ;;
+    esac
+    wrmaint_status || true
+    wrmaint_result "$_job" "$_request" "$_state"
 }
 
 # ---- One-tap Configuration Backup & Restore ($VD/backup/veradroid-cfg-*.tar.gz) ----

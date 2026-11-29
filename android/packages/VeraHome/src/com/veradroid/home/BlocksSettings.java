@@ -896,11 +896,13 @@ final class BlocksSettings {
         return shell("Application performance", "应用性能", c);
     }
 
+    private static final String WR_MAINT_TITLE = "微信读书状态优化";
+
     private View diagnostics() {
         LinearLayout c = content();
         LinearLayout g = group(c, "状态与日志");
         final boolean hasWeRead = a.findApp("com.tencent.weread.eink") != null;
-        add(g, Blocks.navRow(a, "系统运行状态与维护", hasWeRead ? "内存 · CPU · 微信读书维护" : "内存 · CPU · USB · 蓝牙", new View.OnClickListener() {
+        add(g, Blocks.navRow(a, WR_MAINT_TITLE, hasWeRead ? "内存 · CPU · 微信读书维护" : "内存 · CPU · USB · 蓝牙", new View.OnClickListener() {
             @Override public void onClick(View v) { wrMaintDialog(hasWeRead); } }));
         add(g, Blocks.navRow(a, "导出诊断日志包", "保存到 Kobo 盘根目录", new View.OnClickListener() {
             @Override public void onClick(View v) { diagExportDialog(); } }));
@@ -950,6 +952,47 @@ final class BlocksSettings {
         } catch (Throwable ignored) { return ""; }
     }
 
+    private void wrMaintTask(String task, String title, final String progress, final Runnable readStatus) {
+        final String resultPath = HostLink.CTL + "wrmaint." + task + ".result";
+        Map<String, String> previous = HostLink.kv(resultPath);
+        final boolean resume = "running".equals(previous.get("state")) && previous.containsKey("request");
+        final String request = resume ? previous.get("request")
+                : Long.toString(android.os.SystemClock.elapsedRealtimeNanos());
+        final long ackDeadline = android.os.SystemClock.uptimeMillis() + 12000;
+        final TextView status = Ui.text(a, progress, 15, false);
+        status.setPadding(dp(12), dp(10), dp(12), dp(10));
+        final android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
+        final Runnable poll = new Runnable() {
+            @Override public void run() {
+                Map<String, String> result = HostLink.kv(resultPath);
+                if (request.equals(result.get("request"))) {
+                    String state = result.get("state");
+                    if ("complete".equals(state) || "failed".equals(state)) {
+                        status.setText(progress + ("complete".equals(state) ? "已完成！" : "执行未完成，请重试。"));
+                        readStatus.run();
+                        return;
+                    }
+                } else if (android.os.SystemClock.uptimeMillis() >= ackDeadline) {
+                    status.setText(progress + "未收到任务确认，请重试。");
+                    return;
+                }
+                handler.postDelayed(this, 1000);
+            }
+        };
+        android.app.Dialog dialog = new VeraDialog.Builder(a)
+            .title(title)
+            .view(status)
+            .positive("关闭", null)
+            .show();
+        dialog.setOnDismissListener(new android.content.DialogInterface.OnDismissListener() {
+            @Override public void onDismiss(android.content.DialogInterface dialog) {
+                handler.removeCallbacks(poll);
+            }
+        });
+        if (!resume) HostLink.cmd("wrmaint " + task + " " + request);
+        handler.postDelayed(poll, 500);
+    }
+
     private void wrMaintDialog(boolean hasWeRead) {
         HostLink.cmd("wrmaint status");
         LinearLayout box = new LinearLayout(a);
@@ -970,27 +1013,18 @@ final class BlocksSettings {
             }
         };
         if (hasWeRead) {
-            LinearLayout row = new LinearLayout(a);
-            row.setPadding(0, dp(12), 0, 0);
-            row.addView(Blocks.button(a, "清理微信读书 / 压库", false, new View.OnClickListener() {
+            final String cleanTitle = "清理微信读书无用缓存";
+            final String profileTitle = "刷新微信读书编译";
+            box.addView(Blocks.button(a, cleanTitle, false, new View.OnClickListener() {
                 @Override public void onClick(View v) {
-                    info.setText("正在清理微信读书日志、残包并压缩数据库 WAL…");
-                    HostLink.cmd("wrmaint wal");
-                    hd.removeCallbacks(readStatus);
-                    hd.postDelayed(readStatus, 1800);
-                    hd.postDelayed(readStatus, 4000);
+                    wrMaintTask("wal", cleanTitle, "正在清理微信读书无用缓存…", readStatus);
                 }
-            }), Blocks.weight(1));
-            row.addView(new View(a), Blocks.lp(dp(8), 1));
-            row.addView(Blocks.button(a, "刷新微信读书编译", false, new View.OnClickListener() {
+            }), Blocks.gap(a, 12));
+            box.addView(Blocks.button(a, profileTitle, false, new View.OnClickListener() {
                 @Override public void onClick(View v) {
-                    info.setText("已提交后台热点编译任务（约 1–2 分钟，完成后弹出提示）…");
-                    HostLink.cmd("wrmaint profile");
-                    hd.removeCallbacks(readStatus);
-                    hd.postDelayed(readStatus, 1500);
+                    wrMaintTask("profile", profileTitle, "正在刷新微信读书编译（约 1–2 分钟）…", readStatus);
                 }
-            }), Blocks.weight(1));
-            box.addView(row, Blocks.match());
+            }), Blocks.gap(a, 8));
         }
         LinearLayout row2 = new LinearLayout(a);
         row2.setPadding(0, dp(hasWeRead ? 8 : 12), 0, 0);
@@ -1013,7 +1047,7 @@ final class BlocksSettings {
         }), Blocks.weight(1));
         box.addView(row2, Blocks.match());
         android.app.Dialog d = new VeraDialog.Builder(a)
-            .title("系统运行状态与维护")
+            .title(WR_MAINT_TITLE)
             .view(box)
             .positive("关闭", null)
             .show();
