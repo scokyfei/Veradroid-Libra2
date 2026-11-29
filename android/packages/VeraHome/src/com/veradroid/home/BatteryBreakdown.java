@@ -31,16 +31,22 @@ final class BatteryBreakdown {
     }
 
     static final class Component {
-        long onSeconds;
+        final Usage enabledUsage = new Usage();
         private final Map<String, Usage> off = new HashMap<>();
         private final Map<String, Usage> on = new HashMap<>();
 
         void record(String key, boolean enabled, long seconds, double mah, double volts) {
-            if (enabled) onSeconds += seconds;
+            if (enabled) enabledUsage.add(seconds, mah, volts);
             if (key != null) add(enabled ? on : off, key, seconds, mah, volts);
         }
 
         Usage estimate() { return compare(on, off); }
+
+        Usage displayUsage() {
+            Usage extra = estimate();
+            if (extra.seconds == 0 || (extra.powerSeconds == 0 && enabledUsage.powerSeconds > 0)) return enabledUsage;
+            return extra;
+        }
     }
 
     final Usage total = new Usage();

@@ -142,9 +142,9 @@ public class StatsActivity extends Activity {
             return;
         }
         batteryRow(target, true, "今日", "时长", "耗电占比", "平均功耗");
-        batteryUsageRow(target, "前光", stats.light.onSeconds, stats.light.estimate(), stats.total.mah);
-        batteryUsageRow(target, "Wi-Fi", stats.wifi.onSeconds, stats.wifi.estimate(), stats.total.mah);
-        batteryUsageRow(target, "蓝牙", stats.bluetooth.onSeconds, stats.bluetooth.estimate(), stats.total.mah);
+        batteryComponentRow(target, "前光", stats.light, stats.total.mah);
+        batteryComponentRow(target, "Wi-Fi", stats.wifi, stats.total.mah);
+        batteryComponentRow(target, "蓝牙", stats.bluetooth, stats.total.mah);
 
         List<Map.Entry<String, BatteryBreakdown.Usage>> apps = new ArrayList<>(stats.apps.entrySet());
         Collections.sort(apps, new Comparator<Map.Entry<String, BatteryBreakdown.Usage>>() {
@@ -156,9 +156,16 @@ public class StatsActivity extends Activity {
             BatteryBreakdown.Usage usage = entry.getValue();
             batteryUsageRow(target, appLabel(entry.getKey()), usage.seconds, usage, stats.total.mah);
         }
-        TextView note = Ui.text(this, "以采样整机耗电为基准。功能为估算增量，应用计前台整机耗电，两者有重叠。— 表示样本不足。", 13, false);
+        TextView note = Ui.text(this, "占比以采样整机耗电为基准。「整机」和应用计使用期间的整机耗电，可重叠。其余功能为估算增量。", 13, false);
         note.setPadding(0, dp(5), 0, dp(2));
         target.addView(note);
+    }
+
+    private void batteryComponentRow(LinearLayout target, String name, BatteryBreakdown.Component component, double totalMah) {
+        BatteryBreakdown.Usage enabled = component.enabledUsage;
+        BatteryBreakdown.Usage displayed = component.displayUsage();
+        String label = displayed == enabled && enabled.seconds > 0 ? name + "（整机）" : name;
+        batteryUsageRow(target, label, enabled.seconds, displayed, totalMah);
     }
 
     private void batteryUsageRow(LinearLayout target, String name, long seconds, BatteryBreakdown.Usage usage, double totalMah) {
