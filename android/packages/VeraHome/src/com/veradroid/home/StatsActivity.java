@@ -18,6 +18,7 @@ import java.util.Calendar;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /** Battery and reading summary, in the same plain e-ink list style as the store. */
@@ -76,27 +77,30 @@ public class StatsActivity extends Activity {
 
     private void render() {
         list.removeAllViews();
-        section("电量", Stats.batteryLines(this));
         if (HostLink.isKobo()) {
-            list.addView(Blocks.sectionTitle(this, "电量分析", 22));
+            list.addView(Blocks.sectionTitle(this, "电量", 22));
             final LinearLayout detail = new LinearLayout(this);
             detail.setOrientation(LinearLayout.VERTICAL);
             list.addView(detail);
+            final String level = Stats.batteryLines(this)[0];
             addLines(detail, new String[] {"正在读取今日耗电记录…"});
             new Thread(new Runnable() {
                 @Override public void run() {
                     Ui.lowPriority();
-                    final String[] lines = batteryDetailLines();
+                    final BatteryBreakdown stats = readBatteryDetails();
+                    final boolean plugged = "1".equals(HostLink.kv(HostLink.CTL + "status").get("extpwr"));
                     runOnUiThread(new Runnable() {
                         @Override public void run() {
                             if (!isFinishing() && detail.getParent() == list) {
                                 detail.removeAllViews();
-                                addLines(detail, lines);
+                                renderBattery(detail, stats, level, plugged);
                             }
                         }
                     });
                 }
             }, "battery-breakdown").start();
+        } else {
+            section("电量", Stats.batteryLines(this));
         }
         section("阅读", Stats.readingLines(this));
         String[] apps = Stats.appReadingLines(this);
@@ -117,33 +121,30 @@ public class StatsActivity extends Activity {
         }
     }
 
-    private String[] batteryDetailLines() {
+    private static BatteryBreakdown readBatteryDetails() {
         Calendar day = Calendar.getInstance();
         long now = day.getTimeInMillis() / 1000;
         day.set(Calendar.HOUR_OF_DAY, 0);
         day.set(Calendar.MINUTE, 0);
         day.set(Calendar.SECOND, 0);
         day.set(Calendar.MILLISECOND, 0);
-        BatteryBreakdown stats;
         try (FileReader records = new FileReader("/data/.vd-battery-detail.log")) {
-            stats = BatteryBreakdown.read(records, day.getTimeInMillis() / 1000, now);
+            return BatteryBreakdown.read(records, day.getTimeInMillis() / 1000, now);
         } catch (IOException ignored) {
-            stats = new BatteryBreakdown();
+            return new BatteryBreakdown();
         }
+    }
 
-        List<String> lines = new ArrayList<>();
-        if ("1".equals(HostLink.kv(HostLink.CTL + "status").get("extpwr"))) {
-            lines.add("已接电源，分项采样暂停。");
-        }
+    private void renderBattery(LinearLayout target, BatteryBreakdown stats, String level, boolean plugged) {
+        addLines(target, new String[] {level + (plugged ? " · 接电暂停采样" : "")});
         if (stats.total.seconds == 0) {
-            lines.add("今天还没有分项样本。拔掉电源正常使用后，前光、Wi-Fi、蓝牙和应用数据会逐步显示。");
-            return lines.toArray(new String[0]);
+            addLines(target, new String[] {"今日暂无耗电记录"});
+            return;
         }
-        lines.add("今日整机耗电 " + charge(stats.total.mah) + " · 已采样 " + duration(stats.total.seconds));
-        lines.add(componentLine("前光", stats.light));
-        lines.add(componentLine("Wi-Fi", stats.wifi));
-        lines.add(componentLine("蓝牙", stats.bluetooth));
-        lines.add("功能增量用相近条件下各至少 10 分钟的开关样本估算。仅统计电池供电且设备唤醒的时段。");
+        batteryRow(target, true, "今日", "时长", "耗电占比", "平均功耗");
+        batteryUsageRow(target, "前光", stats.light.onSeconds, stats.light.estimate(), stats.total.mah);
+        batteryUsageRow(target, "Wi-Fi", stats.wifi.onSeconds, stats.wifi.estimate(), stats.total.mah);
+        batteryUsageRow(target, "蓝牙", stats.bluetooth.onSeconds, stats.bluetooth.estimate(), stats.total.mah);
 
         List<Map.Entry<String, BatteryBreakdown.Usage>> apps = new ArrayList<>(stats.apps.entrySet());
         Collections.sort(apps, new Comparator<Map.Entry<String, BatteryBreakdown.Usage>>() {
@@ -151,48 +152,49 @@ public class StatsActivity extends Activity {
                 return Double.compare(b.getValue().mah, a.getValue().mah);
             }
         });
-        int shown = 0;
         for (Map.Entry<String, BatteryBreakdown.Usage> entry : apps) {
             BatteryBreakdown.Usage usage = entry.getValue();
-            if (usage.seconds < 60) continue;
-            String pkg = entry.getKey();
-            String suffix = BatteryBreakdown.HOME.equals(pkg) ? "" : " · " + extraLine(stats.appEstimate(pkg), "对照不足");
-            lines.add(appLabel(pkg) + " · 前台 " + duration(usage.seconds) + " · 期间整机 " + charge(usage.mah) + suffix);
-            if (++shown == 8) break;
+            batteryUsageRow(target, appLabel(entry.getKey()), usage.seconds, usage, stats.total.mah);
         }
-        if (shown > 0) lines.add("应用增量以相近条件下的 VeraHome 为对照。各项使用期间的整机耗电可能重叠。");
-        return lines.toArray(new String[0]);
+        TextView note = Ui.text(this, "以采样整机耗电为基准。功能为估算增量，应用计前台整机耗电，两者有重叠。— 表示样本不足。", 13, false);
+        note.setPadding(0, dp(5), 0, dp(2));
+        target.addView(note);
+    }
+
+    private void batteryUsageRow(LinearLayout target, String name, long seconds, BatteryBreakdown.Usage usage, double totalMah) {
+        String share = usage.seconds > 0 && totalMah > 0
+            ? String.format(Locale.US, "%.1f%%", Math.max(0, Math.min(100, 100 * usage.mah / totalMah))) : "—";
+        double power = usage.milliwatts();
+        String watts = Double.isNaN(power) ? "—" : Math.max(0, Math.round(power)) + " mW";
+        String time = seconds < 60 ? seconds + " 秒" : Stats.duration(seconds * 1000);
+        batteryRow(target, false, name, time, share, watts);
+    }
+
+    private void batteryRow(LinearLayout target, boolean header, String... cells) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        for (int i = 0; i < cells.length; i++) {
+            TextView text = Ui.text(this, cells[i], 14, header);
+            text.setPadding(0, dp(5), 0, dp(5));
+            text.setGravity(i == 0 ? Gravity.START : Gravity.END);
+            if (i == 0) {
+                text.setMaxLines(2);
+                text.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            }
+            row.addView(text, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, i == 0 ? 1.5f : 1f));
+        }
+        target.addView(row);
+        target.addView(Blocks.sep(this));
     }
 
     private String appLabel(String pkg) {
-        if (BatteryBreakdown.HOME.equals(pkg)) return "VeraHome";
+        if ("com.veradroid.home".equals(pkg)) return "VeraHome";
         if ("com.tencent.weread.eink".equals(pkg) || "com.tencent.weread".equals(pkg)) return "微信读书";
         try {
             return String.valueOf(getPackageManager().getApplicationLabel(getPackageManager().getApplicationInfo(pkg, 0)));
         } catch (android.content.pm.PackageManager.NameNotFoundException ignored) {
             return pkg;
         }
-    }
-
-    private static String componentLine(String name, BatteryBreakdown.Component component) {
-        BatteryBreakdown.Usage on = component.enabledUsage;
-        if (on.seconds == 0) return name + " · 暂无开启样本";
-        return name + " · 开启 " + duration(on.seconds) + " · " +
-            extraLine(component.estimate(), "期间整机 " + charge(on.mah) + "（开关对照不足）");
-    }
-
-    private static String extraLine(BatteryBreakdown.Estimate estimate, String missing) {
-        if (estimate.seconds == 0) return missing;
-        return (estimate.mah >= 1 ? "额外约 " + charge(estimate.mah) : "额外耗电低于测量分辨率")
-            + "（有对照 " + duration(estimate.seconds) + "）";
-    }
-
-    private static String duration(long seconds) {
-        return seconds < 60 ? "不足 1 分钟" : Stats.duration(seconds * 1000);
-    }
-
-    private static String charge(double mah) {
-        return Math.max(0, Math.round(mah)) + " mAh";
     }
 
     private int dp(int v) { return Ui.dp(this, v); }

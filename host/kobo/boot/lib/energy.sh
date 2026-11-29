@@ -45,7 +45,7 @@ bat_status_lines() { # status_write 调用
 # Libra 2's ricoh619 driver exposes RE_CAP (remaining mAh) as current_now.
 # Keep uninterrupted battery-only intervals, using a dash for a state that changed.
 bat_detail_tick() {
-    local now up capacity light color flags wifi bt pkg step drain file uid
+    local now up capacity voltage light color flags wifi bt pkg step drain file uid
     if [ "$1" != 0 ] || [ -f "$W/frozen" ] || [ -f "$W/saver_frozen" ] || [ -f "$W/sleeping" ]; then
         bat_detail_previous=
         return 0
@@ -58,6 +58,9 @@ bat_detail_tick() {
     read -r up _ < /proc/uptime || return 0
     up=${up%%.*}
     now=$(date +%s)
+    voltage=-
+    { read -r voltage < /sys/class/power_supply/mc13892_bat/voltage_now; } 2>/dev/null || true
+    numeric "$voltage" && [ "$voltage" -ge 2500000 ] && [ "$voltage" -le 5000000 ] || voltage=-
     light=-; color=-; flags=; wifi=0; bt=0; pkg=-
     # The color attribute has no trailing newline on the Libra 2.
     { read -r light < "$KOBO_BL_BRIGHT"; } 2>/dev/null || true
@@ -76,8 +79,8 @@ bat_detail_tick() {
     [ "${#pkg}" -le 100 ] || pkg=-
 
     set -- ${bat_detail_previous:-}
-    bat_detail_previous="$now $up $capacity $light $color $wifi $bt $pkg"
-    [ "$#" -eq 8 ] || return 0
+    bat_detail_previous="$now $up $capacity $light $color $wifi $bt $pkg $voltage"
+    [ "$#" -eq 9 ] || return 0
     step=$((up - $2))
     [ "$step" -ge 20 ] && [ "$step" -le 75 ] &&
         [ "$((now - $1 - step))" -ge -2 ] && [ "$((now - $1 - step))" -le 2 ] || return 0
@@ -89,6 +92,10 @@ bat_detail_tick() {
     [ "$6" = "$wifi" ] || wifi=-
     [ "$7" = "$bt" ] || bt=-
     [ "$8" = "$pkg" ] || pkg=-
+    # Average the endpoints when both battery voltage readings are available.
+    if [ "$9" != - ] && [ "$voltage" != - ]; then
+        voltage=$((($9 + voltage) / 2))
+    fi
 
     file="$SYS/data/.vd-battery-detail.log"
     if [ "${bat_detail_file_ready:-0}" != 1 ]; then
@@ -104,5 +111,5 @@ bat_detail_tick() {
             mv -f "$file.tmp" "$file"
         fi
     fi
-    printf '%s %s %s %s %s %s %s %s\n' "$now" "$step" "$drain" "$light" "$color" "$wifi" "$bt" "$pkg" >> "$file"
+    printf '%s %s %s %s %s %s %s %s %s\n' "$now" "$step" "$drain" "$light" "$color" "$wifi" "$bt" "$pkg" "$voltage" >> "$file"
 }
