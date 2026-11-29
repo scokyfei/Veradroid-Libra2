@@ -312,11 +312,16 @@ final class Blocks {
 
     /** 设置行：左边中文 + 英文小字，右边一个控件；下面一条细线。 */
     static LinearLayout row(Context c, String zh, String en, View control) {
+        return row(c, zh, en, control, false);
+    }
+
+    static LinearLayout row(Context c, String zh, String en, View control, boolean compact) {
         LinearLayout r = new LinearLayout(c);
         r.setOrientation(LinearLayout.HORIZONTAL);
         r.setGravity(Gravity.CENTER_VERTICAL);
-        r.setPadding(dp(c, 12), dp(c, 8), dp(c, 8), dp(c, 8));
-        r.setMinimumHeight(dp(c, 60));
+        int verticalPadding = dp(c, compact ? 3 : 8);
+        r.setPadding(dp(c, 12), verticalPadding, dp(c, 8), verticalPadding);
+        r.setMinimumHeight(dp(c, compact ? 45 : 60));
         LinearLayout left = new LinearLayout(c);
         left.setOrientation(LinearLayout.VERTICAL);
         TextView t = Ui.text(c, zh, 17, true);

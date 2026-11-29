@@ -1387,6 +1387,7 @@ final class BlocksHome {
     private TextView meBattery, meBatterySub;
 
     private View buildMe() {
+        final boolean kobo = HostLink.isKobo();
         LinearLayout content = new LinearLayout(a);
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(dp(16), 0, dp(16), dp(6));
@@ -1441,6 +1442,19 @@ final class BlocksHome {
             cl.addView(v);
             cl.addView(sub);
             cl.addView(Blocks.cap(a, cells[i][2]));
+            if (kobo) {
+                final int cellIndex = i;
+                cl.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        switch (cellIndex) {
+                            case 0: a.startActivity(new Intent(a, StatsActivity.class)); break;
+                            case 1: a.startActivity(new Intent(a, StorageActivity.class)); break;
+                            case 2: push(S_DEVICE_INFO); break;
+                        }
+                    }
+                });
+                Blocks.fast(cl);
+            }
             r1.addView(cl, Blocks.weight(1));
         }
         devBox.addView(r1);
@@ -1462,7 +1476,7 @@ final class BlocksHome {
         }
         content.addView(r2, Blocks.gap(a, 8));
         // 设置分类
-        if (HostLink.isKobo()) {
+        if (kobo) {
             content.addView(settings.topic("全部设置", "显示 · 按键 · 休眠 · 传书 · 外观 · 系统", new View.OnClickListener() {
                 @Override public void onClick(View v) { SettingsActivity.open(a); }
             }), Blocks.gap(a, 10));

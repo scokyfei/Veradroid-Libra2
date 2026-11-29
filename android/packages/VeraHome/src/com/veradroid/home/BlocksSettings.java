@@ -579,7 +579,7 @@ final class BlocksSettings {
         add(bg, Blocks.navRow(a, "屏保", "休眠时显示的图片", new View.OnClickListener() {
             @Override public void onClick(View v) { a.startActivity(new Intent(a, ScreensaverActivity.class)); } }));
         if (kobo) addTopic(c, "高级省电", "静止限频", BlocksHome.S_POWER_ADV);
-        else addClock(group(c, "时间与日期"), cfg);
+        else addClock(group(c, "时间与日期"), cfg, false);
         return shell("Sleep & lock", kobo ? "休眠与锁屏" : "电源与省电", c);
     }
 
@@ -626,19 +626,21 @@ final class BlocksSettings {
         add(g, bk);
     }
 
-    private void addClock(LinearLayout t, Map<String, String> cfg) {
-        add(t, Blocks.row(a, "制式", "Format", new Blocks.Stepper(a, TIME_L, idx(TIME_V, cfg.get("TIME_12_24"), 0), new Blocks.Stepper.Listener() {
+    private void addClock(LinearLayout t, Map<String, String> cfg, boolean compact) {
+        View format = new Blocks.Stepper(a, TIME_L, idx(TIME_V, cfg.get("TIME_12_24"), 0), new Blocks.Stepper.Listener() {
             @Override public void onStep(int i) {
                 host("TIME_12_24=" + TIME_V[i]);
                 prefs.edit().putBoolean("clock12", i == 2).apply();
                 a.refreshStatusNow();
-            } })));
+            } });
+        add(t, Blocks.row(a, "制式", "Format", format, compact));
         java.util.TimeZone tz = java.util.TimeZone.getDefault();
         int off = tz.getOffset(System.currentTimeMillis()) / 60000;
-        add(t, Blocks.row(a, "时区", "Time zone", Ui.text(a, "GMT" + (off >= 0 ? "+" : "-") + Math.abs(off) / 60 + (off % 60 != 0 ? ":" + Math.abs(off % 60) : "") + "（跟随 Kobo）", 15, false)));
+        add(t, Blocks.row(a, "时区", "Time zone", Ui.text(a, "GMT" + (off >= 0 ? "+" : "-") + Math.abs(off) / 60 + (off % 60 != 0 ? ":" + Math.abs(off % 60) : "") + "（跟随 Kobo）", 15, false), compact));
         java.util.Calendar cal = java.util.Calendar.getInstance();
-        add(t, Blocks.row(a, "日期", "Date", Ui.text(a, cal.get(java.util.Calendar.YEAR) + " 年 " + (cal.get(java.util.Calendar.MONTH) + 1) + " 月 " + cal.get(java.util.Calendar.DAY_OF_MONTH) + " 日", 15, false)));
-        TextView note = Ui.text(a, "日期、时间和时区跟 Kobo 同步（Kobo 联网自动对时）。要改请回到 Kobo 的“设置 → 日期和时间”。", 12, false);
+        add(t, Blocks.row(a, "日期", "Date", Ui.text(a, cal.get(java.util.Calendar.YEAR) + " 年 " + (cal.get(java.util.Calendar.MONTH) + 1) + " 月 " + cal.get(java.util.Calendar.DAY_OF_MONTH) + " 日", 15, false), compact));
+        TextView note = Ui.text(a, compact ? "日期、时间和时区跟随 Kobo。修改请返回 Kobo 的「日期和时间」设置。"
+            : "日期、时间和时区跟 Kobo 同步（Kobo 联网自动对时）。要改请回到 Kobo 的“设置 → 日期和时间”。", 12, false);
         note.setPadding(dp(12), dp(6), dp(12), dp(10));
         add(t, note);
     }
@@ -856,7 +858,7 @@ final class BlocksSettings {
                 } }));
             }
             c.addView(new TaskCards.Update(a, false), Blocks.gap(a, 14));
-            addDeviceDetails(group(c, "设备信息"));
+            addDeviceDetails(group(c, "设备信息"), false);
         }
         return shell("System & maintenance", "系统与维护", c);
     }
@@ -932,24 +934,24 @@ final class BlocksSettings {
         String instance = st.get("instance");
         String name = "veradroid-libra2-dev".equals(instance) ? "开发版"
             : "Veradroid-Libra2".equals(instance) ? "安装版" : instance;
-        if (name != null && !name.isEmpty()) add(g, Blocks.row(a, "运行实例", "Instance", Ui.text(a, name, 15, false)));
+        if (name != null && !name.isEmpty()) add(g, Blocks.row(a, "运行实例", "Instance", Ui.text(a, name, 15, false), true));
         String version = st.get("sysversion");
-        if (version != null && !version.isEmpty()) add(g, Blocks.row(a, "VeraDroid 版本", "VeraDroid version", Ui.text(a, version, 15, false)));
-        addDeviceDetails(g);
-        addClock(group(c, "日期与时间"), HostLink.kv(HostLink.KFB + "settings"));
+        if (version != null && !version.isEmpty()) add(g, Blocks.row(a, "VeraDroid 版本", "VeraDroid version", Ui.text(a, version, 15, false), true));
+        addDeviceDetails(g, true);
+        addClock(group(c, "日期与时间"), HostLink.kv(HostLink.KFB + "settings"), true);
         return shell("Device information", "设备信息", c);
     }
 
-    private void addDeviceDetails(LinearLayout g) {
+    private void addDeviceDetails(LinearLayout g, boolean compact) {
         android.app.ActivityManager am = (android.app.ActivityManager) a.getSystemService(android.content.Context.ACTIVITY_SERVICE);
         android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
         am.getMemoryInfo(mi);
-        add(g, Blocks.row(a, "机型", "Model", Ui.text(a, h.model(), 15, false)));
-        add(g, Blocks.row(a, "系统", "Android", Ui.text(a, "Android " + Build.VERSION.RELEASE, 15, false)));
-        add(g, Blocks.row(a, "桌面版本", "Launcher", Ui.text(a, h.version() + " · " + h.buildDate(), 15, false)));
-        add(g, Blocks.row(a, "内存", "Memory", Ui.text(a, (mi.availMem >> 20) + " / " + (mi.totalMem >> 20) + " MB 可用", 15, false)));
-        add(g, Blocks.row(a, "原作者", "Original author", Ui.text(a, "ajie · wenjin.jp", 15, false)));
-        add(g, Blocks.row(a, "kobo系统移植优化", "Kobo port", Ui.text(a, "Scokyfei", 15, false)));
+        add(g, Blocks.row(a, "机型", "Model", Ui.text(a, h.model(), 15, false), compact));
+        add(g, Blocks.row(a, "系统", "Android", Ui.text(a, "Android " + Build.VERSION.RELEASE, 15, false), compact));
+        add(g, Blocks.row(a, "桌面版本", "Launcher", Ui.text(a, h.version() + " · " + h.buildDate(), 15, false), compact));
+        add(g, Blocks.row(a, "内存", "Memory", Ui.text(a, (mi.availMem >> 20) + " / " + (mi.totalMem >> 20) + " MB 可用", 15, false), compact));
+        add(g, Blocks.row(a, "原作者", "Original author", Ui.text(a, "ajie · wenjin.jp", 15, false), compact));
+        add(g, Blocks.row(a, "kobo系统移植优化", "Kobo port", Ui.text(a, "Scokyfei", 15, false), compact));
     }
 
     private static String readWrMaint() {
