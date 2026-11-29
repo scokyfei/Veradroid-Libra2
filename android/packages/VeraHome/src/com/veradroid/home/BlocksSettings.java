@@ -840,8 +840,8 @@ final class BlocksSettings {
                 @Override public void onClick(View v) { cfgBackupDialog(); }
             }));
             c.addView(new TaskCards.Update(a, false), Blocks.match());
-            addTopic(c, "应用性能", "后台保留 · 预编译", BlocksHome.S_PERFORMANCE);
-            addTopic(c, "运行诊断", "系统状态 · 微信读书维护 · 日志", BlocksHome.S_DIAGNOSTICS);
+            addTopic(c, "应用性能", "后台保留 · 预编译 · 微信读书优化", BlocksHome.S_PERFORMANCE);
+            addTopic(c, "运行诊断", "诊断包 · 系统日志", BlocksHome.S_DIAGNOSTICS);
             addTopic(c, "设备信息", "机型 · 版本 · 日期与时间", BlocksHome.S_DEVICE_INFO);
             c.addView(topic("恢复默认设置", "恢复显示、手势和桌面等设置", new View.OnClickListener() {
                 @Override public void onClick(View v) { a.resetSettingsDialog(); }
@@ -873,8 +873,14 @@ final class BlocksSettings {
         return shell("System & maintenance", "系统与维护", c);
     }
 
+    private static final String WR_MAINT_TITLE = "微信读书状态优化";
+
     private View performance() {
         LinearLayout c = content();
+        final boolean hasWeRead = a.findApp("com.tencent.weread.eink") != null;
+        c.addView(topic(WR_MAINT_TITLE, hasWeRead ? "清理缓存 · 刷新编译" : "内存 · CPU · USB · 蓝牙", new View.OnClickListener() {
+            @Override public void onClick(View v) { wrMaintDialog(hasWeRead); }
+        }), Blocks.gap(a, 8));
         Map<String, String> cfg = HostLink.kv(HostLink.KFB + "settings");
         addBackgroundApps(group(c, "后台应用"));
         LinearLayout cp = group(c, "应用预编译");
@@ -896,14 +902,9 @@ final class BlocksSettings {
         return shell("Application performance", "应用性能", c);
     }
 
-    private static final String WR_MAINT_TITLE = "微信读书状态优化";
-
     private View diagnostics() {
         LinearLayout c = content();
-        LinearLayout g = group(c, "状态与日志");
-        final boolean hasWeRead = a.findApp("com.tencent.weread.eink") != null;
-        add(g, Blocks.navRow(a, WR_MAINT_TITLE, hasWeRead ? "内存 · CPU · 微信读书维护" : "内存 · CPU · USB · 蓝牙", new View.OnClickListener() {
-            @Override public void onClick(View v) { wrMaintDialog(hasWeRead); } }));
+        LinearLayout g = group(c, "日志");
         add(g, Blocks.navRow(a, "导出诊断日志包", "保存到 Kobo 盘根目录", new View.OnClickListener() {
             @Override public void onClick(View v) { diagExportDialog(); } }));
         add(g, Blocks.navRow(a, "保存完整系统日志", "保存到 Diagnostics，可能包含书名和网址", new View.OnClickListener() {
