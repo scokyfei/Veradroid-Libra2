@@ -61,7 +61,7 @@ public class HostSettingsActivity extends Activity {
         nav.addView(Ui.button(this, "上一屏", 17, false, new View.OnClickListener() { @Override public void onClick(View v) { sv.page(-1); } }), weight());
         nav.addView(Ui.button(this, "下一屏", 17, false, new View.OnClickListener() { @Override public void onClick(View v) { sv.page(1); } }), weight());
         page.addView(nav);
-        if (Blocks.on(this)) {   // 方块风格：方块页头；“上一屏 / 下一屏 / 返回”换成翻页条（返回在页头右边）
+        if (Blocks.useSettingsHead(this)) {   // 页头统一放置首页和返回，底部保留翻页条
             Blocks.restyle(this, page, title, null, system ? "System / performance" : "Display / host");
             page.removeView(nav);
             page.removeView(sv);

@@ -55,7 +55,7 @@ public class WifiActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.WHITE);
         root.setPadding(dp(18), dp(12), dp(18), dp(12));
-        blk = Blocks.on(this);
+        blk = Blocks.useSettingsHead(this);
         if (blk) { buildBlocks(root); return; }
 
         LinearLayout hd = new LinearLayout(this);

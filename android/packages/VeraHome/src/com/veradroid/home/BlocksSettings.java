@@ -164,9 +164,9 @@ final class BlocksSettings {
     private LinearLayout shell(String en, String zh, LinearLayout content) {
         LinearLayout pg = new LinearLayout(a);
         pg.setOrientation(LinearLayout.VERTICAL);
-        pg.addView(Blocks.pageHead(a, en, zh, Blocks.squareButton(a, Icons.Kind.BACK, new View.OnClickListener() {
+        pg.addView(Blocks.pageHead(a, en, zh, Blocks.navigationButtons(a, null, new View.OnClickListener() {
             @Override public void onClick(View v) { h.back(); }
-        })));
+        }, HostLink.isKobo())));
         pg.addView(h.paged(content), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
         return pg;
     }

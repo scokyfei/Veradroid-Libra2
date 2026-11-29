@@ -72,7 +72,7 @@ public class BluetoothActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.WHITE);
         root.setPadding(dp(18), dp(12), dp(18), dp(12));
-        blk = Blocks.on(this);
+        blk = Blocks.useSettingsHead(this);
         if (blk) Blocks.headInto(this, root, "Bluetooth / devices", "蓝牙设备", Blocks.button(this, "扫描", true, new View.OnClickListener() {
             @Override public void onClick(View v) { scan(); }
         }));

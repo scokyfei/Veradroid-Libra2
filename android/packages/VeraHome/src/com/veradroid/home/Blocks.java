@@ -447,15 +447,42 @@ final class Blocks {
      * 单独一个 Activity（Wi-Fi、蓝牙、存储空间、统计……）在方块风格下的页头：英文小字 + 大标题，右边是 extra（可以没有）和一个返回方块。
      * 和“我的”下面的设置页同一个样子。
      */
-    static LinearLayout activityHead(final android.app.Activity a, String en, String zh, View extra) {
+    static LinearLayout navigationButtons(final android.app.Activity a, View extra, View.OnClickListener back, boolean home) {
         LinearLayout right = new LinearLayout(a);
         right.setGravity(Gravity.CENTER_VERTICAL);
         if (extra != null) {
             right.addView(extra);
-            View sp = new View(a);
-            right.addView(sp, lp(dp(a, 10), 1));
+            right.addView(new View(a), lp(dp(a, 10), 1));
         }
-        right.addView(squareButton(a, Icons.Kind.BACK, new View.OnClickListener() { @Override public void onClick(View v) { a.onBackPressed(); } }));
+        if (home) {
+            View button = squareButton(a, Icons.Kind.HOME, new View.OnClickListener() {
+                @Override public void onClick(View v) { HomeActivity.returnToHome(a); }
+            });
+            button.setContentDescription("首页");
+            right.addView(button);
+            right.addView(new View(a), lp(dp(a, 8), 1));
+        }
+        View button = squareButton(a, Icons.Kind.BACK, back);
+        button.setContentDescription("返回");
+        right.addView(button);
+        return right;
+    }
+
+    private static boolean koboSettingsActivity(android.app.Activity a) {
+        return HostLink.isKobo() && (a instanceof WifiActivity || a instanceof BluetoothActivity
+            || a instanceof LockSettingsActivity || a instanceof ScreensaverActivity || a instanceof HostSettingsActivity
+            || a instanceof TransferActivity || a instanceof StorageActivity || a instanceof AppDisplayActivity
+            || a instanceof StatsActivity || a instanceof BackupActivity || a instanceof FontStoreActivity);
+    }
+
+    static boolean useSettingsHead(android.app.Activity a) {
+        return on(a) || koboSettingsActivity(a);
+    }
+
+    static LinearLayout activityHead(final android.app.Activity a, String en, String zh, View extra) {
+        LinearLayout right = navigationButtons(a, extra, new View.OnClickListener() {
+            @Override public void onClick(View v) { a.onBackPressed(); }
+        }, koboSettingsActivity(a));
         LinearLayout h = pageHead(a, en, zh, right);
         h.setPadding(dp(a, 16), dp(a, 10), dp(a, 16), dp(a, 8));
         return h;
@@ -536,10 +563,10 @@ final class Blocks {
     /**
      * 老样子的简单页（大标题、中间一个列表、最下面一排“返回 / 刷新…”）在方块风格下换装：
      * 大标题换成方块页头（右边返回方块），最下面那排去掉“返回”、其余按钮等宽；能拖着滚的 ScrollView 换成整页翻 + 翻页条。
-     * 经典风格什么都不做。actions 的第一个按钮必须是“返回”。
+     * Kobo 的独立设置页也使用同一个页头。actions 的第一个按钮必须是“返回”。
      */
     static void restyle(android.app.Activity a, LinearLayout page, TextView title, LinearLayout actions, String en) {
-        if (!on(a)) return;
+        if (!useSettingsHead(a)) return;
         String zh = String.valueOf(title.getText());
         page.removeView(title);
         headInto(a, page, en, zh, null);
@@ -567,10 +594,10 @@ final class Blocks {
 
     /**
      * 老样子的“‹ 标题”顶栏（+ 下面一条线）在方块风格下换成方块页头；extra 是原来顶栏右边的按钮（可以为 null，会从顶栏里拿出来）。
-     * 经典风格什么都不做。
+     * Kobo 的独立设置页也使用同一个页头。
      */
     static void restyleTop(android.app.Activity a, LinearLayout page, View top, View rule, String en, String zh, View extra) {
-        if (!on(a)) return;
+        if (!useSettingsHead(a)) return;
         if (extra != null && extra.getParent() != null) ((ViewGroup) extra.getParent()).removeView(extra);
         page.removeView(top);
         if (rule != null) page.removeView(rule);

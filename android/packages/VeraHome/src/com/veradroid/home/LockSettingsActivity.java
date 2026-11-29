@@ -46,11 +46,12 @@ public class LockSettingsActivity extends Activity {
         TextView title = Ui.text(this, "锁屏密码", 30, true);
         title.setPadding(0, dp(8), 0, dp(8));
         page.addView(title);
-        if (Blocks.on(this)) Blocks.restyle(this, page, title, null, "Security / PIN");
-        if (step == IDLE) renderIdle(); else renderPad();
+        boolean settingsHead = Blocks.useSettingsHead(this);
+        if (settingsHead) Blocks.restyle(this, page, title, null, "Security / PIN");
+        if (step == IDLE) renderIdle(settingsHead); else renderPad();
     }
 
-    private void renderIdle() {
+    private void renderIdle(boolean settingsHead) {
         final boolean on = LockScreen.enabled(this);
         line(on ? "已开启" : "未开启", 22, true);
         line("开启后，VeraDroid 开机和每次从 Kobo 屏保醒来时先要输入 4–6 位数字密码。"
@@ -69,7 +70,7 @@ public class LockSettingsActivity extends Activity {
         page.addView(actions);
         View gap = new View(this);
         page.addView(gap, new LinearLayout.LayoutParams(1, 0, 1));
-        if (!Blocks.on(this)) page.addView(Ui.button(this, "返回", 18, false, new View.OnClickListener() {
+        if (!settingsHead) page.addView(Ui.button(this, "返回", 18, false, new View.OnClickListener() {
             @Override public void onClick(View v) { finish(); }
         }), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
     }

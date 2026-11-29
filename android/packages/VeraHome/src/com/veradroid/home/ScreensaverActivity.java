@@ -116,7 +116,7 @@ public class ScreensaverActivity extends Activity {
         actions.addView(Ui.button(this, "返回", 17, false, new View.OnClickListener() { @Override public void onClick(View v) { finish(); } }), weight());
         actions.addView(Ui.button(this, "从内部存储导入…", 17, true, new View.OnClickListener() { @Override public void onClick(View v) { importImage(); } }), weight());
         page.addView(actions);
-        if (Blocks.on(this)) {   // 方块风格：方块页头；“上一页 / 下一页”换成翻页条
+        if (Blocks.useSettingsHead(this)) {   // 方块页头；“上一页 / 下一页”换成翻页条
             Blocks.restyle(this, page, title, actions, "Sleep / screensaver");
             int at = page.indexOfChild(nav);
             page.removeView(nav);

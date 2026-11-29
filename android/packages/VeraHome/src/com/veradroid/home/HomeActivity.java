@@ -201,6 +201,16 @@ public class HomeActivity extends Activity {
         return i;
     }
 
+    static void returnToHome(android.app.Activity from) {
+        if (from.getClass() == HomeActivity.class) {
+            ((HomeActivity) from).openHomeTab();
+            return;
+        }
+        from.startActivity(homeIntent(from).putExtra("settings_home", true));
+        from.finish();
+        from.overridePendingTransition(0, 0);
+    }
+
     private static void installCrashHook(final Context appCtx) {
         // If VeraHome itself dies, queue a system diagnostic upload before the
         // process goes away. The host watchdog catches native crashes separately.
@@ -499,10 +509,20 @@ public class HomeActivity extends Activity {
 
     private void handleHomeIntent(Intent i) {
         if (standalone || i.getBooleanExtra("settings", false)) openSettingsEntry();
+        else if (i.getBooleanExtra("settings_home", false)) openHomeTab();
         else if (i.getBooleanExtra("library", false) && libOn()) showMain(TAB_LIB);
         else if (inSettings && resumed) showHome();
         else if (resumed && blocks != null && Blocks.on(this)) { if (blocks.current() != BlocksHome.HOME) { blocks.show(BlocksHome.HOME); changed(); } }
         else if (resumed && mainTab != TAB_HOME) showMain(TAB_HOME);   // 已经在桌面上再按一次主页：回“主页”标签
+    }
+
+    private void openHomeTab() {
+        tab = -1;
+        blocksReturn = -1;
+        handler.removeCallbacks(xferTick);
+        if (Blocks.on(this)) showBlocks(BlocksHome.HOME);
+        else showMain(TAB_HOME);
+        changed();
     }
 
     @Override protected void onResume() {
@@ -2441,9 +2461,11 @@ public class HomeActivity extends Activity {
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setPadding(dp(8), dp(10), dp(16), dp(8));
-        bar.addView(Icons.bar(this, Icons.Kind.BACK, 30, new View.OnClickListener() {
+        boolean kobo = HostLink.isKobo();
+        View.OnClickListener back = new View.OnClickListener() {
             @Override public void onClick(View v) { settingsBack(); }
-        }));
+        };
+        if (!kobo) bar.addView(Icons.bar(this, Icons.Kind.BACK, 30, back));
         String title = tab < 0 ? "设置" : CATS[Math.min(tab, CATS.length - 1)];
         if (tab >= CAT_DISPLAY_ADV || (tab == CAT_DISPLAY && HostLink.isKobo())) title = catName(tab);
         TextView t = text(title, 24, true);
@@ -2452,7 +2474,8 @@ public class HomeActivity extends Activity {
         if (tab < 0) bar.addView(Icons.bar(this, Icons.Kind.MORE, 28, new View.OnClickListener() {
             @Override public void onClick(View v) { settingsMenu(); }
         }));
-        if (standalone) bar.addView(Icons.bar(this, Icons.Kind.CLOSE, 28, new View.OnClickListener() {
+        if (kobo) bar.addView(Blocks.navigationButtons(this, null, back, true));
+        else if (standalone) bar.addView(Icons.bar(this, Icons.Kind.CLOSE, 28, new View.OnClickListener() {
             @Override public void onClick(View v) { finish(); }   // 关掉设置，回到原来的应用
         }));
         sroot.addView(bar);
