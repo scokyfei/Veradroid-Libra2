@@ -840,6 +840,9 @@ final class BlocksSettings {
                 @Override public void onClick(View v) { cfgBackupDialog(); }
             }));
             c.addView(new TaskCards.Update(a, false), Blocks.match());
+            c.addView(topic("使用统计", "电量 · 阅读时长与页数", new View.OnClickListener() {
+                @Override public void onClick(View v) { a.startActivity(new Intent(a, StatsActivity.class)); }
+            }), Blocks.gap(a, 8));
             addTopic(c, "应用性能", "后台保留 · 预编译 · 微信读书优化", BlocksHome.S_PERFORMANCE);
             addTopic(c, "运行诊断", "诊断包 · 系统日志", BlocksHome.S_DIAGNOSTICS);
             addTopic(c, "设备信息", "机型 · 版本 · 日期与时间", BlocksHome.S_DEVICE_INFO);
@@ -924,9 +927,6 @@ final class BlocksSettings {
         if (version != null && !version.isEmpty()) add(g, Blocks.row(a, "VeraDroid 版本", "VeraDroid version", Ui.text(a, version, 15, false)));
         addDeviceDetails(g);
         addClock(group(c, "日期与时间"), HostLink.kv(HostLink.KFB + "settings"));
-        c.addView(topic("使用统计", "查看本机阅读时长和电量", new View.OnClickListener() {
-            @Override public void onClick(View v) { a.startActivity(new Intent(a, StatsActivity.class)); }
-        }), Blocks.gap(a, 8));
         return shell("Device information", "设备信息", c);
     }
 
