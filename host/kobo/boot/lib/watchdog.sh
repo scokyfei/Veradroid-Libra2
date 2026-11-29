@@ -313,6 +313,9 @@ watchdog() {
         type usb_mtp_tick >/dev/null 2>&1 && usb_mtp_tick
         kobo_is_charging && cur_st_chg=1 || cur_st_chg=0
         kobo_ext_power && cur_st_ext=1 || cur_st_ext=0
+        if [ "$cur_st_ext" = 1 ] || [ -f "$W/frozen" ] || [ -f "$W/saver_frozen" ] || [ -f "$W/sleeping" ]; then
+            bat_detail_previous=
+        fi
         cur_st_mtp=0
         cur_st_usb=0
         if type usb_mtp_running >/dev/null 2>&1 && usb_mtp_running; then
@@ -329,6 +332,7 @@ watchdog() {
         [ "$_wd_elapsed" -ge "$sleep_for" ] || continue
         _wd_elapsed=0
         _wt=$((_wt + 1))
+        bat_detail_tick "$cur_st_ext"
         _log_size=$(stat -c %s "$LOG" 2>/dev/null)
         if [ "${_log_size:-0}" -gt 262144 ]; then
             tail -c 131072 "$LOG" > "$LOG.trim" && cat "$LOG.trim" > "$LOG"
