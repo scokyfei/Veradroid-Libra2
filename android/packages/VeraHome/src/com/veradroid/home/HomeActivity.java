@@ -588,7 +588,8 @@ public class HomeActivity extends Activity {
                         if (!resumed || isFinishing()) return;
                         refreshStatus();
                         if (blocks != null && (blocks.current() == BlocksHome.S_STORAGE || blocks.current() == BlocksHome.S_ABOUT
-                            || blocks.current() == BlocksHome.S_NETWORK_ADV || blocks.current() == BlocksHome.S_POWER)) blocks.dataChanged();
+                            || blocks.current() == BlocksHome.S_FIRMWARE_CONFIG || blocks.current() == BlocksHome.S_NETWORK_ADV
+                            || blocks.current() == BlocksHome.S_POWER)) blocks.dataChanged();
                     } });
                 }
             };

@@ -38,6 +38,7 @@ final class BlocksHome {
         S_LAYOUT = 25, S_WALLPAPER = 26, S_PERFORMANCE = 27, S_DIAGNOSTICS = 28, S_DEVICE_INFO = 29;
     /** 经典设置的各类做成的方块设置页：S_CATS = 分类列表（全部设置），S_CATS + 1 + t = 第 t 类。只在点进去时搭，回到标签页时拆掉。 */
     static final int S_CATS = 30;
+    static final int S_FIRMWARE_CONFIG = S_CATS + HomeActivity.CAT_COUNT + 1;
     static int catKey(int t) { return S_CATS + 1 + Math.max(-1, Math.min(HomeActivity.CAT_COUNT - 1, t)); }
     static boolean isCat(int key) { return key >= S_CATS && key <= S_CATS + HomeActivity.CAT_COUNT; }
     /** 设置页之间往里点（设备与关于 → 全部设置 → 手势）时记下来路，返回一层一层退。 */

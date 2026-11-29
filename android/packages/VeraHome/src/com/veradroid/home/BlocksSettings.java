@@ -118,9 +118,11 @@ final class BlocksSettings {
         case BlocksHome.S_PERFORMANCE: return cfg + "|" + prefs.getInt(Cleaner.LIMIT_KEY, Cleaner.defaultLimit()) + "|" + compileSummary();
         case BlocksHome.S_DEVICE_INFO: return cfg + "|" + st.get("instance") + "|" + st.get("sysversion") + "|" + System.currentTimeMillis() / 60000;
         case BlocksHome.S_CARDS: return prefs.getString(BlocksCards.KEY, BlocksCards.DEFAULT) + prefs.getString("blk_quick", "") + prefs.getString("wx_city", "") + prefs.getString("blk_readers", "") + a.appsVersion();
+        case BlocksHome.S_FIRMWARE_CONFIG:
+            return st.get("sysversion") + "|" + st.get("offline_upd") + "|" + st.get("offline_upd_file")
+                + "|" + st.get("offline_upd_src") + "|" + st.get("offline_upd_newer");
         case BlocksHome.S_ABOUT:
-            if (HostLink.isKobo()) return st.get("sysversion") + "|" + st.get("offline_upd") + "|" + st.get("offline_upd_file")
-                + "|" + st.get("offline_upd_src") + "|" + st.get("offline_upd_newer") + "|" + BlocksHome.storageUsed();
+            if (HostLink.isKobo()) return String.valueOf(BlocksHome.storageUsed());
             // fall through
         default: return cfg + "|" + prefs.getString("name", "VeraDroid") + "|" + Token.bound(a) + "|" + Token.user(a) + "|" + a.appsVersion()
             + "|" + st.get("sysversion") + "|" + st.get("offline_upd") + "|" + st.get("offline_upd_file") + "|" + st.get("offline_upd_newer")
@@ -153,6 +155,7 @@ final class BlocksSettings {
         case BlocksHome.S_PERFORMANCE: return performance();
         case BlocksHome.S_DIAGNOSTICS: return diagnostics();
         case BlocksHome.S_DEVICE_INFO: return deviceInfo();
+        case BlocksHome.S_FIRMWARE_CONFIG: return firmwareConfig();
         default: return about();
         }
     }
@@ -819,36 +822,18 @@ final class BlocksSettings {
     private View about() {
         LinearLayout c = content();
         if (HostLink.isKobo()) {
-            LinearLayout m = group(c, "存储与更新");
             long free = -1;
             try { free = new android.os.StatFs("/data/media/0").getAvailableBytes(); } catch (RuntimeException ignored) { }
-            add(m, Blocks.navRow(a, "存储空间", free < 0 ? "查看容量与自动扩容" : "剩余 " + gb(free), new View.OnClickListener() {
-                @Override public void onClick(View v) { a.startActivity(new Intent(a, StorageActivity.class)); } }));
-            final Map<String, String> st = HostLink.kv(HostLink.CTL + "status");
-            final String curVer = st.get("sysversion") != null && st.get("sysversion").length() > 0 ? st.get("sysversion") : h.version();
-            final String updVer = st.get("offline_upd") != null ? st.get("offline_upd") : "";
-            final String updFile = st.get("offline_upd_file") != null ? st.get("offline_upd_file") : "";
-            final String updSrc = st.get("offline_upd_src") != null ? st.get("offline_upd_src") : "";
-            final boolean updNewer = "1".equals(st.get("offline_upd_newer"));
-            String updSub = updVer.length() > 0
-                ? ("当前 v" + curVer + " · 已发现 v" + updVer + (updNewer ? " · 点击重启升级" : " · 不高于当前版本"))
-                : ("当前 v" + curVer + " · 放入升级包后可一键离线升级");
-            add(m, Blocks.navRow(a, "离线系统升级", updSub, new View.OnClickListener() {
-                @Override public void onClick(View v) { offlineUpgradeDialog(curVer, updVer, updFile, updSrc, updNewer); }
-            }));
-            add(m, Blocks.navRow(a, "配置备份与还原", "备份显示、手势与桌面布局到 Kobo 盘，随时一键还原", new View.OnClickListener() {
-                @Override public void onClick(View v) { cfgBackupDialog(); }
-            }));
-            c.addView(new TaskCards.Update(a, false), Blocks.match());
+            c.addView(topic("存储空间", free < 0 ? "查看容量与自动扩容" : "剩余 " + gb(free), new View.OnClickListener() {
+                @Override public void onClick(View v) { a.startActivity(new Intent(a, StorageActivity.class)); }
+            }), Blocks.gap(a, 8));
+            addTopic(c, "固件与配置", "离线升级 · 备份还原 · 恢复默认", BlocksHome.S_FIRMWARE_CONFIG);
             c.addView(topic("使用统计", "电量 · 阅读时长与页数", new View.OnClickListener() {
                 @Override public void onClick(View v) { a.startActivity(new Intent(a, StatsActivity.class)); }
             }), Blocks.gap(a, 8));
             addTopic(c, "应用性能", "后台保留 · 预编译 · 微信读书优化", BlocksHome.S_PERFORMANCE);
             addTopic(c, "运行诊断", "诊断包 · 系统日志", BlocksHome.S_DIAGNOSTICS);
             addTopic(c, "设备信息", "机型 · 版本 · 日期与时间", BlocksHome.S_DEVICE_INFO);
-            c.addView(topic("恢复默认设置", "恢复显示、手势和桌面等设置", new View.OnClickListener() {
-                @Override public void onClick(View v) { a.resetSettingsDialog(); }
-            }), Blocks.gap(a, 14));
             addPowerActions(group(c, "设备操作"));
         } else {
             LinearLayout m = group(c, "系统维护");
@@ -874,6 +859,31 @@ final class BlocksSettings {
             addDeviceDetails(group(c, "设备信息"));
         }
         return shell("System & maintenance", "系统与维护", c);
+    }
+
+    private View firmwareConfig() {
+        LinearLayout c = content();
+        Map<String, String> st = HostLink.kv(HostLink.CTL + "status");
+        String version = st.get("sysversion");
+        final String curVer = version == null || version.isEmpty() ? h.version() : version;
+        final String updVer = st.get("offline_upd") != null ? st.get("offline_upd") : "";
+        final String updFile = st.get("offline_upd_file") != null ? st.get("offline_upd_file") : "";
+        final String updSrc = st.get("offline_upd_src") != null ? st.get("offline_upd_src") : "";
+        final boolean updNewer = "1".equals(st.get("offline_upd_newer"));
+        String updSub = updVer.isEmpty()
+            ? "当前 v" + curVer + " · 放入升级包后可一键离线升级"
+            : "当前 v" + curVer + " · 已发现 v" + updVer + (updNewer ? " · 点击重启升级" : " · 不高于当前版本");
+        c.addView(topic("离线系统升级", updSub, new View.OnClickListener() {
+            @Override public void onClick(View v) { offlineUpgradeDialog(curVer, updVer, updFile, updSrc, updNewer); }
+        }), Blocks.gap(a, 8));
+        c.addView(new TaskCards.Update(a, false), Blocks.match());
+        c.addView(topic("配置备份与还原", "备份显示、手势与桌面布局到 Kobo 盘", new View.OnClickListener() {
+            @Override public void onClick(View v) { cfgBackupDialog(); }
+        }), Blocks.gap(a, 8));
+        c.addView(topic("恢复默认设置", "恢复显示、手势和桌面等设置", new View.OnClickListener() {
+            @Override public void onClick(View v) { a.resetSettingsDialog(); }
+        }), Blocks.gap(a, 14));
+        return shell("Firmware & settings", "固件与配置", c);
     }
 
     private static final String WR_MAINT_TITLE = "微信读书状态优化";
@@ -1071,7 +1081,11 @@ final class BlocksSettings {
                         VeraToast.show(a, "正在重新扫描升级包…");
                         a.handler().postDelayed(new Runnable() {
                             @Override public void run() {
-                                if (h.current() == BlocksHome.S_ABOUT) { h.invalidate(BlocksHome.S_ABOUT); h.show(BlocksHome.S_ABOUT); a.changed(); }
+                                if (h.current() == BlocksHome.S_FIRMWARE_CONFIG) {
+                                    h.invalidate(BlocksHome.S_FIRMWARE_CONFIG);
+                                    h.show(BlocksHome.S_FIRMWARE_CONFIG);
+                                    a.changed();
+                                }
                             }
                         }, 800);
                     }
