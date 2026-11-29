@@ -300,7 +300,7 @@ cmd_listen() {
         saver)   type saver_cmd >/dev/null 2>&1 && saver_cmd "$a" ;;
         storage)
             type st_cmd >/dev/null 2>&1 && case "$a" in
-                info) ( ( st_cmd info ) </dev/null >>"$LOG" 2>&1 & ) ;;
+                info|detail) ( ( st_cmd "$a" ) </dev/null >>"$LOG" 2>&1 & ) ;;
                 "resize "*) sa=${a#resize }; st_num "$sa" && ( ( st_cmd resize "$sa" ) </dev/null >>"$LOG" 2>&1 & ) ;;
                 "auto on"|"auto off") st_cmd auto "${a#auto }" ;;
             esac ;;

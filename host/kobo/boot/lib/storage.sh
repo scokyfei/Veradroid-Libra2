@@ -99,6 +99,50 @@ st_info() {
     return 0
 }
 
+# Count allocated blocks inside the Android image without crossing nested mounts.
+st_detail() (
+    [ -f "$SYSTEM_IMG" ] && st_mounted && [ ! -d "$ST_LOCK" ] || exit 0
+    lock="$W/storage.detail.lock"
+    mkdir "$lock" 2>/dev/null || exit 0
+    tmp=
+    trap '[ -z "$tmp" ] || rm -f "$tmp"; rmdir "$lock"' EXIT
+    tmp=$(mktemp "$X/ctl/storage.detail.XXXXXX") || exit 1
+
+    nice -n 15 du -skx "$R/system" "$SYS/data/media" "$SYS/data/dalvik-cache" \
+        "$SYS"/data/app/* "$SYS"/data/data/* "$SYS"/data/user_de/0/* 2>/dev/null |
+        awk -v sys="$SYS" -v systemPath="$R/system" '
+            {
+                kb = $1 + 0
+                path = substr($0, index($0, "\t") + 1)
+                if (path == systemPath) { print "system=" kb; next }
+                if (path == sys "/data/media") { print "files=" kb; next }
+                if (path == sys "/data/dalvik-cache") { print "compiled=" kb; next }
+                short = substr(path, length(sys) + 1)
+                pkg = path
+                sub(/^.*\//, "", pkg)
+                if (short ~ /^\/data\/app\// && !sub(/-[0-9]+$/, "", pkg)) next
+                if (pkg ~ /^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$/) apps[pkg] += kb
+            }
+            END {
+                for (i = 1; i <= 3; i++) {
+                    largest = ""
+                    kb = 0
+                    for (pkg in apps) {
+                        if (apps[pkg] > kb || (apps[pkg] == kb && kb > 0 && pkg < largest)) {
+                            largest = pkg
+                            kb = apps[pkg]
+                        }
+                    }
+                    if (largest == "") break
+                    print "app." i ".pkg=" largest
+                    print "app." i ".kb=" kb
+                    delete apps[largest]
+                }
+            }
+        ' > "$tmp"
+    [ -s "$tmp" ] && chmod 644 "$tmp" && mv -f "$tmp" "$X/ctl/storage.detail"
+)
+
 st_last() {
     mkdir -p "$VD/state" 2>/dev/null || true
     _sl_t="$ST_LAST.tmp.$$"
@@ -359,6 +403,7 @@ st_auto_tick() {
 st_cmd() {
     case "$1" in
     info)   st_info > "$X/ctl/storage.tmp" 2>/dev/null && chmod 644 "$X/ctl/storage.tmp" && mv -f "$X/ctl/storage.tmp" "$X/ctl/storage" ;;
+    detail) st_detail ;;
     resize) rm -f "$X/ctl/storage.result"
             st_request "$2" > "$X/ctl/storage.result.tmp" 2>/dev/null; chmod 644 "$X/ctl/storage.result.tmp" 2>/dev/null
             mv -f "$X/ctl/storage.result.tmp" "$X/ctl/storage.result" 2>/dev/null

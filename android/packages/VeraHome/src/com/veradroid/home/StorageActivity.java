@@ -17,19 +17,21 @@ import java.util.ArrayList;
 import java.util.Map;
 
 /**
- * 设置 → 设备与更新 → 存储空间：Android 用的系统盘（Kobo 存储上的一个镜像文件）有多大、用了多少，可以调大调小。
+ * 设置 → 系统与维护 → 存储空间：查看和调整 Android 系统盘。
  * 宿主那边是 boot/lib/storage.sh：`storage info` 把数字写到 ctl/storage（st.键=值，单位 MB），`storage resize N` 的
  * 答复在 ctl/storage.result。PW6 没有镜像（和 Kobo 共用空间），这里只显示剩余空间。
  */
 public class StorageActivity extends Activity {
-    private static final String INFO = HostLink.CTL + "storage", RESULT = HostLink.CTL + "storage.result";
+    private static final String INFO = HostLink.CTL + "storage", DETAIL = HostLink.CTL + "storage.detail",
+        RESULT = HostLink.CTL + "storage.result";
     private final Handler handler = new Handler();
     private LinearLayout list;
+    private LinearLayout breakdown;
     private Map<String, String> st;
     private int target = -1;
     private TextView targetView, hintView;
     private Button applyBtn;
-    private long asked;
+    private boolean breakdownPending;
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -61,19 +63,37 @@ public class StorageActivity extends Activity {
 
     /** 问宿主要一次数字；答复文件出现（或变新）就重画。5 秒没有答复就说明宿主太旧。 */
     private void ask() {
-        asked = System.currentTimeMillis();
         final long before = new File(INFO).lastModified();
         HostLink.cmd("storage info");
         handler.removeCallbacksAndMessages(null);
+        if (HostLink.isKobo()) askBreakdown();
         handler.postDelayed(new Runnable() {
             int n = 0;
             @Override public void run() {
                 File f = new File(INFO);
                 if (f.isFile() && f.lastModified() != before || (f.isFile() && n >= 12)) { st = HostLink.kv(INFO); render(); return; }
-                if (++n > 25) { list.removeAllViews(); line("读不到存储信息。这一版的系统不支持调整，请先更新 VeraDroid。", 18, false); return; }
+                if (++n > 25) { list.removeAllViews(); breakdown = null; line("读不到存储信息。这一版的系统不支持调整，请先更新 VeraDroid。", 18, false); return; }
                 handler.postDelayed(this, 200);
             }
         }, 200);
+    }
+
+    private void askBreakdown() {
+        final long before = HostLink.inode(DETAIL);
+        breakdownPending = true;
+        HostLink.cmd("storage detail");
+        handler.postDelayed(new Runnable() {
+            int attempts;
+            @Override public void run() {
+                long inode = HostLink.inode(DETAIL);
+                if (inode > 0 && inode != before || ++attempts >= 40) {
+                    breakdownPending = false;
+                    if (breakdown != null) renderBreakdown();
+                    return;
+                }
+                handler.postDelayed(this, 250);
+            }
+        }, 250);
     }
 
     private int n(String k) { return HostLink.num(st, "st." + k, 0); }
@@ -85,6 +105,7 @@ public class StorageActivity extends Activity {
 
     private void render() {
         list.removeAllViews();
+        breakdown = null;
         targetView = null; applyBtn = null; hintView = null;
         if ("shared".equals(st.get("st.mode"))) {
             line("与 Kobo 共用空间，无需调整", 22, true);
@@ -97,6 +118,12 @@ public class StorageActivity extends Activity {
         final int image = n("image"), min = n("min"), max = n("max");
         bar("Android 存储（系统、应用和书）", n("used"), Math.max(1, n("total")),
             "已用 " + size(n("used")) + "，剩余 " + size(n("free")) + " / 共 " + size(image));
+        if (HostLink.isKobo()) {
+            breakdown = new LinearLayout(this);
+            breakdown.setOrientation(LinearLayout.VERTICAL);
+            list.addView(breakdown);
+            renderBreakdown();
+        }
         bar("Kobo 这边", Math.max(0, n("kindle_total") - n("kindle_free")), Math.max(1, n("kindle_total")),
             "剩余 " + size(n("kindle_free")) + " / 共 " + size(n("kindle_total")));
         list.addView(Ui.rule(this, 2, Color.BLACK));
@@ -141,20 +168,23 @@ public class StorageActivity extends Activity {
         }
         if (presets.getChildCount() > 0) list.addView(presets);
 
-        hintView = Ui.text(this, "", 15, false);
-        hintView.setPadding(0, dp(6), 0, dp(6));
-        list.addView(hintView);
-        applyBtn = Ui.button(this, "调整", 18, true, new View.OnClickListener() {
+        LinearLayout resizeAction = new LinearLayout(this);
+        resizeAction.setGravity(Gravity.CENTER_VERTICAL);
+        hintView = Ui.text(this, "", 14, false);
+        hintView.setPadding(0, dp(4), dp(8), dp(4));
+        resizeAction.addView(hintView, Blocks.weight(1));
+        applyBtn = Ui.button(this, "调整", 16, true, new View.OnClickListener() {
             @Override public void onClick(View v) { confirmResize(image); }
         });
-        list.addView(applyBtn);
+        resizeAction.addView(applyBtn);
+        list.addView(resizeAction);
         pick(target, min, max, image);
         list.addView(Ui.rule(this, 1, Color.BLACK));
 
         final boolean auto = !"0".equals(st.get("st.auto"));
         LinearLayout ar = new LinearLayout(this);
         ar.setGravity(Gravity.CENTER_VERTICAL);
-        ar.setPadding(0, dp(10), 0, dp(10));
+        ar.setPadding(0, dp(6), 0, dp(6));
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
         col.addView(Ui.text(this, "快满时自动扩大", 20, true));
@@ -168,6 +198,52 @@ public class StorageActivity extends Activity {
         String last = lastLine();
         if (last != null) line(last, 14, false);
         if (st.get("st.pending") != null) line("下次启动 VeraDroid 时会自动扩大到 " + size(n("pending")) + "。", 14, false);
+    }
+
+    private void renderBreakdown() {
+        breakdown.removeAllViews();
+        Map<String, String> sizes = HostLink.kv(DETAIL);
+        if (sizes.isEmpty()) {
+            TextView status = Ui.text(this, breakdownPending ? "正在统计主要占用…" : "主要占用暂不可用", 14, false);
+            status.setPadding(0, 0, 0, dp(4));
+            breakdown.addView(status);
+            return;
+        }
+        breakdown.addView(Ui.text(this, "主要占用", 14, true));
+        String[] labels = {"系统文件", "共享文件", "编译缓存"};
+        String[] keys = {"system", "files", "compiled"};
+        for (int i = 0; i < keys.length; i++) {
+            LinearLayout row = new LinearLayout(this);
+            addUsageCell(row, labels[i], HostLink.num(sizes, keys[i], -1));
+            String prefix = "app." + (i + 1);
+            String pkg = sizes.get(prefix + ".pkg");
+            if (pkg != null) addUsageCell(row, appLabel(pkg), HostLink.num(sizes, prefix + ".kb", -1));
+            else row.addView(new View(this), Blocks.weight(1));
+            breakdown.addView(row);
+        }
+    }
+
+    private void addUsageCell(LinearLayout row, String name, int kb) {
+        LinearLayout cell = new LinearLayout(this);
+        cell.setGravity(Gravity.CENTER_VERTICAL);
+        cell.setPadding(0, dp(1), row.getChildCount() == 0 ? dp(16) : 0, dp(1));
+        TextView label = Ui.text(this, name, 14, false);
+        label.setSingleLine(true);
+        label.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        cell.addView(label, Blocks.weight(1));
+        TextView value = Ui.text(this, kb < 0 ? "—" : kb < 1024 ? kb + " KB" : size((kb + 512) / 1024), 14, true);
+        value.setPadding(dp(6), 0, 0, 0);
+        cell.addView(value);
+        row.addView(cell, Blocks.weight(1));
+    }
+
+    private String appLabel(String pkg) {
+        if ("com.tencent.weread.eink".equals(pkg)) return "微信读书";
+        try {
+            return getPackageManager().getApplicationLabel(getPackageManager().getApplicationInfo(pkg, 0)).toString();
+        } catch (android.content.pm.PackageManager.NameNotFoundException ignored) {
+            return pkg;
+        }
     }
 
     private void pick(int v, int min, int max, int image) {
@@ -200,6 +276,7 @@ public class StorageActivity extends Activity {
         new File(RESULT).delete();
         HostLink.cmd("storage resize " + to);
         list.removeAllViews();
+        breakdown = null;
         line("正在调整，请稍候…", 20, true);
         line("在线扩大时这里会停留几十秒（Kobo 存储是 FAT 格式时要真的写满新增的空间）。", 14, false);
         handler.removeCallbacksAndMessages(null);
@@ -249,13 +326,13 @@ public class StorageActivity extends Activity {
 
     private void line(String s, float sp, boolean bold) {
         TextView t = Ui.text(this, s, sp, bold);
-        t.setPadding(0, dp(6), 0, dp(6));
+        t.setPadding(0, dp(4), 0, dp(4));
         list.addView(t);
     }
 
     private void bar(String name, int used, int total, String detail) {
         TextView h = Ui.text(this, name, 18, true);
-        h.setPadding(0, dp(10), 0, dp(4));
+        h.setPadding(0, dp(6), 0, dp(2));
         list.addView(h);
         if (Blocks.on(this)) {   // 方块风格：20 格的方块级别条（只看不点）
             Blocks.BlockBar bb = new Blocks.BlockBar(this, 20);
@@ -270,7 +347,7 @@ public class StorageActivity extends Activity {
         list.addView(lb, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(22)));
         }
         TextView d = Ui.text(this, detail, 15, false);
-        d.setPadding(0, dp(4), 0, dp(8));
+        d.setPadding(0, dp(2), 0, dp(5));
         list.addView(d);
     }
 
