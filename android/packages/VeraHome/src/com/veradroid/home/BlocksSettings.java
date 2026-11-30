@@ -893,7 +893,7 @@ final class BlocksSettings {
     private View performance() {
         LinearLayout c = content();
         final boolean hasWeRead = a.findApp("com.tencent.weread.eink") != null;
-        c.addView(topic(WR_MAINT_TITLE, hasWeRead ? "清理缓存 · 刷新编译" : "内存 · CPU · USB · 蓝牙", new View.OnClickListener() {
+        c.addView(topic(WR_MAINT_TITLE, hasWeRead ? "字体载入 · 清理缓存 · 刷新编译" : "内存 · CPU · USB · 蓝牙", new View.OnClickListener() {
             @Override public void onClick(View v) { wrMaintDialog(hasWeRead); }
         }), Blocks.gap(a, 8));
         Map<String, String> cfg = HostLink.kv(HostLink.KFB + "settings");
@@ -1026,6 +1026,16 @@ final class BlocksSettings {
             }
         };
         if (hasWeRead) {
+            final String[] fontModes = { "off", "background", "full" };
+            final String[] fontLabels = { "关闭", "启动后台预热", "启动完整载入" };
+            int fontMode = idx(fontModes, HostLink.kv(HostLink.KFB + "settings").get("WEREAD_FONT_LOAD"), 0);
+            TextView fontTitle = Ui.text(a, "启动字体载入", 17, true);
+            box.addView(fontTitle, Blocks.gap(a, 10));
+            box.addView(new Blocks.SegBar(a, fontLabels, fontMode, new Blocks.SegBar.Listener() {
+                @Override public void onPick(int i) { host("WEREAD_FONT_LOAD=" + fontModes[i]); }
+            }), Blocks.gap(a, 4));
+            box.addView(Ui.text(a, "下次冷启动生效。后台预热在首屏后进行，完整载入可能延长启动。", 13, false),
+                        Blocks.gap(a, 4));
             final String cleanTitle = "清理微信读书无用缓存";
             final String profileTitle = "刷新微信读书编译";
             box.addView(Blocks.button(a, cleanTitle, false, new View.OnClickListener() {

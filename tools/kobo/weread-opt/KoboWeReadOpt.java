@@ -41,6 +41,7 @@ import android.util.LruCache;
 import android.widget.TextView;
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileDescriptor;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.FileReader;
@@ -76,6 +77,7 @@ public final class KoboWeReadOpt {
         started = true;
         if ("com.tencent.weread.eink".equals(procName)) {
             Log.i(TAG, "OPT_INIT proc=main");
+            StartupFontLoad.install(app);
             FontMap.start(app);
             FontSizeCache.start(app);
             SyncThrottle.start(app);
@@ -102,6 +104,160 @@ public final class KoboWeReadOpt {
             return age >= 0 && age < quietMs;
         } catch (Throwable ignored) {
             return false;
+        }
+    }
+
+    static final class StartupFontLoad implements Application.ActivityLifecycleCallbacks {
+        private static final int CHUNK = 128 * 1024;
+        private static final long WINDOW_MS = 15000;
+        private static final java.util.regex.Pattern IDLE_DISK = java.util.regex.Pattern.compile("\\s*0\\s+0\\s*");
+        private final Application app;
+        private final boolean full;
+        private volatile Activity resumed;
+        private volatile boolean finished;
+        private boolean started;
+        private long deadline;
+
+        private StartupFontLoad(Application app, boolean full) {
+            this.app = app;
+            this.full = full;
+        }
+
+        static void install(Application app) {
+            final String key = "WEREAD_FONT_LOAD=";
+            try (BufferedReader in = new BufferedReader(new FileReader("/dev/kfb/settings"))) {
+                String line;
+                while ((line = in.readLine()) != null) {
+                    if (!line.startsWith(key)) continue;
+                    String mode = line.substring(key.length());
+                    if ("full".equals(mode) || "background".equals(mode)) {
+                        app.registerActivityLifecycleCallbacks(new StartupFontLoad(app, "full".equals(mode)));
+                    }
+                    return;
+                }
+            } catch (java.io.IOException ignored) {}
+        }
+
+        @Override public void onActivityResumed(Activity activity) {
+            resumed = activity;
+            boolean splash = "com.tencent.weread.LauncherActivity".equals(activity.getClass().getName());
+            if (full) start();
+            if (splash || finished || (!full && started)) return;
+            View decor = activity.getWindow().getDecorView();
+            decor.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+                @Override public boolean onPreDraw() {
+                    if (full && !finished && resumed == activity && SystemClock.uptimeMillis() < deadline) {
+                        return false;
+                    }
+                    decor.getViewTreeObserver().removeOnPreDrawListener(this);
+                    if (!full && resumed == activity) {
+                        // Run after this traversal has handed off the first frame.
+                        decor.postDelayed(() -> { if (resumed == activity) start(); }, 500);
+                    }
+                    return true;
+                }
+            });
+        }
+
+        @Override public void onActivityPaused(Activity activity) {
+            if (resumed == activity) resumed = null;
+        }
+        @Override public void onActivityCreated(Activity activity, Bundle state) {}
+        @Override public void onActivityStarted(Activity activity) {}
+        @Override public void onActivityStopped(Activity activity) {}
+        @Override public void onActivitySaveInstanceState(Activity activity, Bundle state) {}
+        @Override public void onActivityDestroyed(Activity activity) {}
+
+        private void start() {
+            if (started) return;
+            started = true;
+            deadline = SystemClock.uptimeMillis() + WINDOW_MS;
+            Thread worker = new Thread(() -> {
+                try {
+                    if (!full) Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+                    loadFont();
+                } catch (Exception | LinkageError e) {
+                    Log.w(TAG, "FONT_STARTUP skipped " + e);
+                } finally {
+                    finished = true;
+                    app.unregisterActivityLifecycleCallbacks(this);
+                }
+            }, "kobo-startup-font");
+            worker.setDaemon(true);
+            worker.start();
+        }
+
+        private boolean mayWarm() throws java.io.IOException {
+            if (resumed == null || recentlyTouched(1000) || readMemAvailableKb() < 160 * 1024) {
+                return false;
+            }
+            try (BufferedReader in = new BufferedReader(new FileReader("/sys/block/mmcblk0/inflight"))) {
+                String line = in.readLine();
+                return line != null && IDLE_DISK.matcher(line).matches();
+            }
+        }
+
+        private void loadFont() throws Exception {
+            final long began = SystemClock.uptimeMillis();
+            final String mode = full ? "full" : "background";
+            Log.i(TAG, "FONT_STARTUP mode=" + mode + " begin");
+            if (full && readMemAvailableKb() < 128 * 1024) {
+                Log.i(TAG, "FONT_STARTUP mode=full skipped=memory");
+                return;
+            }
+            File font = new File(app.getFilesDir(), "fonts/available/cejk.ttf");
+            FileDescriptor fd = Os.open(font.getPath(), OsConstants.O_RDONLY | OsConstants.O_NOFOLLOW, 0);
+            long loaded = 0;
+            long size;
+            long offset = 0;
+            try {
+                android.system.StructStat stat = Os.fstat(fd);
+                size = stat.st_size;
+                if (!OsConstants.S_ISREG(stat.st_mode) || size <= 0 || size > 64L * 1024 * 1024) return;
+                int pageSize = (int) Os.sysconf(OsConstants._SC_PAGESIZE);
+                if (pageSize <= 0) return;
+                byte[] resident = null;
+                if (!full) {
+                    resident = new byte[(int) ((size + pageSize - 1) / pageSize)];
+                    long address = Os.mmap(0, size, OsConstants.PROT_READ, OsConstants.MAP_SHARED, fd, 0);
+                    try {
+                        Os.mincore(address, size, resident);
+                    } finally {
+                        Os.munmap(address, size);
+                    }
+                }
+                byte[] chunk = new byte[CHUNK];
+                while (offset < size && SystemClock.uptimeMillis() < deadline) {
+                    int end = (int) Math.min(size, offset + chunk.length);
+                    if (resident != null) {
+                        int page = (int) (offset / pageSize);
+                        if ((resident[page] & 1) != 0) {
+                            offset = (long) (page + 1) * pageSize;
+                            continue;
+                        }
+                        for (page++; (long) page * pageSize < end; page++) {
+                            if ((resident[page] & 1) != 0) {
+                                end = page * pageSize;
+                                break;
+                            }
+                        }
+                        if (!mayWarm()) {
+                            SystemClock.sleep(120);
+                            continue;
+                        }
+                    } else if (readMemAvailableKb() < 96 * 1024) {
+                        break;
+                    }
+                    int count = Os.pread(fd, chunk, 0, end - (int) offset, offset);
+                    if (count <= 0) break;
+                    loaded += count;
+                    offset += count;
+                }
+            } finally {
+                Os.close(fd);
+            }
+            Log.i(TAG, "FONT_STARTUP mode=" + mode + " bytes=" + loaded + " size=" + size
+                    + " complete=" + (offset >= size) + " elapsed_ms=" + (SystemClock.uptimeMillis() - began));
         }
     }
 
