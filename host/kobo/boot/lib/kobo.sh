@@ -230,8 +230,16 @@ kobo_wifi_select() { # $1 = ssid
 kobo_wifi_scan() {
     saved=$(kobo_wifi_saved)
     if [ -S /var/run/wpa_supplicant/wlan0 ] && command -v wpa_cli >/dev/null 2>&1; then
-        wpa_cli -i wlan0 scan >/dev/null 2>&1 || true
-        sleep 2
+        _scan_status=2
+        if [ -x "$VD/bin/vdwifiscan" ]; then
+            _scan_status=0
+            "$VD/bin/vdwifiscan" /var/run/wpa_supplicant/wlan0 || _scan_status=$?
+        fi
+        if [ "$_scan_status" -eq 2 ]; then
+            # Old bundles or supplicants that reject the numbered scan request.
+            wpa_cli -i wlan0 scan >/dev/null 2>&1 || true
+            sleep 2
+        fi
         res=$(wpa_cli -i wlan0 scan_results 2>/dev/null | awk -F'\t' -v saved="$saved" '
             BEGIN {
                 n = split(saved, sv, "\n")
