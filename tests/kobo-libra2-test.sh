@@ -382,5 +382,52 @@ grep -q 'S_CONTROLS' "$TOP/android/packages/VeraHome/src/com/veradroid/home/Bloc
     && ok "VeraHome 6-category settings IA (display/displayAdv/controls/power/storage/appearance/about) wired" \
     || fail "missing VeraHome 6-category settings IA"
 
+# 9. vdwifiscan client build/deploy/runtime wiring and strict host compile
+if grep -q 'wifi-scan\.c' "$TOP/tools/kobo/build-kobo-bin.sh" \
+    && grep -q 'vdwifiscan' "$TOP/tools/kobo/build-kobo-bin.sh" \
+    && grep -q 'vdwifiscan' "$TOP/tools/kobo/build-release.sh" \
+    && grep -q 'vdwifiscan' "$TOP/tools/kobo/deploy-kobo.sh" \
+    && grep -q 'vdwifiscan' "$TOP/host/kobo/boot/lib/kobo.sh"; then
+    ok "vdwifiscan wired into build-kobo-bin/build-release/deploy-kobo/kobo.sh"
+else
+    fail "vdwifiscan missing from build/deploy/runtime wiring"
+fi
+if ${CC:-cc} -std=c99 -Wall -Wextra -Werror "$TOP/tools/kobo/wifi-scan.c" -o "$T/vdwifiscan" 2>"$T/vdwifiscan.log"; then
+    ok "wifi-scan.c compiles cleanly with -std=c99 -Wall -Wextra -Werror"
+else
+    fail "wifi-scan.c strict host compile failed: $(cat "$T/vdwifiscan.log")"
+fi
+
+# 10. WeRead speed-profile script is staged into boot/ for dev deploys too
+if grep -Fq 'cp "$TOP/tools/kobo/weread-speed-profile.sh" "$vd/boot/weread-speed-profile.sh"' "$TOP/tools/kobo/build-release.sh" \
+    && grep -Fq 'cp "$TOP/tools/kobo/weread-speed-profile.sh" "$STAGE/boot/weread-speed-profile.sh"' "$TOP/tools/kobo/deploy-kobo.sh"; then
+    ok "weread-speed-profile.sh staged into boot/ by build-release and deploy-kobo"
+else
+    fail "weread-speed-profile.sh not staged into boot/"
+fi
+
+# 11. WEREAD_FONT_LOAD wiring, including the reset-to-default list
+if grep -q 'WEREAD_FONT_LOAD' "$TOP/host/kobo/boot/lib/settings.sh" \
+    && grep -q 'WEREAD_FONT_LOAD' "$TOP/tools/kobo/weread-opt/KoboWeReadOpt.java" \
+    && grep -q 'WEREAD_FONT_LOAD' "$TOP/android/packages/VeraHome/src/com/veradroid/home/BlocksSettings.java" \
+    && awk '/RESET_KEYS = \{/,/\};/' "$TOP/android/packages/VeraHome/src/com/veradroid/home/HomeActivity.java" \
+        | grep -q 'WEREAD_FONT_LOAD'; then
+    ok "WEREAD_FONT_LOAD wired through settings, opt JAR, BlocksSettings and RESET_KEYS"
+else
+    fail "WEREAD_FONT_LOAD wiring or RESET_KEYS entry missing"
+fi
+
+# 12. Battery detail sampler and storage detail command wiring
+if grep -qE '^bat_detail_tick\(\)' "$TOP/host/kobo/boot/lib/energy.sh" \
+    && grep -Fq 'bat_detail_tick "$cur_st_ext"' "$TOP/host/kobo/boot/lib/watchdog.sh" \
+    && grep -qE '^st_detail\(\)' "$TOP/host/kobo/boot/lib/storage.sh" \
+    && grep -Fq 'detail) st_detail' "$TOP/host/kobo/boot/lib/storage.sh" \
+    && grep -Fq 'storage)' "$TOP/host/kobo/boot/lib/cmd.sh" \
+    && grep -Fq 'st_cmd "$a"' "$TOP/host/kobo/boot/lib/cmd.sh"; then
+    ok "bat_detail_tick and st_detail wired through watchdog/energy/storage/cmd"
+else
+    fail "bat_detail_tick or st_detail wiring missing"
+fi
+
 [ "$FAIL" -eq 0 ] || exit 1
 echo "ALL KOBO LIBRA 2 STATIC CHECKS PASSED"

@@ -41,7 +41,8 @@ static int receive(int fd, char *message, size_t size, long long deadline)
             continue;
         if (bytes <= 0)
             return -1;
-        while (bytes > 0 && (message[bytes - 1] == '\n' || message[bytes - 1] == '\r'))
+        while (bytes > 0 && (message[bytes - 1] == '\n' || message[bytes - 1] == '\r' ||
+                             message[bytes - 1] == ' '))
             --bytes;
         message[bytes] = '\0';
         return 0;
@@ -58,8 +59,13 @@ static int scan_event(const char *message, struct scan_state *state)
     const char *payload = message[0] == '<' ? strchr(message, '>') : NULL;
     if (!payload)
         return 0;
-    if (state && !strcmp(payload + 1, state->event))
-        state->completed = 1;
+    ++payload;
+    if (state && state->event[0]) {
+        size_t length = strlen(state->event);
+        if (!strncmp(payload, state->event, length) &&
+                (payload[length] == '\0' || payload[length] == ' '))
+            state->completed = 1;
+    }
     return 1;
 }
 
@@ -113,7 +119,7 @@ static int scan(int fd)
             struct scan_state state = { 0 };
             if (has_id)
                 snprintf(state.event, sizeof(state.event), "CTRL-EVENT-SCAN-RESULTS id=%ld", id);
-            else if (!strcmp(message, "OK"))
+            else
                 strcpy(state.event, "CTRL-EVENT-SCAN-RESULTS");
 
             result = 1;

@@ -889,11 +889,12 @@ final class BlocksSettings {
     }
 
     private static final String WR_MAINT_TITLE = "微信读书状态优化";
+    private static final String SYS_MAINT_TITLE = "系统状态与维护";
 
     private View performance() {
         LinearLayout c = content();
         final boolean hasWeRead = a.findApp("com.tencent.weread.eink") != null;
-        c.addView(topic(WR_MAINT_TITLE, hasWeRead ? "字体载入 · 清理缓存 · 刷新编译" : "内存 · CPU · USB · 蓝牙", new View.OnClickListener() {
+        c.addView(topic(hasWeRead ? WR_MAINT_TITLE : SYS_MAINT_TITLE, hasWeRead ? "字体载入 · 清理缓存 · 刷新编译" : "内存 · CPU · USB · 蓝牙", new View.OnClickListener() {
             @Override public void onClick(View v) { wrMaintDialog(hasWeRead); }
         }), Blocks.gap(a, 8));
         Map<String, String> cfg = HostLink.kv(HostLink.KFB + "settings");
@@ -972,6 +973,7 @@ final class BlocksSettings {
         final String request = resume ? previous.get("request")
                 : Long.toString(android.os.SystemClock.elapsedRealtimeNanos());
         final long ackDeadline = android.os.SystemClock.uptimeMillis() + 12000;
+        final long runDeadline = android.os.SystemClock.uptimeMillis() + ("profile".equals(task) ? 300000L : 60000L);
         final TextView status = Ui.text(a, progress, 15, false);
         status.setPadding(dp(12), dp(10), dp(12), dp(10));
         final android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
@@ -983,6 +985,10 @@ final class BlocksSettings {
                     if ("complete".equals(state) || "failed".equals(state)) {
                         status.setText(progress + ("complete".equals(state) ? "已完成！" : "执行未完成，请重试。"));
                         readStatus.run();
+                        return;
+                    }
+                    if (android.os.SystemClock.uptimeMillis() >= runDeadline) {
+                        status.setText(progress + "等待超时，请关闭后检查状态或重试。");
                         return;
                     }
                 } else if (android.os.SystemClock.uptimeMillis() >= ackDeadline) {
@@ -1070,7 +1076,7 @@ final class BlocksSettings {
         }), Blocks.weight(1));
         box.addView(row2, Blocks.match());
         android.app.Dialog d = new VeraDialog.Builder(a)
-            .title(WR_MAINT_TITLE)
+            .title(hasWeRead ? WR_MAINT_TITLE : SYS_MAINT_TITLE)
             .view(box)
             .positive("关闭", null)
             .show();

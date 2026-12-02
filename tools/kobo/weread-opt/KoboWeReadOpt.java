@@ -117,6 +117,7 @@ public final class KoboWeReadOpt {
         private volatile boolean finished;
         private boolean started;
         private long deadline;
+        private final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
 
         private StartupFontLoad(Application app, boolean full) {
             this.app = app;
@@ -147,7 +148,12 @@ public final class KoboWeReadOpt {
             decor.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
                 @Override public boolean onPreDraw() {
                     if (full && !finished && resumed == activity && SystemClock.uptimeMillis() < deadline) {
-                        return false;
+                        long waitMs = Math.min(40L, deadline - SystemClock.uptimeMillis());
+                        if (waitMs > 0) {
+                            try { done.await(waitMs, java.util.concurrent.TimeUnit.MILLISECONDS); }
+                            catch (InterruptedException ignored) {}
+                        }
+                        if (!finished && resumed == activity && SystemClock.uptimeMillis() < deadline) return false;
                     }
                     decor.getViewTreeObserver().removeOnPreDrawListener(this);
                     if (!full && resumed == activity) {
@@ -180,6 +186,7 @@ public final class KoboWeReadOpt {
                     Log.w(TAG, "FONT_STARTUP skipped " + e);
                 } finally {
                     finished = true;
+                    done.countDown();
                     app.unregisterActivityLifecycleCallbacks(this);
                 }
             }, "kobo-startup-font");
