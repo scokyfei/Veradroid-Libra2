@@ -461,7 +461,7 @@ static void handle(struct dev *dv) {
     struct input_event e[32];
     for (;;) {
         ssize_t r = read(dv->fd, e, sizeof e);
-        if (r < 0) { if (errno == EAGAIN) return; dev_close(dv, strerror(errno)); return; }
+        if (r < 0) { if (errno == EAGAIN || errno == EINTR) return; dev_close(dv, strerror(errno)); return; }
         if (r == 0) { dev_close(dv, "eof"); return; }
         if (released || dropping()) {            /* Kindle UI in front, or Android frozen: never queue */
             light_clear();

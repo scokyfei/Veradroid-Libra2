@@ -617,7 +617,7 @@ public class StoreActivity extends Activity {
         while (fails < 8) {
             if (a.size > 0 && out.isFile() && out.length() == a.size && !new File(out.getPath() + ".seg").exists()) return;
             try {
-                Dl.fetchOnce(cands, out, a.size, p, slow);
+                Dl.fetchOnce(cands, out, a.size, p, slow, fails >= 3);
                 if (a.size <= 0 || out.length() == a.size) return;
             } catch (Dl.Slow e) {
                 say("下载太慢（" + (e.bps >> 10) + " KB/s），换一个下载源继续…");

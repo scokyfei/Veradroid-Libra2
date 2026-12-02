@@ -142,23 +142,28 @@ final class Dl {
     /** One try: pick a source, then download with one connection (resume) or with segments. Throws on failure; the
      *  caller retries (pieces and partial files stay for the next try). */
     static void fetchOnce(List<String> cands, final File out, final long size, final Progress p) throws Exception {
-        fetchOnce(cands, out, size, p, null);
+        fetchOnce(cands, out, size, p, null, false);
     }
 
     /** As above; slow (may be null) collects sources that were too slow: they are skipped by the next try. */
     static void fetchOnce(List<String> cands, final File out, final long size, final Progress p, java.util.Set<String> slow) throws Exception {
+        fetchOnce(cands, out, size, p, slow, false);
+    }
+
+    /** As above; forceSingle skips multi-segment download and resumes on one connection (server ignores Range / repeated failures). */
+    static void fetchOnce(List<String> cands, final File out, final long size, final Progress p, java.util.Set<String> slow, boolean forceSingle) throws Exception {
         Object[] pk = pick(cands, slow);
         final String src = (String) pk[0];
-        int segs = (Integer) pk[1];
+        int segs = forceSingle ? 1 : (Integer) pk[1];
         final boolean mirror = !src.equals(cands.get(cands.size() - 1));
         // another source left to switch to? Only then a slow source is given up; 60s 0-byte stall always reconnects.
         final Meter meter = new Meter(usable(cands, slow).size() > 1);
-        try { fetchFrom(src, segs, mirror, out, size, p, meter); }
+        try { fetchFrom(src, segs, mirror, out, size, p, meter, cands, slow); }
         catch (Slow e) { if (slow != null) slow.add(src); throw e; }
         catch (HttpError e) { if (mirror && (e.code == 404 || e.code == 403) && slow != null) slow.add(src); throw e; }
     }
 
-    private static void fetchFrom(final String src, int segs, final boolean mirror, final File out, final long size, final Progress p, final Meter meter) throws Exception {
+    private static void fetchFrom(final String src, int segs, final boolean mirror, final File out, final long size, final Progress p, final Meter meter, final List<String> cands, final java.util.Set<String> slow) throws Exception {
         File dir = new File(out.getPath() + ".seg");
         File plan = new File(dir, "plan");
         int planned = 0;
@@ -179,6 +184,7 @@ final class Dl {
         if (planned != n) { clear(out); dir.mkdirs(); write(plan, (size + " " + n).getBytes("UTF-8")); }
         final long len = (size + n - 1) / n;
         final Exception[] err = new Exception[1];
+        final boolean[] fallback200 = { false };
         final HttpURLConnection[] activeConns = new HttpURLConnection[n];
         List<Thread> ts = new ArrayList<Thread>();
         for (int i = 0; i < n; i++) {
@@ -188,11 +194,41 @@ final class Dl {
             if (f.length() > b - a + 1) f.delete();
             if (a + f.length() > b) continue;
             Thread t = new Thread(new Runnable() { @Override public void run() {
-                try { range(src, f, a + f.length(), b, mirror, meter, activeConns, idx); }
-                catch (Exception e) { synchronized (err) { if (err[0] == null) err[0] = e; } }
+                try {
+                    synchronized (err) {
+                        // a piece already failed for good / the server ignored Range: do not start new connections
+                        if (fallback200[0]) return;
+                        if (err[0] instanceof HttpError) {
+                            int c = ((HttpError) err[0]).code;
+                            if (c == 401 || c == 403 || c == 404 || c == 429) return;
+                        }
+                    }
+                    range(src, f, a + f.length(), b, mirror, meter, activeConns, idx);
+                } catch (Exception e) {
+                    boolean abort = false;
+                    synchronized (err) {
+                        if (e instanceof HttpError) {
+                            HttpError he = (HttpError) e;
+                            if (he.code == 200) {
+                                fallback200[0] = true;      // proxy/server ignored Range: go single-connection below
+                                abort = true;
+                                if (err[0] == null) err[0] = he;
+                            } else if (he.code == 401 || he.code == 403 || he.code == 404 || he.code == 429) {
+                                abort = true;
+                                if (!(err[0] instanceof HttpError)) err[0] = he;
+                            } else if (err[0] == null) {
+                                err[0] = e;
+                            }
+                        } else if (err[0] == null) {
+                            err[0] = e;
+                        }
+                    }
+                    if (abort) abortActive(activeConns, ts);
+                }
             }}, "StoreSeg" + i);
-            t.start(); ts.add(t);
+            ts.add(t);      // build the whole list first: abortActive() may read it from any segment thread
         }
+        for (Thread t : ts) t.start();
         boolean alive = true;
         while (alive) {
             alive = false;
@@ -209,6 +245,15 @@ final class Dl {
                     abortActive(activeConns, ts);
                 }
             }
+        }
+        // 服务器 / 代理忽略 Range 直接回 200：分段连接拿到的都是从 0 开始的整包，拼起来一定是坏的。
+        // 清掉分段，退成单连接（Range 断点续传）重新下，并换一个新的速度表：旧表里的热身样本会把单连接误判成“太慢”。
+        if (fallback200[0]) {
+            android.util.Log.i("VeraStore", "server ignored Range (HTTP 200) on " + host(src) + ", falling back to one connection");
+            clear(out);
+            // 只有一个源时 canSwitch=false：单连接不会被误判成“太慢”（否则没有备份源可换，只能一直 Slow 重试）
+            single(src, out, size, p, mirror, meter != null ? new Meter(usable(cands, slow).size() > 1) : null);
+            return;
         }
         if (meter != null && meter.stallCancel) {
             android.util.Log.i("VeraStore", "stalled 60s on " + host(src) + ", reconnecting (" + (have(out) >> 10) + " KB kept)");
@@ -273,8 +318,8 @@ final class Dl {
             h.setRequestProperty("User-Agent", "VeraDroid/Store");
             h.setRequestProperty("Range", "bytes=" + from + "-" + to);
             int code = h.getResponseCode();
-            if (code == 404 || code == 403 || code == 401) throw new HttpError(code, h, mirror, url);
-            if (code != 206) throw new java.io.IOException("HTTP " + code);
+            // 200 = 服务器 / 代理忽略了 Range：交给 fetchFrom 清掉分段、退成单连接（typed，不能当成普通网络错误）
+            if (code != 206) throw new HttpError(code, h, mirror, url);
             InputStream in = h.getInputStream();
             FileOutputStream fo = new FileOutputStream(f, true);
             long left = to - from + 1;

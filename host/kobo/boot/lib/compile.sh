@@ -103,16 +103,26 @@ compile_pkg_mode() { # pkg mode
         echo "$2"
     fi
 }
-# 这个包要不要编（$2=force 时只要装着就编）
-compile_needed() { # pkg [force]
+# 这个包要不要编（$2=force 时只要装着就编；stale 绕过过滤器 / 大应用检查，但仍遵守 crash / fail 上限）
+compile_needed() { # pkg [force|stale]
     case "$1" in com.veradroid.home|com.veradroid.ime) [ "$2" = force ] || return 1 ;; esac
     app_dir "$1" >/dev/null || return 1
     [ "$2" = force ] && return 0
-    compile_done_filter "$(odex_filter "$1")" && return 1
-    # 512 MB 的大应用：有 odex（verify-at-runtime / interpret-only）就算编好，不再为 speed 占几百 MB
-    compile_low_big "$1" && [ -n "$(odex_filter "$1")" ] && return 1
+    if [ "$2" = stale ]; then
+        # Android 说这份 odex 不能用（kOatNeedsRelocation / invalid / kOatDexOutOfDate）：过滤器可能仍写着 speed，
+        # 512 MB 的大应用也可能已经有 verify-at-runtime 的 odex——照样要重编，否则永远停在解释执行
+        :
+    else
+        compile_done_filter "$(odex_filter "$1")" && return 1
+        # 512 MB 的大应用：有 odex（verify-at-runtime / interpret-only）就算编好，不再为 speed 占几百 MB
+        compile_low_big "$1" && [ -n "$(odex_filter "$1")" ] && return 1
+    fi
+    # 同一个安装 dex2oat 崩溃过（加固包，如 com.jjwxc.reader 的 native shell）就不再自动试：每次开机重来一遍
+    # dex2oat 崩溃 / 被杀只会让应用一直没有可用 odex，桌面还得等编译超时。命令 compile <包> 仍然会强制编。
+    grep -q "^$1 $(app_dir "$1") crash" $CLOG 2>/dev/null && return 1
     # 同一个安装失败过两次就不再自动试（命令 compile <包> 仍然会强制编）
     nf=$(grep -c "^$1 $(app_dir "$1") fail" $CLOG 2>/dev/null); [ "${nf:-0}" -ge 2 ] && return 1
+    [ "$2" = stale ] && return 0
     grep -q "^$1 $(app_dir "$1") capped" $CLOG 2>/dev/null && return 1
     grep -q "^$1 $(app_dir "$1") timeout" $CLOG 2>/dev/null && return 1
     return 0
@@ -123,9 +133,12 @@ compile_status() { # KEY=value...
     _cst_tmp="$CST.tmp.$$"
     printf '%s\n' "$@" > "$_cst_tmp" 2>/dev/null && chmod 644 "$_cst_tmp" 2>/dev/null && mv -f "$_cst_tmp" "$CST" || rm -f "$_cst_tmp" 2>/dev/null
 }
-# 排队（去重）。$2=force：强制重编
-compile_enqueue() { # pkg [force]
+# 排队（去重）。$2=force：强制重编；stale：Android 说这份 odex 不能用，绕过过滤器检查
+compile_enqueue() { # pkg [force|stale]
     case "$1" in ''|*[!A-Za-z0-9._]*) return 1 ;; esac
+    # 桌面 / 输入法归 afterboot.sh 的 home_aot() 编。桌面一直在跑（HostService），排进来的话工作进程要等它“退出”：
+    # 512 MB 机型上永远等不到，工作进程一直活到停止。更新后它们装在 /data/app，开机扫描每次都把它们排进来。
+    case "$1" in com.veradroid.home|com.veradroid.ime) return 1 ;; esac
     compile_needed "$1" "$2" || return 1
     grep -q "^$1\( \|\$\)" $CQ 2>/dev/null && return 0
     echo "$1${2:+ $2}" >> $CQ
@@ -188,11 +201,14 @@ compile_scan() { # 所有还没编好的数据区应用排队
     compile_stale_pkgs | while read -r p st; do
         grep -q "^$p\$" $W/compile.stale 2>/dev/null && continue
         echo "$p" >> $W/compile.stale
+        # stale 绕过“过滤器已经是 speed / 大应用已有 odex”的早退，但仍然遵守 crash / fail 上限：
+        # 以前这里用 force（跳过全部保护），加固包 dex2oat 每开机崩一次、重试一次，没完没了
+        compile_needed "$p" stale || continue
         # 记下 Android 给的真实状态（kOatBootImageOutOfDate / kOatDexOutOfDate / kOatNeedsRelocation / invalid）：
         # KO3 用户诊断里 8 次启动有 3 次所有应用都被重编（约 10 分钟），原因要靠这个分清（编译被返回 Kindle 打断？启动镜像真的变了？）
         t "compile: $p compiled code not usable (${st:-?}, runs interpreted), recompiling"
         : > $W/compile.nocode.$p      # 现在就没有能用的编译代码：在用着也可以编（compile_nocode）
-        compile_enqueue "$p" force
+        compile_enqueue "$p" stale
     done
     [ -s $CQ ] && compile_kick
     return 0
@@ -234,10 +250,14 @@ compile_kick() { # 没有在跑就起一个工作进程（看门狗和 install �
     [ -s $CQ ] || return 0
     if ! mkdir $W/compile.lock 2>/dev/null; then
         alive $W/compile.pid && return 0
+        # 锁刚建、worker 还没来得及写 compile.pid（10 秒宽限期）：当它在跑，别抢锁
+        ck_t=$(stat -c %Y $W/compile.lock 2>/dev/null)
+        case "$ck_t" in ''|*[!0-9]*) return 0 ;; esac
+        [ $(( $(date +%s) - ck_t )) -lt 10 ] && return 0
         rm -rf $W/compile.lock; mkdir $W/compile.lock 2>/dev/null || return 0
     fi
+    # compile.pid 由工作进程自己写（真实 subshell pid）：这里写 $! 会和 pid 所有权检查不一致
     compile_worker </dev/null >>$LOG 2>&1 &
-    echo $! > $W/compile.pid
 }
 
 # 安装 / 卸载应用让路：dex2oat 跑着的时候 PackageManager 一直拿着安装锁（mInstallLock），这期间的安装（传书网页、商店、apps 文件夹）
@@ -602,6 +622,20 @@ compile_restore_next() {
     rm -f $W/compile.abort $W/compile.nocode_now
     return 0
 }
+# dex2oat 是否因 SIGSEGV / SIGABRT 崩溃（加固包如 com.jjwxc.reader 的 libshell-super）
+compile_dex2oat_crashed() { # 开始时间 out_file rc
+    case "$3" in 134|139) return 0 ;; esac
+    grep -q -e SIGSEGV -e SIGABRT -e 'Segmentation fault' -e Aborted -e 'Fatal signal 11' -e 'Fatal signal 6' "$2" 2>/dev/null && return 0
+    [ -d $SYS/data/tombstones ] || return 1
+    for cdc_f in $SYS/data/tombstones/tombstone_*; do
+        [ -f "$cdc_f" ] || continue
+        cdc_m=$(stat -c %Y "$cdc_f" 2>/dev/null) || continue
+        [ "$cdc_m" -ge "$1" ] 2>/dev/null || continue
+        head -n 20 "$cdc_f" 2>/dev/null | grep -q 'dex2oat' || continue
+        head -n 20 "$cdc_f" 2>/dev/null | grep -q -e 'SIGSEGV' -e 'SIGABRT' && return 0
+    done
+    return 1
+}
 compile_one() { # pkg mode force
     pkg=$1; mode=$2
     dir=$(app_dir "$pkg") || return 1
@@ -619,6 +653,7 @@ compile_one() { # pkg mode force
     case "$oflags" in *--no-watch-dog*) ;; '') adb_sh "setprop dalvik.vm.dex2oat-flags --no-watch-dog" >/dev/null 2>&1 ;;
         *) adb_sh "setprop dalvik.vm.dex2oat-flags '$oflags --no-watch-dog'" >/dev/null 2>&1 ;; esac
     s=$(cut -d. -f1 /proc/uptime)
+    cs_ts=$(date +%s)
     if compile_nocode "$pkg"; then : > $W/compile.nocode_now; else rm -f $W/compile.nocode_now; fi
     compile_pm_start "$pkg" $W/compile.out -m $mode -f $pkg
     compile_babysit $cp_ "$pkg"
@@ -633,6 +668,8 @@ compile_one() { # pkg mode force
     elif grep -q "Can't find service" $W/compile.out || ! alive $W/pid; then r=aborted
     elif [ -n "$f" ] && grep -q Success $W/compile.out; then r=capped
     else r=fail; fi
+    # dex2oat 自己崩了（加固包）：记 crash，不再给同一个安装补 interpret-only（补了也一样崩）
+    [ "$r" = fail ] && compile_dex2oat_crashed "$cs_ts" $W/compile.out "$rc" && r=crash
     case "$oflags" in *--no-watch-dog*) ;; *) adb_sh "setprop dalvik.vm.dex2oat-flags '$oflags'" >/dev/null 2>&1 ;; esac
     if { [ $r = fail ] || [ $r = timeout ]; } && ! compile_held && { [ -n "$nocode" ] || ! compile_app_running "$pkg"; } &&
        { [ -z "$f" ] || { [ $r = timeout ] && [ "$mode" != speed-profile ] && [ "$f" != speed-profile ] && compile_has_profile "$pkg"; }; }; then
@@ -668,7 +705,11 @@ compile_nap() { # 秒
     return 0
 }
 compile_worker() {
-    trap 'rm -f $W/compile.pid; rm -rf $W/compile.lock' EXIT
+    # 真实工作进程 pid（$$ 是父进程的，子 shell 里读 /proc/self/stat）
+    cw_pid=$$; read -r cw_pid _ < /proc/self/stat 2>/dev/null || cw_pid=$(sh -c 'echo $PPID' 2>/dev/null || echo $$)
+    echo "$cw_pid" > $W/compile.pid
+    # 只清理自己的 pid / lock：不加判断会删掉下一个工作进程刚建好的锁
+    trap '[ "$(cat $W/compile.pid 2>/dev/null)" = "'"$cw_pid"'" ] && { rm -f $W/compile.pid; rm -rf $W/compile.lock; }' EXIT
     compile_keep_cleanup
     idx=$(cat $W/compile.index 2>/dev/null || echo 0); gaveup=
     while [ -s $CQ ]; do

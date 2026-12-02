@@ -129,18 +129,148 @@ opt_run() {
     t "optimize: MemAvailable $b -> $a MB, zram ${zo:-?}/${zc:-?} MB"
 }
 
+# 重建 / 打开命令 FIFO。display_prepare 建好以后可能被解冻竞态里的普通文件顶掉、或被删掉（Java 先建普通文件，
+# mkfifo 随之 File exists），监听进程必须自己会恢复，否则 watchdog 只会一遍遍重启一个永远打不开 FIFO 的监听。
+# 权限只走 container.sh 的 cmd_fifo_permissions（root:VeraHome 0660 / 0600 兜底），绝不放宽成 0622。
+cmd_fifo_open() {
+    cmdfifo=${cmdfifo:-$X/ctl/cmd}
+    mkdir -p "$X/ctl" 2>/dev/null || true
+    cf_i=0
+    while [ ! -p "$cmdfifo" ] && [ "$cf_i" -lt 20 ]; do
+        rm -f "$cmdfifo" 2>/dev/null || true
+        mkfifo -m 0600 "$cmdfifo" 2>/dev/null || true
+        [ -p "$cmdfifo" ] || usleep 100000
+        cf_i=$((cf_i + 1))
+    done
+    [ -p "$cmdfifo" ] || { t "cmd: cannot create $cmdfifo"; return 1; }
+    cmd_fifo_permissions listen || { t "cmd: cannot secure $cmdfifo"; return 1; }
+    # 关掉旧的 fd 3（重开路径上会走到）：包在复合命令里，免得 2>/dev/null 永久改掉本进程的 stderr
+    { exec 3>&-; } 2>/dev/null || true
+    { exec 3<>"$cmdfifo"; } 2>/dev/null || { t "cmd: cannot open $cmdfifo"; return 1; }
+    return 0
+}
+
+# ---- 离线升级：结果写 $X/ctl/offlineupd.result（ok=1|ok=0 + error），桌面 500ms 轮询 ----
+# 复制 / 校验上百 MB 的包要几十秒，放在监听循环里会挡住 status / install / wa 等命令，所以整段在后台子 shell 里跑。
+# 结果用 .tmp.<真实 subshell pid> + mv 原子替换：VeraHome 永远读不到写了一半的文件。
+OUD_RESULT=
+OUD_PID=
+
+offlineupd_result_write() { # ok [key=value ...]
+    _od_ok=$1; shift
+    OUD_RESULT=${OUD_RESULT:-$X/ctl/offlineupd.result}
+    OUD_PID=${OUD_PID:-$$}
+    _od_tmp="$OUD_RESULT.tmp.$OUD_PID"
+    {
+        printf 'ok=%s\n' "$_od_ok"
+        for _od_kv in "$@"; do printf '%s\n' "$_od_kv"; done
+    } > "$_od_tmp" 2>/dev/null && chmod 644 "$_od_tmp" 2>/dev/null && mv -f "$_od_tmp" "$OUD_RESULT" 2>/dev/null \
+        || rm -f "$_od_tmp" 2>/dev/null
+    return 0
+}
+
+# 只释放自己拿到的锁（另一个升级可能已经接手）
+offlineupd_cleanup() {
+    [ -n "$OUD_PID" ] || return 0
+    _od_lock="$W/offlineupd.lock"
+    _od_owner=$(cat "$_od_lock/pid" 2>/dev/null) || _od_owner=
+    [ "$_od_owner" = "$OUD_PID" ] || return 0
+    if type pid_lock_release >/dev/null 2>&1; then
+        pid_lock_release "$_od_lock" "$OUD_PID" 2>/dev/null || true
+    else
+        rm -f "$_od_lock/pid" 2>/dev/null || true
+        rmdir "$_od_lock" 2>/dev/null || true
+    fi
+    return 0
+}
+
+offlineupd_worker() { # apply|force
+    OUD_RESULT=$X/ctl/offlineupd.result
+    OUD_PID=
+    { read -r OUD_PID _ < /proc/self/stat; } 2>/dev/null || OUD_PID=$$
+    [ -n "$OUD_PID" ] || OUD_PID=$$
+    if ! pid_lock_acquire "$W/offlineupd.lock" 2 20; then
+        t "offlineupd: another upgrade is already being prepared, request ignored"
+        return 0
+    fi
+    trap 'offlineupd_cleanup' EXIT
+    od_a=$1
+    od_hit=$(offline_upd_find || true)
+    if [ -z "$od_hit" ]; then
+        t "offlineupd: no offline package found"
+        offlineupd_result_write 0 "error=未检测到离线升级包"
+        status_write
+        return 0
+    fi
+    od_p=${od_hit%%	*}; od_rest=${od_hit#*	}
+    od_v=${od_rest%%	*}; od_src=${od_rest#*	}
+    od_bn=${od_p##*/}
+    mkdir -p "$VD/update" 2>/dev/null || true
+    od_dst="$VD/update/$od_bn"
+    od_ok=1; od_err=
+    if [ "$od_src" != update ]; then
+        t "offlineupd: staging $od_p -> $od_dst"
+        if ! cp "$od_p" "$od_dst.tmp" 2>/dev/null || ! mv -f "$od_dst.tmp" "$od_dst" 2>/dev/null; then
+            rm -f "$od_dst.tmp" 2>/dev/null || true
+            od_ok=0
+            od_err="复制升级包失败（存储空间不足？）"
+        fi
+    fi
+    if [ "$od_ok" = 1 ] && command -v unzip >/dev/null 2>&1 && ! unzip -lq "$od_dst" >/dev/null 2>&1; then
+        [ "$od_src" != update ] && rm -f "$od_dst" 2>/dev/null || true
+        od_ok=0
+        od_err="压缩包损坏或下载不完整"
+    fi
+    if [ "$od_ok" != 1 ]; then
+        t "offlineupd: failed: $od_err"
+        offlineupd_result_write 0 "error=$od_err"
+        status_write
+        return 0
+    fi
+    [ "$od_a" = force ] && touch "$VD/update/.force" 2>/dev/null || rm -f "$VD/update/.force" 2>/dev/null || true
+    [ "$od_src" != update ] && rm -f "$od_p" 2>/dev/null || true
+    t "offlineupd: applying $od_bn (v$od_v, mode=$od_a) via restart"
+    offlineupd_result_write 1 "state=restarting"
+    # 让监听进程走正常的 restart（它知道停 Android 的顺序）；监听不在 / 不响应时自己重启，升级不会静默卡住。
+    # 写 FIFO 用一个后台写手：监听刚好退出时 open(O_WRONLY) 会永远等读端，卡在这里就再也不会重启。
+    if alive "$W/cmd.pid" && [ -p "$X/ctl/cmd" ]; then
+        ( printf 'restart\n' > "$X/ctl/cmd" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
+        od_i=0
+        while [ "$od_i" -lt 20 ]; do
+            alive "$W/cmd.pid" || return 0
+            usleep 100000 2>/dev/null || sleep 1
+            od_i=$((od_i + 1))
+        done
+        t "offlineupd: command listener did not restart within 2s, restarting directly"
+    else
+        t "offlineupd: command listener is gone, restarting directly"
+    fi
+    do_restart
+    return 0
+}
+
 cmd_listen() {
     cmdfifo=$X/ctl/cmd
-    cmd_fifo_permissions listen || { t "cmd: cannot secure $cmdfifo"; return 1; }
-    exec 3<>"$cmdfifo" || return 1
+    cmd_fifo_open || return 1
+    trap 'exec 3>&- 3<&- 2>/dev/null; exit 0' TERM INT
     { IFS= read -r _bgtrim_fg < "$X/fg"; } 2>/dev/null || _bgtrim_fg=
     while :; do
         [ -z "${_bgtrim_watch_until:-}${_bgtrim_pending:-}${_bgtrim_child:-}" ] || bgnice_trim_tick
         if [ -n "${_bgtrim_watch_until:-}${_bgtrim_pending:-}${_bgtrim_child:-}" ]; then
             # BusyBox ash builtin. Keep the listener blocking when idle.
-            read -r -t 1 c a <&3 || continue
+            if ! read -r -t 1 c a <&3; then
+                # 超时是常态（没有命令），但路径被换掉 / fd 指向旧 inode 时重建并重开
+                if [ ! -p "$cmdfifo" ] || { [ -e /proc/self/fd/3 ] && ! [ "$cmdfifo" -ef /proc/self/fd/3 ]; }; then
+                    cmd_fifo_open || { usleep 300000; continue; }
+                fi
+                continue
+            fi
         else
-            read -r c a <&3 || { usleep 300000; continue; }
+            if ! read -r c a <&3; then
+                usleep 300000
+                cmd_fifo_open || true
+                continue
+            fi
         fi
         case "$c" in
         exit)    do_exit ;;
@@ -156,42 +286,10 @@ cmd_listen() {
             case "$a" in
                 check|'') status_write ;;
                 apply|force)
-                    ou_hit=$(offline_upd_find || true)
-                    if [ -z "$ou_hit" ]; then
-                        { echo "ok=0"; echo "error=未检测到离线升级包"; } > "$X/ctl/offlineupd.result.tmp" \
-                            && chmod 644 "$X/ctl/offlineupd.result.tmp" 2>/dev/null \
-                            && mv -f "$X/ctl/offlineupd.result.tmp" "$X/ctl/offlineupd.result"
-                        status_write
-                    else
-                        _ou_p=${ou_hit%%	*}; _ou_rest=${ou_hit#*	}
-                        _ou_v=${_ou_rest%%	*}; _ou_s=${_ou_rest#*	}
-                        _ou_bn=${_ou_p##*/}
-                        mkdir -p "$VD/update" 2>/dev/null || true
-                        _ou_dst="$VD/update/$_ou_bn"
-                        _ou_ok=1
-                        if [ "$_ou_s" != update ]; then
-                            t "offlineupd: staging $_ou_p -> $_ou_dst"
-                            if ! cp "$_ou_p" "$_ou_dst.tmp" 2>/dev/null || ! mv -f "$_ou_dst.tmp" "$_ou_dst" 2>/dev/null; then
-                                rm -f "$_ou_dst.tmp" 2>/dev/null || true
-                                _ou_ok=0
-                            fi
-                        fi
-                        if [ "$_ou_ok" = 1 ] && command -v unzip >/dev/null 2>&1 && ! unzip -lq "$_ou_dst" >/dev/null 2>&1; then
-                            [ "$_ou_s" != update ] && rm -f "$_ou_dst" 2>/dev/null || true
-                            _ou_ok=0
-                            _ou_err="压缩包损坏或下载不完整"
-                        fi
-                        if [ "$_ou_ok" = 1 ]; then
-                            [ "$a" = force ] && touch "$VD/update/.force" 2>/dev/null || rm -f "$VD/update/.force" 2>/dev/null || true
-                            [ "$_ou_s" != update ] && rm -f "$_ou_p" 2>/dev/null || true
-                            t "offlineupd: applying $_ou_bn (v$_ou_v, mode=$a) via restart"
-                            do_restart
-                        else
-                            { echo "ok=0"; echo "error=${_ou_err:-复制升级包失败（存储空间不足？）}"; } > "$X/ctl/offlineupd.result.tmp" \
-                                && chmod 644 "$X/ctl/offlineupd.result.tmp" 2>/dev/null \
-                                && mv -f "$X/ctl/offlineupd.result.tmp" "$X/ctl/offlineupd.result"
-                        fi
-                    fi ;;
+                    # 旧的 ok=0 是上一次的结论（$X/ctl 是 1777 sticky，桌面删不掉 root 的结果文件）：先 root 删掉，
+                    # 后台工作进程再把新的结论原子写回来。
+                    rm -f "$X/ctl/offlineupd.result" "$X/ctl/offlineupd.result.tmp"* 2>/dev/null || true
+                    ( ( exec 3>&-; offlineupd_worker "$a" ) </dev/null >>"$LOG" 2>&1 & ) ;;
             esac ;;
         clear)   epd_send FULL ;;
         screenshot)
@@ -276,27 +374,136 @@ cmd_listen() {
                     mv -f "$X/ctl/uninst.$a.tmp" "$X/ctl/uninst.$a" ) </dev/null >>"$LOG" 2>&1 & ) ;;
             esac ;;
         install)
+            # 传书网页 / 商店 / 本地安装：root 身份 pm install。路径只接受白名单目录（两种 VeraHome 写法）或纯文件名。
             case "$a" in
-              /data/local/tmp/*|/data/media/0/.upload/*|/data/data/com.veradroid.home/files/upload/*) ipath=$a ;;
-              ''|*[!A-Za-z0-9._]*) ipath= ;;
+                /sdcard/*) a=/data/media/0/${a#/sdcard/} ;;
+                /storage/emulated/0/*) a=/data/media/0/${a#/storage/emulated/0/} ;;
+            esac
+            case "$a" in
+              /data/local/tmp/*|/data/media/0/.upload/*|/data/data/com.veradroid.home/files/upload/*|/data/user/0/com.veradroid.home/files/upload/*) ipath=$a ;;
+              ''|*[!A-Za-z0-9._-]*) ipath= ;;
               *) ipath=/data/media/0/.upload/$a ;;
             esac
             case "$ipath" in *[!A-Za-z0-9._/-]*|*..*) ipath= ;; esac
+            iname=${ipath##*/}
+            # 路径被拒时 ipath 已经空了：名字仍从原始参数取（只用于显示 / 安全的名字才写 inst.*）
+            [ -n "$iname" ] || iname=${a##*/}
+            ihpath=
             if [ -n "$ipath" ]; then
-                iname=${ipath##*/}
-                rm -f "$X/ctl/inst.$iname" "$X/ctl/inst.$iname.tmp" 2>/dev/null || true
-                ( ( upload_dir_fix 2>/dev/null; chmod 777 "$SYS/data/local/tmp" 2>/dev/null
-                    type compile_hold >/dev/null 2>&1 && compile_hold
-                    sz=$(stat -c%s "$SYS$ipath" 2>/dev/null)
-                    read -r ipid _ < /proc/self/stat; alive "$W/installing" || echo "$ipid" > "$W/installing"
-                    r=$(adb_sh "cmd package install -r -d -g -S $sz < $ipath" 2>&1 | tr '\n' ' ')
-                    [ "$(cat "$W/installing" 2>/dev/null)" = "$ipid" ] && rm -f "$W/installing"
-                    adb_sh 'cmd package set-home-activity com.veradroid.home/.HomeActivity' >/dev/null 2>&1 || true
-                    printf '%s\n' "$r" > "$X/ctl/inst.$iname.tmp" && chmod 644 "$X/ctl/inst.$iname.tmp" 2>/dev/null
-                    mv -f "$X/ctl/inst.$iname.tmp" "$X/ctl/inst.$iname"
-                    type compile_release >/dev/null 2>&1 && compile_release
-                    case "$r" in *Success*) type compile_watch >/dev/null 2>&1 && compile_watch ;; esac ) </dev/null >>"$LOG" 2>&1 & )
-            fi ;;
+                ihpath=$SYS$ipath
+                case "$ipath" in
+                    /data/user/0/com.veradroid.home/files/upload/*|/data/data/com.veradroid.home/files/upload/*)
+                        irel=${ipath#*/com.veradroid.home/files/upload/}
+                        for icand in "$SYS/data/user/0/com.veradroid.home/files/upload/$irel" \
+                                     "$SYS/data/data/com.veradroid.home/files/upload/$irel"; do
+                            if [ -f "$icand" ] && [ ! -L "$icand" ]; then ihpath=$icand; break; fi
+                        done ;;
+                esac
+                if [ -L "$ihpath" ] || ! [ -f "$ihpath" ]; then ihpath=; fi
+            fi
+            # 装不上也要有结论：以前路径 / 文件不对就静默丢掉，桌面和传书网页只能等到超时
+            if [ -z "$ipath" ] || [ -z "$ihpath" ]; then
+                case "$ipath" in
+                    '') ierr="安装包路径不在允许目录内，或文件名含不支持的字符，请重命名为英文或数字后重试" ;;
+                    *)  ierr="找不到安装包（可能上传没有完成，请重新上传）" ;;
+                esac
+                # 状态文件里的名字只用来显示：去掉控制字符和 = ，限制长度（它不再参与任何路径）
+                iname_s=$(printf '%s' "$iname" | tr -d '\000-\037\177' | tr '=' '_' | cut -c1-80)
+                t "install: refused ${iname_s:-?}: $ierr"
+                type wa_apkinst_status >/dev/null 2>&1 && wa_apkinst_status error "${iname_s:-?}" "result=$ierr"
+                # inst.<名字> 只在名字能安全当文件名时写（空 / . / .. / 带斜杠的一律不碰）
+                case "$iname" in
+                    ''|.|..|*/*|*[!A-Za-z0-9._-]*) ;;
+                    *) itmp="$X/ctl/inst.$iname.tmp.$(_subpid)"
+                       { printf '%s\n' "$ierr" > "$itmp" && chmod 644 "$itmp" 2>/dev/null && mv -f "$itmp" "$X/ctl/inst.$iname" 2>/dev/null; } || rm -f "$itmp" 2>/dev/null ;;
+                esac
+                continue
+            fi
+            rm -f "$X/ctl/inst.$iname" "$X/ctl/inst.$iname.tmp".* 2>/dev/null || true
+            # PM 之前先 ack：TaskCards 立刻显示“正在安装”，不用等 copy / dexopt
+            type wa_apkinst_status >/dev/null 2>&1 && wa_apkinst_status installing "$iname" "start=$(date +%s)"
+            ( ( exec 3>&-
+                iwpid=
+                { read -r iwpid _ < /proc/self/stat; } 2>/dev/null || iwpid=$(_subpid)
+                [ -n "$iwpid" ] || iwpid=$(_subpid)
+                iheld=0
+                # 每条出口（成功 / 失败 / 被 kill）都要放开 compile 的安装让路标记；没拿过就不要替别的安装松开
+                install_cleanup() {
+                    [ "$iheld" = 1 ] && type compile_release >/dev/null 2>&1 && compile_release
+                    [ "$(cat "$W/installing" 2>/dev/null)" = "$iwpid" ] && rm -f "$W/installing"
+                    return 0
+                }
+                install_result() { # 输出一行到 ctl/inst.<名字>（.tmp.<pid> + chmod 644 + mv）
+                    _ir_tmp="$X/ctl/inst.$iname.tmp.$iwpid"
+                    { printf '%s\n' "$1" > "$_ir_tmp" && chmod 644 "$_ir_tmp" 2>/dev/null && mv -f "$_ir_tmp" "$X/ctl/inst.$iname" 2>/dev/null; } || rm -f "$_ir_tmp" 2>/dev/null
+                    return 0
+                }
+                install_status() { # state 结果
+                    if type wa_apkinst_status >/dev/null 2>&1; then
+                        wa_apkinst_status "$1" "$iname" "result=$2"
+                    elif type vp_kvw >/dev/null 2>&1; then
+                        vp_kvw "$X/ctl/apkinst.status" "state=$1" "name=$iname" "result=$2"
+                    fi
+                }
+                trap 'install_cleanup' EXIT
+                upload_dir_fix 2>/dev/null || true
+                chmod 777 "$SYS/data/local/tmp" 2>/dev/null || true
+                # 不是 APK（空文件 / 网页 / 没下载完）：不用起 pm，直接把原因给网页 / 商店
+                if type apk_precheck >/dev/null 2>&1 && ibad=$(apk_precheck "$ihpath"); then
+                    install_result "$ibad"
+                    install_status error "$ibad"
+                    t "install: $iname refused before pm: $ibad"
+                    exit 0
+                fi
+                # 只有真的拿到 compile 的让路标记才在退出时松开：apk_precheck 早退时不能替同时进行的安装 / 卸载松手
+                if type compile_hold >/dev/null 2>&1; then compile_hold; iheld=1; fi
+                # 装的时候屏保不冻结 Android（sleep.sh 看这个标记）
+                alive "$W/installing" || echo "$iwpid" > "$W/installing"
+                sz=$(stat -c%s "$ihpath" 2>/dev/null)
+                case "$sz" in
+                    ''|*[!0-9]*|0)
+                        ierr="安装包为空或读不到大小（可能上传没有完成，请重新上传）"
+                        install_result "$ierr"
+                        install_status error "$ierr"
+                        t "install: $iname refused: $ierr"
+                        exit 0 ;;
+                esac
+                # PackageManager 刚起来 / 正在重启时 cmd package 会 "Can't find service"
+                ipi=0
+                while [ "$ipi" -lt 15 ]; do
+                    adb_sh "cmd package path android" >/dev/null 2>&1 && break
+                    sleep 1; ipi=$((ipi + 1))
+                done
+                r=$(adb_sh "cmd package install -r -d -g -S $sz < $ipath" 2>&1 | tr '\n' ' ')
+                case "$r" in
+                    *"Unknown option"*"-g"*|*"Unknown argument"*"-g"*|*"Bad option"*"-g"*)
+                        t "install: $iname retrying without -g"
+                        r=$(adb_sh "cmd package install -r -d -S $sz < $ipath" 2>&1 | tr '\n' ' ') ;;
+                esac
+                # PM / Binder 短暂不可用：等 3 秒重试一次（不是包的问题，不能记成安装失败）
+                case "$r" in
+                    *"Can't find service"*|*Binder*|*"timed out"*|*"Timed out"*|*"broken pipe"*|*"Broken pipe"*|*"Try again"*)
+                        t "install: $iname transient error ($r), retrying in 3s"
+                        sleep 3
+                        r=$(adb_sh "cmd package install -r -d -g -S $sz < $ipath" 2>&1 | tr '\n' ' ')
+                        case "$r" in
+                            *"Unknown option"*"-g"*|*"Unknown argument"*"-g"*|*"Bad option"*"-g"*)
+                                r=$(adb_sh "cmd package install -r -d -S $sz < $ipath" 2>&1 | tr '\n' ' ') ;;
+                        esac ;;
+                esac
+                # 把 PackageManager 的错误码换成看得懂的原因放在前面（网页显示“安装失败：”加这一行）
+                case "$r" in
+                    *Success*) ;;
+                    '') r="Failure [未知错误]" ;;
+                    *) type apk_fail_reason >/dev/null 2>&1 && r="$(apk_fail_reason "$r" "$ihpath")（$r）" ;;
+                esac
+                adb_sh 'cmd package set-home-activity com.veradroid.home/.HomeActivity' >/dev/null 2>&1 || true
+                install_result "$r"
+                case "$r" in *Success*) ist=done ;; *) ist=error ;; esac
+                install_status "$ist" "$r"
+                t "install: done $iname -> $ist"
+                case "$r" in *Success*) type compile_watch >/dev/null 2>&1 && compile_watch ;; esac
+            ) </dev/null >>"$LOG" 2>&1 & ) ;;
         saver)   type saver_cmd >/dev/null 2>&1 && saver_cmd "$a" ;;
         storage)
             type st_cmd >/dev/null 2>&1 && case "$a" in

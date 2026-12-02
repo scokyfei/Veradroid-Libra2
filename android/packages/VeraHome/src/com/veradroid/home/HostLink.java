@@ -24,7 +24,8 @@ final class HostLink {
     private HostLink() { }
 
     // 一条线程按顺序发：宿主没在读 FIFO 时用 O_NONBLOCK 轮询最多 CMD_TIMEOUT_MS 毫秒，避免永久卡死 SENDER。
-    private static final long CMD_TIMEOUT_MS = 2000L;
+    // 10 秒（上游 v1.79）：单核 Kobo 在 dex2oat / 安装时，监听进程要几百毫秒到几秒才回到 read()。
+    private static final long CMD_TIMEOUT_MS = 10000L;
     private static final java.util.concurrent.ExecutorService SENDER = java.util.concurrent.Executors.newSingleThreadExecutor(
         new java.util.concurrent.ThreadFactory() {
             @Override public Thread newThread(Runnable r) { Thread t = new Thread(r, "hostlink"); t.setDaemon(true); return t; }
@@ -81,7 +82,28 @@ final class HostLink {
         });
     }
 
-    private static void writeCmd(String line) {
+    /**
+     * 同 {@link #cmd(String)}，但在调用者的线程上写并返回是否真的写进了 FIFO。
+     * 安装回执（Transfer.hostInstall）必须知道命令有没有发出去：写不进去时要立刻报错，不能白等 30 分钟。
+     */
+    static boolean cmdSync(String line) {
+        return writeCmd(line);
+    }
+
+    /**
+     * ctl/cmd 必须是 FIFO：被普通文件顶掉时 write 会写进文件、监听进程再也收不到命令（解冻竞态）。
+     * 检查的是已打开的 fd，而不是路径：宿主的 cmd_fifo_open() 会 rm -f + mkfifo 重建 FIFO，
+     * 在那一瞬间 stat(path) 是 ENOENT，按路径检查会让一次写入直接失败而不是重试。
+     */
+    private static boolean isFifo(java.io.FileDescriptor fd) {
+        try {
+            return android.system.OsConstants.S_ISFIFO(android.system.Os.fstat(fd).st_mode);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean writeCmd(String line) {
         byte[] b = (line + "\n").getBytes();
         long deadline = android.os.SystemClock.uptimeMillis() + CMD_TIMEOUT_MS;
         while (true) {
@@ -89,35 +111,45 @@ final class HostLink {
             try {
                 fd = android.system.Os.open(CTL + "cmd",
                         android.system.OsConstants.O_WRONLY | android.system.OsConstants.O_NONBLOCK, 0);
-                int off = 0;
-                while (off < b.length) {
-                    try {
-                        int w = android.system.Os.write(fd, b, off, b.length - off);
-                        if (w <= 0) return;
-                        off += w;
-                    } catch (android.system.ErrnoException we) {
-                        if (we.errno != android.system.OsConstants.EAGAIN && we.errno != android.system.OsConstants.EINTR) return;
-                        long left = deadline - android.os.SystemClock.uptimeMillis();
-                        if (left <= 0) return;
-                        try { Thread.sleep(Math.min(50L, left)); } catch (InterruptedException ie) { return; }
+                // 不是 FIFO（被普通文件顶掉 / 宿主正在重建）就不写，关掉 fd 后回到外层循环重试
+                if (isFifo(fd)) {
+                    int off = 0;
+                    while (off < b.length) {
+                        try {
+                            int w = android.system.Os.write(fd, b, off, b.length - off);
+                            if (w <= 0) return false;
+                            off += w;
+                        } catch (android.system.ErrnoException we) {
+                            // EPIPE: the listener closed its read end -> this fd is dead for good. Break out so
+                            // finally closes it and the outer loop opens ctl/cmd again.
+                            if (we.errno == android.system.OsConstants.EPIPE) {
+                                if (deadline - android.os.SystemClock.uptimeMillis() <= 0) return false;
+                                break;
+                            }
+                            if (we.errno != android.system.OsConstants.EAGAIN
+                                    && we.errno != android.system.OsConstants.EINTR) return false;
+                            long left = deadline - android.os.SystemClock.uptimeMillis();
+                            if (left <= 0) return false;
+                            try { Thread.sleep(Math.min(50L, left)); } catch (InterruptedException ie) { return false; }
+                        }
                     }
+                    if (off >= b.length) return true;
                 }
-                return;
             } catch (android.system.ErrnoException e) {
                 if (e.errno != android.system.OsConstants.ENXIO
                         && e.errno != android.system.OsConstants.EAGAIN
                         && e.errno != android.system.OsConstants.ENOENT
                         && e.errno != android.system.OsConstants.EINTR) {
-                    return;
+                    return false;
                 }
             } catch (Throwable ignored) {
-                return;
+                return false;
             } finally {
                 if (fd != null) try { android.system.Os.close(fd); } catch (Throwable ignored) { }
             }
             long left = deadline - android.os.SystemClock.uptimeMillis();
-            if (left <= 0) return;
-            try { Thread.sleep(Math.min(50L, left)); } catch (InterruptedException e) { return; }
+            if (left <= 0) return false;
+            try { Thread.sleep(Math.min(50L, left)); } catch (InterruptedException e) { return false; }
         }
     }
 

@@ -23,10 +23,37 @@ trust_unlock() {
 # dalvik-cache 里 odex 的过滤器（直接读 OAT 头，不起 JVM），不是 speed 就在开机 90 秒后低优先级编一次。冻结 / 屏保时不编。
 home_aot() {
     for ap in VeraHome:com.veradroid.home VeraIME:com.veradroid.ime; do
-        o=$SYS/data/dalvik-cache/arm/system@priv-app@${ap%%:*}@${ap%%:*}.apk@classes.dex
-        [ -f "$o" ] || o=$SYS/data/dalvik-cache/arm/system@app@${ap%%:*}@${ap%%:*}.apk@classes.dex
-        [ -f "$o" ] || continue
-        f=$(dd if="$o" bs=4096 count=4 2>/dev/null | tr '\0' '\n' | sed -n '/^compiler-filter$/{n;p;q;}')
+        pkg=${ap#*:}
+        # 桌面 / 输入法升级后装进 /data/app（不再是镜像里的 system 应用）：编译产物在 <dir>/oat/arm/base.odex。
+        # 只看 dalvik-cache 里的 system@... 会在更新后看到一个旧的 speed odex，于是每次开机都跳过真正要编的 overlay。
+        uapk=
+        if [ -f "$SYS/data/system/packages.xml" ]; then
+            uc=$(sed -n "s#.*<package name=\"$pkg\" codePath=\"/data/app/\([^\"/]*\)\".*#\1#p" "$SYS/data/system/packages.xml" 2>/dev/null | head -n 1)
+            [ -n "$uc" ] && [ -f "$SYS/data/app/$uc/base.apk" ] && uapk="$SYS/data/app/$uc/base.apk"
+        fi
+        if [ -z "$uapk" ]; then
+            for d in "$SYS"/data/app/"$pkg"-*; do
+                [ -f "$d/base.apk" ] || continue
+                if [ -z "$uapk" ] || [ "$d/base.apk" -nt "$uapk" ]; then
+                    uapk="$d/base.apk"
+                fi
+            done
+        fi
+        f=none
+        if [ -n "$uapk" ]; then
+            o=${uapk%/*}/oat/arm/base.odex
+            if [ -s "$o" ] && [ ! "$uapk" -nt "$o" ]; then
+                f=$(dd if="$o" bs=4096 count=4 2>/dev/null | tr '\0' '\n' 2>/dev/null | sed -n '/^compiler-filter$/{n;p;q;}')
+            elif [ -f "$o" ]; then
+                f=stale        # apk 比 odex 新：升级后的 odex 是旧的，必须重编
+            fi
+        else
+            # 还是镜像里的系统应用：编译产物在 dalvik-cache
+            o=$SYS/data/dalvik-cache/arm/system@priv-app@${ap%%:*}@${ap%%:*}.apk@classes.dex
+            [ -f "$o" ] || o=$SYS/data/dalvik-cache/arm/system@app@${ap%%:*}@${ap%%:*}.apk@classes.dex
+            [ -f "$o" ] || continue
+            f=$(dd if="$o" bs=4096 count=4 2>/dev/null | tr '\0' '\n' 2>/dev/null | sed -n '/^compiler-filter$/{n;p;q;}')
+        fi
         case "$f" in speed|everything) continue ;; esac
         # 一次只跑一个 dex2oat：应用的预编译（compile.sh）正在编、或者别的 dex2oat 在跑时等它们做完（PW4 模拟器：和微信读书的编译
         # 撞在一起、换页时，编桌面用了 1205 秒，单独编 9 秒；0.98 门禁 PW6 第一次开机两边也叠在一起）。只是排着队等前台应用的
@@ -39,13 +66,15 @@ home_aot() {
         done
         read -r ah _ < /proc/self/stat; echo "$ah" > $W/aot.pid
         a0=$(cut -d' ' -f1 /proc/uptime)
+        t "aot: ${ap#*:} ${f:-?} (apk=${uapk:-system})"
         adb_sh "cmd package compile -m speed -f ${ap#*:}" > $W/aot.out 2>&1 &
         ac=$!
         # 和应用的预编译一样：dex2oat 调成 nice 19 + IO 空闲、内存危险时停掉（compile.sh）
         type compile_babysit >/dev/null 2>&1 && compile_babysit "$ac" "${ap#*:}" "${ap%%:*}"
         wait $ac; rm -f $W/aot.pid
         r=$(tr -d '\r' < $W/aot.out | tail -1)
-        t "aot: ${ap#*:} ${f:-?} -> speed: $r ($(awk -v a=$a0 -v b=$(cut -d' ' -f1 /proc/uptime) 'BEGIN{printf "%.0f", b-a}') s)"
+        f2=; type odex_filter >/dev/null 2>&1 && f2=$(odex_filter "${ap#*:}" 2>/dev/null)
+        t "aot: ${ap#*:} ${f:-?} -> ${f2:-?} speed: $r ($(awk -v a=$a0 -v b=$(cut -d' ' -f1 /proc/uptime) 'BEGIN{printf "%.0f", b-a}') s)"
     done
 }
 adb_sh() {
@@ -318,7 +347,8 @@ RDME
         # 的线程还卡着，system_server 会被自己的 Watchdog 杀掉（用户诊断：屏保 4.5 小时后解冻，Android 重启）
         read -r mypid _ < /proc/self/stat; echo "$mypid" > $W/installing    # 本进程（after_boot 是后台子 shell，$$ 是早已退出的父进程）
         type compile_hold >/dev/null 2>&1 && compile_hold      # 后台编译拿着 PackageManager 的锁：先让开（compile.sh）
-        type vp_kvw >/dev/null 2>&1 && vp_kvw $X/ctl/apkinst.status state=installing "name=$(basename "$f")" "start=$(date +%s)" from=apps
+        if type wa_apkinst_status >/dev/null 2>&1; then wa_apkinst_status installing "$(basename "$f")" "start=$(date +%s)" from=apps
+        elif type vp_kvw >/dev/null 2>&1; then vp_kvw $X/ctl/apkinst.status state=installing "name=$(basename "$f")" "start=$(date +%s)" from=apps; fi
         sz=$(apk_size "$f")
         r=$(adb_sh "cmd package install -r -d -g -S $sz < /data/local/tmp/vdinst.apk" 2>&1)
         case "$r" in *Success*) ;; *) r=$(adb_sh 'pm install -r -d -g /data/local/tmp/vdinst.apk' 2>&1) ;; esac
@@ -326,7 +356,8 @@ RDME
         rm -f $W/installing
         printf '%s\n' "$r" | tail -n 3 >> $LOG
         ist=error; printf '%s' "$r" | grep -q Success && ist=done
-        type vp_kvw >/dev/null 2>&1 && vp_kvw $X/ctl/apkinst.status "state=$ist" "name=$(basename "$f")" "result=$(printf '%s' "$r" | tail -n 1)" from=apps
+        if type wa_apkinst_status >/dev/null 2>&1; then wa_apkinst_status "$ist" "$(basename "$f")" "result=$(printf '%s' "$r" | tail -n 1)" from=apps
+        elif type vp_kvw >/dev/null 2>&1; then vp_kvw $X/ctl/apkinst.status "state=$ist" "name=$(basename "$f")" "result=$(printf '%s' "$r" | tail -n 1)" from=apps; fi
         if printf '%s' "$r" | grep -q Success; then
             AB_ONCE=1      # 装了东西（可能是输入法）：下面的输入法设置要重做
             apk_tries_clear "$f"

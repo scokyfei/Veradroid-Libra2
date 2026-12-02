@@ -787,7 +787,10 @@ final class Transfer {
         long prevMtime = existed ? res.lastModified() : -1L;
         long prevIno = existed ? HostLink.inode(res.getPath()) : -1L;
         if (existed && res.delete()) { existed = false; prevMtime = -1L; prevIno = -1L; }
-        HostLink.cmd("install " + staged.getAbsolutePath());   // absolute: the host accepts the shared and our own staging folder
+        // 写失败要立刻告诉用户（不能白等 30 分钟）：监听进程刚重启 / ctl/cmd 被顶成普通文件时都可能写不进去
+        if (!HostLink.cmdSync("install " + staged.getAbsolutePath())) {
+            return "宿主命令通道写入失败，请重启 VeraDroid 后重试";
+        }
         long start = android.os.SystemClock.elapsedRealtime(), until = start + INSTALL_WAIT_MS;
         int shown = 0;
         while (android.os.SystemClock.elapsedRealtime() < until) {

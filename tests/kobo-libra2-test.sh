@@ -453,5 +453,212 @@ else
     fail "missing background I/O thread demotion in tune_weread_threads"
 fi
 
+# 14. Batch 1 upstream reliability / concurrency fixes (cmd.sh FIFO self-heal, async offlineupd, hardened APK
+#     install, afterboot /data/app AOT, compile.lock grace + dex2oat crash guard, EINTR, VeraHome install/upgrade).
+VH=$TOP/android/packages/VeraHome/src/com/veradroid/home
+CMD=$TOP/host/kobo/boot/lib/cmd.sh
+AFTER=$TOP/host/kobo/boot/lib/afterboot.sh
+COMPILE=$TOP/host/kobo/boot/lib/compile.sh
+WEB=$TOP/host/kobo/boot/lib/webadmin.sh
+STOP=$TOP/host/kobo/boot/stop.sh
+HOSTLINK=$VH/HostLink.java
+BSET=$VH/BlocksSettings.java
+BHOME=$VH/BlocksHome.java
+TRANSFER=$VH/Transfer.java
+DL=$VH/Dl.java
+STORE=$VH/StoreActivity.java
+
+if grep -q '^cmd_fifo_open()' "$CMD" \
+    && grep -q 'mkfifo -m 0600' "$CMD" \
+    && grep -q 'cmd_fifo_permissions listen' "$CMD" \
+    && ! grep -q 'chmod 622' "$CMD" \
+    && grep -q '/proc/self/fd/3' "$CMD" \
+    && grep -q 'trap .*TERM INT' "$CMD"; then
+    ok "cmd.sh: FIFO self-heal recreates 0600 FIFO, re-secures via cmd_fifo_permissions, detects swapped inode"
+else
+    fail "cmd.sh: FIFO self-heal missing (mkfifo -m 0600 / cmd_fifo_permissions listen / /proc/self/fd/3 / TERM trap)"
+fi
+if grep -q '^offlineupd_worker()' "$CMD" \
+    && grep -q 'pid_lock_acquire "$W/offlineupd.lock" 2 20' "$CMD" \
+    && grep -q 'pid_lock_release' "$CMD" \
+    && grep -qF 'rm -f "$X/ctl/offlineupd.result" "$X/ctl/offlineupd.result.tmp"*' "$CMD" \
+    && grep -q 'OUD_RESULT.tmp.$OUD_PID' "$CMD" \
+    && grep -q 'state=restarting' "$CMD" \
+    && grep -q 'restarting directly' "$CMD"; then
+    ok "cmd.sh: offlineupd runs detached under a pid lock with atomic ok=0/ok=1 receipts and a restart fallback"
+else
+    fail "cmd.sh: async offlineupd worker / lock / atomic result / restart fallback missing"
+fi
+if grep -q 'wa_apkinst_status installing' "$CMD" \
+    && grep -q 'apk_precheck' "$CMD" \
+    && grep -q 'apk_fail_reason' "$CMD" \
+    && grep -q 'cmd package path android' "$CMD" \
+    && grep -q 'Unknown option' "$CMD" \
+    && grep -q 'transient error' "$CMD" \
+    && grep -q 'storage/emulated/0/' "$CMD" \
+    && grep -qF 'inst.$iname.tmp.$iwpid' "$CMD" \
+    && grep -q 'Failure \[未知错误\]' "$CMD" \
+    && grep -q 'iheld=0' "$CMD" \
+    && grep -qF '[ "$iheld" = 1 ]' "$CMD" \
+    && grep -qF "''|*[!0-9]*|0)" "$CMD"; then
+    ok "cmd.sh: install normalizes sdcard paths, rejects with receipts, acks installing, waits for PM, retries -g/transient"
+else
+    fail "cmd.sh: hardened APK install (path normalization, receipts, PM wait, -g/transient retry) missing"
+fi
+if grep -q '^wa_apkinst_status()' "$WEB" \
+    && grep -q 'error=rejected' "$WEB" \
+    && grep -q 'data/user/0/' "$WEB" \
+    && grep -qF 'ls -t "$WA_OUT"/*.out' "$WEB" \
+    && grep -q 'wa.du.tmp.$_du_p' "$WEB" \
+    && ! grep -q 'wa_adb_tick' "$WEB" \
+    && grep -q 'adb.error=noipv6' "$WEB"; then
+    ok "webadmin.sh: accepts /data/user/0 + /data/data, writes error=rejected receipts, *.out-only cleanup, PID-unique du tmp"
+else
+    fail "webadmin.sh: rejected receipts / dual request paths / *.out cleanup / PID-unique wa.du missing"
+fi
+if grep -q 'wa.lock.' "$STOP" \
+    && grep -q 'offlineupd.lock' "$STOP" \
+    && grep -qF '"$W/wa.du" "$W/wa.du.tmp".* "$W/installing" "$W/aot.pid"' "$STOP"; then
+    ok "stop.sh: clears wa.lock.* / offlineupd.lock / wa.du tmp / installing / aot.pid"
+else
+    fail "stop.sh: async lock/temp cleanup missing"
+fi
+awk '/^home_aot\(\)/,/^}/' "$AFTER" > "$T/home_aot.txt"
+if grep -q 'packages.xml' "$T/home_aot.txt" \
+    && grep -q 'codePath' "$T/home_aot.txt" \
+    && grep -q '/data/app/' "$T/home_aot.txt" \
+    && grep -q 'oat/arm/base.odex' "$T/home_aot.txt" \
+    && grep -q -- '-nt' "$T/home_aot.txt" \
+    && grep -q 'stale' "$T/home_aot.txt" \
+    && grep -qF 'compile_babysit "$ac" "${ap#*:}" "${ap%%:*}"' "$T/home_aot.txt" \
+    && ! grep -q 'idlefz' "$T/home_aot.txt"; then
+    ok "afterboot.sh: home_aot resolves packages.xml/overlay APK, checks /data/app oat, keeps Kobo wait + 3-arg babysit"
+else
+    fail "afterboot.sh: home_aot overlay AOT detection or Kobo wait/babysit call regressed"
+fi
+if grep -q '^compile_dex2oat_crashed()' "$COMPILE" \
+    && grep -q 'r=crash' "$COMPILE" \
+    && grep -q 'compile_needed "$p" stale || continue' "$COMPILE" \
+    && grep -q 'compile_enqueue "$p" stale' "$COMPILE" \
+    && ! grep -q 'compile_enqueue "$p" force' "$COMPILE" \
+    && grep -q -- '-lt 10' "$COMPILE" \
+    && grep -q 'cw_pid' "$COMPILE" \
+    && grep -q 'com.veradroid.home|com.veradroid.ime) return 1' "$COMPILE"; then
+    ok "compile.sh: crash guard, stale scan mode, 10s lock grace, PID-owned worker trap, home/ime skip"
+else
+    fail "compile.sh: Batch-1 crash guard / stale scan / lock grace / PID-owned trap missing"
+fi
+if grep -q 'errno == EAGAIN || errno == EINTR' "$TOP/bluetooth/vdbtkeys.c" \
+    && grep -q 'bluetooth/vdbtkeys.c' "$TOP/tools/kobo/build-kobo-bin.sh" \
+    && grep -q 'vdbtkeys' "$TOP/tools/kobo/build-release.sh"; then
+    ok "vdbtkeys.c retries read() on EINTR and stays wired into build/release"
+else
+    fail "vdbtkeys.c EINTR retry or build wiring missing"
+fi
+if grep -q 'CMD_TIMEOUT_MS = 10000L' "$HOSTLINK" \
+    && grep -q 'OsConstants.S_ISFIFO(android.system.Os.fstat(fd).st_mode)' "$HOSTLINK" \
+    && grep -q 'isFifo(fd)' "$HOSTLINK" \
+    && ! grep -q 'isFifo(CTL' "$HOSTLINK" \
+    && grep -q 'we.errno == android.system.OsConstants.EPIPE' "$HOSTLINK" \
+    && grep -q 'static boolean cmdSync' "$HOSTLINK" \
+    && grep -q 'HostLink.cmdSync' "$TRANSFER" \
+    && grep -q 'Transfer.INSTALL_WAIT_MS' "$BHOME" \
+    && grep -q 'Transfer.installedNow' "$BHOME"; then
+    ok "HostLink 10s timeout + in-loop fstat FIFO guard + EPIPE reopen + cmdSync; Transfer/BlocksHome verify installs"
+else
+    fail "HostLink/Transfer/BlocksHome install-link hardening missing"
+fi
+if ! grep -q '}, 3500);' "$BSET" \
+    && grep -q 'postDelayed(this, 500)' "$BSET" \
+    && grep -q '120000L' "$BSET" \
+    && grep -qF 'prevMtime' "$BSET" \
+    && grep -qF 'prevIno' "$BSET" \
+    && grep -qF 'HostLink.inode(resFile.getPath())' "$BSET" \
+    && grep -qF '!existed' "$BSET" \
+    && ! grep -q 'lastModified() >= clicked' "$BSET"; then
+    ok "BlocksSettings polls offlineupd.result every 500ms (120s cap, mtime+inode snapshot guard, stops on ok=0/ok=1)"
+else
+    fail "BlocksSettings offline upgrade polling still one-shot or missing mtime+inode guard"
+fi
+if grep -q 'fallback200' "$DL" \
+    && grep -q 'new HttpError(code, h, mirror, url)' "$DL" \
+    && grep -q 'forceSingle' "$DL" \
+    && grep -qF 'new Meter(usable(cands, slow).size() > 1)' "$DL" \
+    && ! grep -q 'new Meter(true)' "$DL" \
+    && grep -qF 'ts.add(t);' "$DL" \
+    && ! grep -qF 't.start(); ts.add(t);' "$DL" \
+    && grep -qF 'for (Thread t : ts) t.start();' "$DL" \
+    && grep -q 'fails >= 3' "$STORE"; then
+    ok "Dl HTTP-200 fallback keeps canSwitch from usable() and starts segments only after the thread list is complete"
+else
+    fail "Dl/StoreActivity HTTP-200 Range fallback, canSwitch or thread-list ordering missing"
+fi
+
+# Fake-root behavioural check: a VeraHome overlay under /data/app with an old (speed) odex must be recompiled.
+check_home_aot_overlay() (
+    set +eu
+    SYS=$T/aot-sys; X=$T/aot-x; W=$T/aot-w
+    rm -rf "$SYS" "$X" "$W"
+    mkdir -p "$SYS/data/system" "$SYS/data/app/com.veradroid.home-1/oat/arm" "$X/ctl" "$W" || exit 1
+    printf '<packages>\n<package name="com.veradroid.home" codePath="/data/app/com.veradroid.home-1" />\n</packages>\n' > "$SYS/data/system/packages.xml" || exit 1
+    : > "$SYS/data/app/com.veradroid.home-1/base.apk" || exit 1
+    printf 'compiler-filter\nspeed\n' > "$SYS/data/app/com.veradroid.home-1/oat/arm/base.odex" || exit 1
+    touch -t 200001010000 "$SYS/data/app/com.veradroid.home-1/oat/arm/base.odex" || exit 1
+    . "$TOP/host/kobo/boot/lib/afterboot.sh" || exit 1
+    pidof() { return 1; }
+    t() { :; }
+    adb_sh() { printf '%s\n' "$*" >> "$T/aot-calls"; printf 'Success\n' > "$W/aot.out"; }
+    : > "$T/aot-calls"
+    home_aot >/dev/null 2>&1 || exit 1
+    # system odex speed + newer apk -> stale -> must compile the overlay package (an odex-only check would skip it)
+    [ "$(cat "$T/aot-calls")" = "cmd package compile -m speed -f com.veradroid.home" ] || exit 1
+    exit 0
+)
+check_home_aot_overlay && ok "home_aot fake-root fixture: stale /data/app overlay odex triggers a speed compile" ||
+    fail "home_aot fake-root fixture: stale overlay odex not detected"
+
+# Fake-root behavioural check: compile_needed stale bypasses the filter but still honours the crash guard, and a
+# freshly created compile.lock is not stolen inside the 10s grace window.
+check_compile_guards() (
+    set +eu
+    SYS=$T/cl-sys; X=$T/cl-x; W=$T/cl-w; LOG=$T/cl.log
+    rm -rf "$SYS" "$X" "$W"
+    mkdir -p "$SYS/data/app/com.test.app-1/oat/arm" "$X/ctl" "$W" || exit 1
+    printf 'compiler-filter\nspeed\n' > "$SYS/data/app/com.test.app-1/oat/arm/base.odex" || exit 1
+    : > "$SYS/data/app/com.test.app-1/base.apk" || exit 1
+    . "$TOP/host/kobo/boot/lib/compile.sh" || exit 1
+    compile_needed com.test.app >/dev/null 2>&1 && exit 1        # odex already speed: normal scan skips
+    compile_needed com.test.app stale || exit 1                  # stale must still queue it
+    printf 'com.test.app com.test.app-1 crash speed 12s 20260101-000000\n' > "$CLOG" || exit 1
+    compile_needed com.test.app stale && exit 1                  # hardened app: no per-boot dex2oat crash loop
+    compile_needed com.test.app force || exit 1                  # explicit compile still forces
+    compile_enqueue com.veradroid.home force && exit 1           # Home / IME belong to home_aot()
+    compile_enqueue com.veradroid.ime force && exit 1
+    CQ=$W/compile.queue; printf 'com.test.app\n' > "$CQ" || exit 1
+    # 真工作进程会用 10 秒锁宽限期：用桩替换，直接观察它有没有被叫起来
+    compile_worker() { : > "$W/worker-started"; }
+    wait_worker() { # 次数（每次约 100ms）
+        ww_i=0
+        while [ "$ww_i" -lt "$1" ]; do
+            [ -e "$W/worker-started" ] && return 0
+            sleep 0.1 2>/dev/null || sleep 1
+            ww_i=$((ww_i + 1))
+        done
+        [ -e "$W/worker-started" ]
+    }
+    alive() { return 1; }
+    stat() { if [ "$1" = "-c" ] && [ "$2" = "%Y" ]; then command stat -f %m "$3"; else command stat "$@"; fi; }
+    mkdir "$W/compile.lock" || exit 1
+    compile_kick || exit 1
+    wait_worker 5 && exit 1                                      # fresh lock: grace window, do not steal
+    [ -d "$W/compile.lock" ] || exit 1
+    touch -t 200001010000 "$W/compile.lock" || exit 1
+    compile_kick || exit 1
+    wait_worker 20 || exit 1                                     # stale lock is still reclaimed
+    exit 0
+)
+check_compile_guards && ok "compile.sh fake-root fixture: stale bypasses the filter, crash guard holds, lock grace then reclaim" ||
+    fail "compile.sh fake-root fixture: crash guard or compile.lock grace/reclaim wrong"
+
 [ "$FAIL" -eq 0 ] || exit 1
 echo "ALL KOBO LIBRA 2 STATIC CHECKS PASSED"

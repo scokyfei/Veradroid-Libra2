@@ -13,9 +13,21 @@ wa_request() {
     [ ${#n} -eq 32 ] || { t "wa: bad id"; return 1; }
     u=$(wa_uid)
     case "$u" in ''|*[!0-9]*) t "wa: VeraHome uid unknown"; return 1 ;; esac
-    f=$SYS/data/data/$WA_PKG/files/hostreq/$n.req
-    if [ ! -f "$f" ] || [ -L "$f" ] || [ "$(stat -c %u "$f" 2>/dev/null)" != "$u" ]; then
-        t "wa: request $n rejected"
+    # 两种写法都收：Android 里 /data/user/0 和 /data/data 都指向同一个地方，VeraHome 因版本而异
+    f=; why=missing
+    for cand in "$SYS/data/user/0/$WA_PKG/files/hostreq/$n.req" "$SYS/data/data/$WA_PKG/files/hostreq/$n.req"; do
+        if [ -L "$cand" ]; then why="symlink"; continue; fi
+        [ -f "$cand" ] || continue
+        fu=$(stat -c %u "$cand" 2>/dev/null)
+        if [ "$fu" != "$u" ]; then why="uid mismatch"; continue; fi
+        f=$cand; break
+    done
+    if [ -z "$f" ]; then
+        t "wa: request $n rejected ($why)"
+        # 不静默丢弃：桌面 / 网页等 .out，写一条拒绝原因（编号已确认是 32 位十六进制）
+        if mkdir -p "$WA_OUT" 2>/dev/null && chown 0:0 "$WA_OUT" 2>/dev/null && chmod 711 "$WA_OUT" 2>/dev/null; then
+            printf 'error=rejected:%s\n' "$why" | wa_put "$n" "$u" 2>/dev/null || true
+        fi
         return 1
     fi
     req=$(head -c 9000 "$f" 2>/dev/null)
@@ -25,8 +37,29 @@ wa_request() {
     verb=${l1%% *}; arg=
     [ "$verb" = "$l1" ] || arg=${l1#* }
     mkdir -p "$WA_OUT" && chown 0:0 "$WA_OUT" && chmod 711 "$WA_OUT" || return 1
-    ls -t "$WA_OUT" 2>/dev/null | tail -n +13 | while read -r o; do case "$o" in *[!0-9a-f.outmp]*) ;; *) rm -f "$WA_OUT/$o" ;; esac; done
+    # 只清理已完成的结果（*.out）；正在写的 *.tmp* 一个都不碰
+    ls -t "$WA_OUT"/*.out 2>/dev/null | tail -n +13 | while read -r o; do
+        b=${o##*/}
+        case "${b%.out}" in ''|*[!0-9a-f]*) ;; *) [ "${b%.out}.out" = "$b" ] && rm -f "$WA_OUT/$b" ;; esac
+    done
     ( ( exec 3>&- 3<&- 2>&1; wa_do "$n" "$u" "$verb" "$arg" "$l2" ) </dev/null & )
+}
+
+# 原子写 $X/ctl/apkinst.status（不依赖外部 progress.sh / vp_kvw，PID 临时文件防并发覆盖）
+wa_apkinst_status() { # state name [key=val ...]
+    _as_s=$1; _as_n=$2; shift 2
+    [ -n "${X:-}" ] && [ -d "$X/ctl" ] || return 0
+    _as_p=$$; [ -r /proc/self/stat ] && read -r _as_p _ < /proc/self/stat 2>/dev/null || true
+    _as_t="$X/ctl/apkinst.status.tmp.$_as_p"
+    {
+        printf 'state=%s\nname=%s\n' "$_as_s" "$_as_n"
+        for _as_kv in "$@"; do
+            printf '%s\n' "$_as_kv" | tr '\r\n' '  '
+            printf '\n'
+        done
+        printf 'time=%s\n' "$(date +%s)"
+    } > "$_as_t" 2>/dev/null && chmod 644 "$_as_t" 2>/dev/null && mv -f "$_as_t" "$X/ctl/apkinst.status" 2>/dev/null || rm -f "$_as_t" 2>/dev/null
+    return 0
 }
 
 wa_put() {
@@ -106,6 +139,9 @@ wa_sysinfo() {
 
 wa_dusum() { du -sk "$@" 2>/dev/null | awk '{ s += $1 } END { print s + 0 }'; }
 wa_du() {
+    # PID 唯一的临时名：同时来的两次 du（状态页 + 存储页）以前共用一个 tmp，先完成的把后一个的中间文件改名走
+    _du_p=$$; [ -r /proc/self/stat ] && read -r _du_p _ < /proc/self/stat 2>/dev/null || true
+    _du_t="$W/wa.du.tmp.$_du_p"
     {
         echo "du.system=$(wa_dusum "$R/system")"
         echo "du.apps=$(wa_dusum "$SYS/data/app" "$SYS/data/app-lib" "$SYS/data/dalvik-cache")"
@@ -120,7 +156,7 @@ wa_du() {
         echo "du.program=$(wa_dusum "$VD")"
         echo "du.kindledocs=$(wa_dusum "$DOCS_DIR")"
         echo "du.time=$(date +%s)"
-    } > "$W/wa.du.tmp" && mv -f "$W/wa.du.tmp" "$W/wa.du"
+    } > "$_du_t" && mv -f "$_du_t" "$W/wa.du" || rm -f "$_du_t" 2>/dev/null
     echo "ok=1"; cat "$W/wa.du"
 }
 

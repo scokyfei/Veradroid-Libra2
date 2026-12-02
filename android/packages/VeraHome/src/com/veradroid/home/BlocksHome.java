@@ -1288,9 +1288,11 @@ final class BlocksHome {
                     }
                     java.io.File resFile = new java.io.File(HostLink.CTL + "inst." + safeName);
                     if (resFile.exists()) resFile.delete();
+                    // 超时后不能只说“超时”：同一个包是不是已经装上了（宿主的 pm 早就做完了）在这里能查出来
+                    final android.content.pm.PackageInfo want = Transfer.apkInfo(a, tmpCopy);
                     HostLink.cmd("install /data/media/0/.upload/" + safeName);
                     String res = null;
-                    long deadline = System.currentTimeMillis() + 90000L;
+                    long deadline = System.currentTimeMillis() + Transfer.INSTALL_WAIT_MS;
                     while (System.currentTimeMillis() < deadline) {
                         if (resFile.exists()) {
                             java.io.BufferedReader br = new java.io.BufferedReader(new java.io.FileReader(resFile));
@@ -1300,6 +1302,7 @@ final class BlocksHome {
                         }
                         try { Thread.sleep(500); } catch (InterruptedException ignored) { break; }
                     }
+                    if (res == null && Transfer.installedNow(a, want)) res = "Success";
                     final String finalRes = res;
                     final boolean ok = finalRes != null && finalRes.contains("Success");
                     a.runOnUiThread(new Runnable() {

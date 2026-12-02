@@ -1125,20 +1125,44 @@ final class BlocksSettings {
             .negative("稍后", null)
             .positive(updNewer ? "立即重启升级" : "强制重装", new Runnable() {
                 @Override public void run() {
-                    new java.io.File(HostLink.CTL + "offlineupd.result").delete();
+                    final long clicked = System.currentTimeMillis();
+                    final java.io.File resFile = new java.io.File(HostLink.CTL + "offlineupd.result");
+                    // 记下点击前的旧结果（mtime/inode）：File.lastModified() 只有 1 秒精度，宿主在同一秒里写下的
+                    // ok=0 会比 clicked 小最多 999ms，只比 mtime 会漏掉；inode 变化能可靠区分“新写的结果”。
+                    boolean oldExists = resFile.isFile();
+                    long oldMtime = oldExists ? resFile.lastModified() : -1L;
+                    long oldIno = oldExists ? HostLink.inode(resFile.getPath()) : -1L;
+                    if (oldExists && resFile.delete()) { oldExists = false; oldMtime = -1L; oldIno = -1L; }
+                    final boolean existed = oldExists;
+                    final long prevMtime = oldMtime;
+                    final long prevIno = oldIno;
                     HostLink.cmd(updNewer ? "offlineupd apply" : "offlineupd force");
                     VeraToast.show(a, "正在准备离线升级并重启系统…");
-                    a.handler().postDelayed(new Runnable() {
+                    // 复制 / 校验大包要几十秒：以前只看一次（3.5 秒），失败原因几乎全被错过。现在 500ms 轮询，
+                    // 拿到 ok=0 立刻弹原因，ok=1 就停（宿主马上会重启），最多等 120 秒（超时不打扰，重启会照常发生）。
+                    final android.os.Handler hd = a.handler();
+                    final Runnable poll = new Runnable() {
                         @Override public void run() {
-                            Map<String, String> r = HostLink.kv(HostLink.CTL + "offlineupd.result");
-                            if ("0".equals(r.get("ok"))) {
-                                String err = r.get("error");
-                                new VeraDialog.Builder(a).title("升级准备失败")
-                                    .message(err != null && err.length() > 0 ? err : "升级包校验失败")
-                                    .positive("知道了", null).show();
+                            if (a.isFinishing()) return;
+                            if (System.currentTimeMillis() - clicked > 120000L) return;
+                            // 宿主先 root 删掉旧结果再写新的：只认点击之后新写的那份，免得读到上一次的 ok=0
+                            if (resFile.isFile() && (!existed
+                                    || resFile.lastModified() != prevMtime
+                                    || HostLink.inode(resFile.getPath()) != prevIno)) {
+                                Map<String, String> r = HostLink.kv(resFile.getPath());
+                                if ("0".equals(r.get("ok"))) {
+                                    String err = r.get("error");
+                                    new VeraDialog.Builder(a).title("升级准备失败")
+                                        .message(err != null && err.length() > 0 ? err : "升级包校验失败")
+                                        .positive("知道了", null).show();
+                                    return;
+                                }
+                                if ("1".equals(r.get("ok"))) return;
                             }
+                            hd.postDelayed(this, 500);
                         }
-                    }, 3500);
+                    };
+                    hd.postDelayed(poll, 500);
                 }
             })
             .show();

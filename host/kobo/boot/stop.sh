@@ -68,6 +68,9 @@ done
 for p in $ps; do kill -9 "$p" 2>/dev/null || true; done
 for f in watchdog guard sleep cmd boot afterboot homeaot prefetch compile diagboot; do rm -f "$W/$f.pid"; done
 rm -rf "$W/compile.quit" "$W/compile.guard" "$W/compile.lock" "$W/compile.queue" "$W/booted" "$W/pkglist.stamp" "$W/wifi.rx" "$W/wifi.busy"
+# 异步任务留下的锁 / 临时文件：下次启动前清掉，免得离线升级 / 网页请求一直以为有人在跑
+rm -rf "$W/wa.lock."* "$W/offlineupd.lock" 2>/dev/null || true
+rm -f "$W/wa.du" "$W/wa.du.tmp".* "$W/installing" "$W/aot.pid" 2>/dev/null || true
 
 croot=$(chroot_root)
 type usb_mtp_stop >/dev/null 2>&1 && usb_mtp_stop
