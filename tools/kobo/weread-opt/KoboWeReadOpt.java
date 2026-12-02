@@ -63,6 +63,7 @@ import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
@@ -108,8 +109,12 @@ public final class KoboWeReadOpt {
     }
 
     static final class StartupFontLoad implements Application.ActivityLifecycleCallbacks {
-        private static final int CHUNK = 128 * 1024;
-        private static final long WINDOW_MS = 15000;
+        private static final int FULL_CHUNK = 256 * 1024;
+        private static final int BG_CHUNK = 128 * 1024;
+        private static final long WINDOW_MS = 15000L;
+        private static final long BG_WINDOW_MS = 45000L;
+        private static final long MAX_FONT_BYTES = 64L * 1024 * 1024;
+        private static final String ACTIVE_FONT_CACHE = "kobo-active-font.txt";
         private static final java.util.regex.Pattern IDLE_DISK = java.util.regex.Pattern.compile("\\s*0\\s+0\\s*");
         private final Application app;
         private final boolean full;
@@ -125,6 +130,11 @@ public final class KoboWeReadOpt {
         }
 
         static void install(Application app) {
+            try {
+                ActiveFontTracker.start(app);
+            } catch (Throwable t) {
+                Log.w(TAG, "FONT_TRACKER install " + t);
+            }
             final String key = "WEREAD_FONT_LOAD=";
             try (BufferedReader in = new BufferedReader(new FileReader("/dev/kfb/settings"))) {
                 String line;
@@ -177,7 +187,7 @@ public final class KoboWeReadOpt {
         private void start() {
             if (started) return;
             started = true;
-            deadline = SystemClock.uptimeMillis() + WINDOW_MS;
+            deadline = SystemClock.uptimeMillis() + (full ? WINDOW_MS : BG_WINDOW_MS);
             Thread worker = new Thread(() -> {
                 try {
                     if (!full) Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
@@ -207,20 +217,28 @@ public final class KoboWeReadOpt {
         private void loadFont() throws Exception {
             final long began = SystemClock.uptimeMillis();
             final String mode = full ? "full" : "background";
-            Log.i(TAG, "FONT_STARTUP mode=" + mode + " begin");
-            if (full && readMemAvailableKb() < 128 * 1024) {
-                Log.i(TAG, "FONT_STARTUP mode=full skipped=memory");
+            File font = resolveFontFile(app);
+            if (font == null) {
+                Log.i(TAG, "FONT_STARTUP mode=" + mode + " skipped=no_font");
                 return;
             }
-            File font = new File(app.getFilesDir(), "fonts/available/cejk.ttf");
+            final String name = font.getName();
+            Log.i(TAG, "FONT_STARTUP mode=" + mode + " file=" + name + " begin");
+            if (full && readMemAvailableKb() < 128 * 1024) {
+                Log.i(TAG, "FONT_STARTUP mode=full file=" + name + " skipped=memory");
+                return;
+            }
             FileDescriptor fd = Os.open(font.getPath(), OsConstants.O_RDONLY | OsConstants.O_NOFOLLOW, 0);
             long loaded = 0;
-            long size;
+            long size = 0;
             long offset = 0;
             try {
                 android.system.StructStat stat = Os.fstat(fd);
                 size = stat.st_size;
-                if (!OsConstants.S_ISREG(stat.st_mode) || size <= 0 || size > 64L * 1024 * 1024) return;
+                if (!OsConstants.S_ISREG(stat.st_mode) || size <= 0 || size > MAX_FONT_BYTES) {
+                    Log.i(TAG, "FONT_STARTUP mode=" + mode + " file=" + name + " skipped=invalid");
+                    return;
+                }
                 int pageSize = (int) Os.sysconf(OsConstants._SC_PAGESIZE);
                 if (pageSize <= 0) return;
                 byte[] resident = null;
@@ -233,7 +251,7 @@ public final class KoboWeReadOpt {
                         Os.munmap(address, size);
                     }
                 }
-                byte[] chunk = new byte[CHUNK];
+                byte[] chunk = new byte[full ? FULL_CHUNK : BG_CHUNK];
                 while (offset < size && SystemClock.uptimeMillis() < deadline) {
                     int end = (int) Math.min(size, offset + chunk.length);
                     if (resident != null) {
@@ -263,8 +281,245 @@ public final class KoboWeReadOpt {
             } finally {
                 Os.close(fd);
             }
-            Log.i(TAG, "FONT_STARTUP mode=" + mode + " bytes=" + loaded + " size=" + size
+            Log.i(TAG, "FONT_STARTUP mode=" + mode + " file=" + name + " bytes=" + loaded + " size=" + size
                     + " complete=" + (offset >= size) + " elapsed_ms=" + (SystemClock.uptimeMillis() - began));
+        }
+
+        private static File resolveFontFile(Application app) {
+            File cached = readActiveFont(app);
+            if (cached != null) return cached;
+            File available = newestAvailableFont(app);
+            if (available != null) return available;
+            File known = new File("/data/local/tmp/kobo-fonts/SourceHanSerifCN-Medium_FDK_motify_strip.otf");
+            if (usableFont(known)) return known;
+            return null;
+        }
+
+        private static File readActiveFont(Application app) {
+            File cache = new File(app.getCacheDir(), ACTIVE_FONT_CACHE);
+            String path = readTextFile(cache, 4096).trim();
+            if (path.length() == 0) return null;
+            File file = new File(path);
+            if (!usableFont(file) || !allowedFont(file, app)) return null;
+            return file;
+        }
+
+        private static File newestAvailableFont(Application app) {
+            File[] files;
+            try {
+                files = new File(app.getFilesDir(), "fonts/available").listFiles();
+            } catch (Throwable t) {
+                return null;
+            }
+            if (files == null) return null;
+            File best = null;
+            long bestModified = Long.MIN_VALUE;
+            long bestSize = -1;
+            for (File file : files) {
+                if (!usableFont(file) || !hasFontExt(file.getName()) || !allowedFont(file, app)) continue;
+                long modified = file.lastModified();
+                long size = file.length();
+                if (best == null || modified > bestModified
+                        || (modified == bestModified && isCejk(file) && !isCejk(best))
+                        || (modified == bestModified && isCejk(file) == isCejk(best) && size > bestSize)) {
+                    best = file;
+                    bestModified = modified;
+                    bestSize = size;
+                }
+            }
+            return best;
+        }
+
+        private static boolean usableFont(File file) {
+            try {
+                if (!file.isFile()) return false;
+                long size = file.length();
+                return size > 0 && size <= MAX_FONT_BYTES;
+            } catch (Throwable t) {
+                return false;
+            }
+        }
+
+        private static boolean allowedFont(File file, Application app) {
+            String canonical;
+            try {
+                canonical = file.getCanonicalPath();
+            } catch (Throwable t) {
+                return false;
+            }
+            if (canonical.contains("..") || canonical.contains(" (deleted)")) return false;
+            if (canonical.startsWith("/system/fonts/")) return false;
+            for (String root : fontRoots(app)) {
+                if (canonical.startsWith(root)) return true;
+                try {
+                    String canonicalRoot = new File(root).getCanonicalPath();
+                    if (!canonicalRoot.endsWith("/")) canonicalRoot += "/";
+                    if (canonical.startsWith(canonicalRoot)) return true;
+                } catch (Throwable ignored) {}
+            }
+            return false;
+        }
+
+        private static String[] fontRoots(Application app) {
+            String files = app.getFilesDir().getAbsolutePath();
+            if (!files.endsWith("/")) files += "/";
+            return new String[] { files, "/data/media/0/Fonts/", "/data/local/tmp/kobo-fonts/" };
+        }
+
+        private static String canonicalPrefix(File dir) {
+            try {
+                String path = dir.getCanonicalPath();
+                return path.endsWith("/") ? path : path + "/";
+            } catch (Throwable t) {
+                return null;
+            }
+        }
+
+        private static boolean hasFontExt(String name) {
+            String lower = name.toLowerCase(Locale.US);
+            return lower.endsWith(".ttf") || lower.endsWith(".otf") || lower.endsWith(".ttc");
+        }
+
+        private static boolean isCejk(File file) {
+            return "cejk.ttf".equalsIgnoreCase(file.getName());
+        }
+
+        private static String readTextFile(File file, int max) {
+            try {
+                if (!file.isFile()) return "";
+                long length = file.length();
+                if (length <= 0) return "";
+                int limit = (int) Math.min(length, max);
+                byte[] buffer = new byte[limit];
+                FileInputStream in = new FileInputStream(file);
+                try {
+                    int off = 0, read;
+                    while (off < limit && (read = in.read(buffer, off, limit - off)) > 0) off += read;
+                    return new String(buffer, 0, off, "UTF-8");
+                } finally {
+                    in.close();
+                }
+            } catch (Throwable t) {
+                return "";
+            }
+        }
+
+        static final class ActiveFontTracker implements Application.ActivityLifecycleCallbacks {
+            private static final long SCAN_DELAY_MS = 1500L;
+            private static final long SCAN_THROTTLE_MS = 60000L;
+            private final Application app;
+            private boolean scanning;
+            private long lastScan;
+
+            private ActiveFontTracker(Application app) { this.app = app; }
+
+            static void start(Application app) {
+                app.registerActivityLifecycleCallbacks(new ActiveFontTracker(app));
+                Log.i(TAG, "FONT_TRACKER ready");
+            }
+
+            @Override public void onActivityResumed(Activity activity) {
+                if (activity == null) return;
+                if (!"com.tencent.weread.ReaderFragmentActivity".equals(activity.getClass().getName())) return;
+                synchronized (this) {
+                    long now = SystemClock.uptimeMillis();
+                    if (scanning || (lastScan != 0 && now - lastScan < SCAN_THROTTLE_MS)) return;
+                    scanning = true;
+                    lastScan = now;
+                }
+                Thread worker = new Thread(() -> {
+                    try {
+                        Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+                        SystemClock.sleep(SCAN_DELAY_MS);
+                        File font = scanActiveFont(app);
+                        if (font != null) {
+                            Log.i(TAG, "FONT_TRACKER active=" + font.getName() + " bytes=" + font.length());
+                        }
+                    } catch (Throwable t) {
+                        Log.w(TAG, "FONT_TRACKER scan " + t);
+                    } finally {
+                        synchronized (ActiveFontTracker.this) { scanning = false; }
+                    }
+                }, "kobo-active-font");
+                worker.setDaemon(true);
+                worker.start();
+            }
+
+            private static File scanActiveFont(Application app) throws Exception {
+                final String availablePrefix = canonicalPrefix(new File(app.getFilesDir(), "fonts/available"));
+                File best = null;
+                String bestPath = null;
+                boolean bestAvailable = false;
+                long bestSize = -1;
+                Set<String> seen = new HashSet<String>();
+                BufferedReader in = new BufferedReader(new FileReader("/proc/self/maps"));
+                try {
+                    String line;
+                    while ((line = in.readLine()) != null) {
+                        int slash = line.indexOf('/');
+                        if (slash < 0) continue;
+                        String path = line.substring(slash);
+                        if (path.contains("..") || path.contains(" (deleted)")) continue;
+                        if (path.startsWith("/system/fonts/")) continue;
+                        if (!hasFontExt(path) || !seen.add(path)) continue;
+                        File file = new File(path);
+                        if (!usableFont(file) || !allowedFont(file, app)) continue;
+                        String canonical;
+                        try {
+                            canonical = file.getCanonicalPath();
+                        } catch (Throwable t) {
+                            continue;
+                        }
+                        boolean available = availablePrefix != null && canonical.startsWith(availablePrefix);
+                        long size = file.length();
+                        if (best == null || (available && !bestAvailable)
+                                || (available == bestAvailable && size > bestSize)) {
+                            best = file;
+                            bestPath = canonical;
+                            bestAvailable = available;
+                            bestSize = size;
+                        }
+                    }
+                } finally {
+                    try { in.close(); } catch (Throwable ignored) {}
+                }
+                if (best == null) return null;
+                rememberActiveFont(app, bestPath);
+                return best;
+            }
+
+            private static void rememberActiveFont(Application app, String canonical) {
+                try {
+                    File cache = new File(app.getCacheDir(), ACTIVE_FONT_CACHE);
+                    if (canonical.equals(readTextFile(cache, 4096).trim())) return;
+                    File tmp = new File(cache.getPath() + ".tmp");
+                    FileOutputStream out = new FileOutputStream(tmp);
+                    try {
+                        out.write(canonical.getBytes("UTF-8"));
+                        out.flush();
+                    } finally {
+                        out.close();
+                    }
+                    if (!tmp.renameTo(cache)) {
+                        cache.delete();
+                        if (!tmp.renameTo(cache)) {
+                            tmp.delete();
+                            Log.w(TAG, "FONT_TRACKER cache_rename_failed=" + canonical);
+                            return;
+                        }
+                    }
+                    Log.i(TAG, "FONT_TRACKER cached=" + canonical);
+                } catch (Throwable t) {
+                    Log.w(TAG, "FONT_TRACKER cache_err=" + t);
+                }
+            }
+
+            @Override public void onActivityCreated(Activity activity, Bundle state) {}
+            @Override public void onActivityStarted(Activity activity) {}
+            @Override public void onActivityPaused(Activity activity) {}
+            @Override public void onActivityStopped(Activity activity) {}
+            @Override public void onActivitySaveInstanceState(Activity activity, Bundle state) {}
+            @Override public void onActivityDestroyed(Activity activity) {}
         }
     }
 
@@ -334,7 +589,12 @@ public final class KoboWeReadOpt {
                     br = new BufferedReader(new FileReader("/proc/self/task/" + s + "/comm"));
                     String comm = br.readLine();
                     if (comm == null) continue;
-                    if (comm.startsWith("WRCommonPool") || comm.startsWith("WRNetworkPool") ||
+                    if (comm.startsWith("autoflush") || comm.startsWith("BuglyThread") ||
+                        comm.startsWith("WRTimeReport")) {
+                        // Noisy background log/telemetry writers stay pinned at nice 19
+                        // on both the boost and restore passes; never raise them back.
+                        Process.setThreadPriority(tid, 19);
+                    } else if (comm.startsWith("WRCommonPool") || comm.startsWith("WRNetworkPool") ||
                         comm.startsWith("MPool") || comm.startsWith("OkHttp")) {
                         Process.setThreadPriority(tid, poolNice);
                     } else if (comm.startsWith("RxComputation") || comm.startsWith("RxIoScheduler")) {

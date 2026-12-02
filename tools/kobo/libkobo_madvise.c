@@ -491,7 +491,18 @@ static void tune_weread_threads(void)
             continue;
         unsigned int tid = (unsigned int)parse_uint(ent->d_name);
         if (tid == 0) continue;
-        if (str_starts(comm, "WRNetworkPool")) {
+        if (str_starts(comm, "autoflush") || str_starts(comm, "BuglyThread") ||
+            str_starts(comm, "WRTimeReport")) {
+            /* Write-attribution tracing: autoflush caused 100% of pre-frame I/O
+               overlaps during page turns; BuglyThread wrote 554 bugly_db_ rows and
+               WRTimeReport syncs KV report logs. Keep them at the lowest priority
+               so they never compete with UI/TypeSetting on the single core. */
+            setpriority(PRIO_PROCESS, tid, 19);
+        } else if (str_starts(comm, "Profile Saver")) {
+            /* ART Profile Saver fsyncs primary.prof for up to 1.4s; demote below
+               UI and reader work without starving it completely. */
+            setpriority(PRIO_PROCESS, tid, 15);
+        } else if (str_starts(comm, "WRNetworkPool")) {
             /* Keep WRNetworkPool at nice 10 (background sync yields to UI). */
             setpriority(PRIO_PROCESS, tid, 10);
         } else if (str_starts(comm, "WRCommonPool")) {

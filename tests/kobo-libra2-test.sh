@@ -429,5 +429,29 @@ else
     fail "bat_detail_tick or st_detail wiring missing"
 fi
 
+# 13. WeRead dynamic active-font discovery and background I/O thread demotion
+if grep -q 'kobo-active-font.txt' "$TOP/tools/kobo/weread-opt/KoboWeReadOpt.java" \
+    && grep -q '/proc/self/maps' "$TOP/tools/kobo/weread-opt/KoboWeReadOpt.java" \
+    && grep -q 'resolveFontFile' "$TOP/tools/kobo/weread-opt/KoboWeReadOpt.java" \
+    && grep -q 'WINDOW_MS = 15000L' "$TOP/tools/kobo/weread-opt/KoboWeReadOpt.java" \
+    && grep -q 'BG_WINDOW_MS = 45000L' "$TOP/tools/kobo/weread-opt/KoboWeReadOpt.java" \
+    && grep -q 'FULL_CHUNK = 256 \* 1024' "$TOP/tools/kobo/weread-opt/KoboWeReadOpt.java" \
+    && grep -q 'BG_CHUNK = 128 \* 1024' "$TOP/tools/kobo/weread-opt/KoboWeReadOpt.java"; then
+    ok "WeRead dynamic active-font tracking + 45s background warming wired"
+else
+    fail "missing dynamic active-font tracking or background warming"
+fi
+if awk '/^static void tune_weread_threads\(void\)/,/^}/' "$TOP/tools/kobo/libkobo_madvise.c" > "$T/tune-weread-threads.c" \
+    && grep -q 'autoflush' "$T/tune-weread-threads.c" \
+    && grep -q 'BuglyThread' "$T/tune-weread-threads.c" \
+    && grep -q 'WRTimeReport' "$T/tune-weread-threads.c" \
+    && grep -q 'Profile Saver' "$T/tune-weread-threads.c" \
+    && grep -q 'setpriority(PRIO_PROCESS, tid, 19)' "$T/tune-weread-threads.c" \
+    && grep -q 'setpriority(PRIO_PROCESS, tid, 15)' "$T/tune-weread-threads.c"; then
+    ok "WeRead autoflush/BuglyThread/WRTimeReport (nice 19) + Profile Saver (nice 15) demoted"
+else
+    fail "missing background I/O thread demotion in tune_weread_threads"
+fi
+
 [ "$FAIL" -eq 0 ] || exit 1
 echo "ALL KOBO LIBRA 2 STATIC CHECKS PASSED"
