@@ -1,4 +1,4 @@
-/* host stand-in for the parts of <hardware/hwcomposer.h> (HWC 1.1) hwc_kindle.c uses (tests/hwc-test.sh) */
+/* host stand-in for the parts of <hardware/hwcomposer.h> (HWC 1.1 / 1.2) hwc_kindle.c uses (tests/hwc-test.sh) */
 #pragma once
 #include <stddef.h>
 #include "hardware.h"
@@ -6,6 +6,7 @@
 #define HWC_HARDWARE_COMPOSER "composer"
 #define HWC_MODULE_API_VERSION_0_1 0x0001
 #define HWC_DEVICE_API_VERSION_1_1 0x01010000
+#define HWC_DEVICE_API_VERSION_1_2 0x01020000
 enum { HWC_FRAMEBUFFER = 0, HWC_OVERLAY = 1, HWC_BACKGROUND = 2, HWC_FRAMEBUFFER_TARGET = 3, HWC_SIDEBAND = 4, HWC_CURSOR_OVERLAY = 5 };
 enum { HWC_SKIP_LAYER = 1 };
 enum { HWC_BLENDING_NONE = 0x0100, HWC_BLENDING_PREMULT = 0x0105, HWC_BLENDING_COVERAGE = 0x0405 };

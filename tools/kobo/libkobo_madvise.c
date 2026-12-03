@@ -85,6 +85,7 @@ struct kobo_madv_req {
 
 static void maybe_init_weread_opt(void);
 static int is_weread_proc(void);
+static int is_weread_seg_proc(void);
 
 static int madv_nosys;
 static int madv_fd = -1;
@@ -761,7 +762,7 @@ static void *weread_seg_opt_thread(void *unused)
     int (*say)(int, const char *, const char *, ...) =
         log ? (int (*)(int, const char *, const char *, ...))dlsym(log, "__android_log_print") : NULL;
 
-    /* Apply WeRead-only ART Heap (4m-8m, 0.75) + non-concurrent MS GC to :seg */
+    /* Apply the tight :seg ART heap (6m-12m, 0.72) + non-concurrent MS GC */
     configure_weread_art_heap("seg", say);
 
     int (*get_vms)(JavaVMPtr *, int, int *) =
@@ -1393,24 +1394,26 @@ int fdatasync(int fd)
     return (int)syscall(148L, fd);
 }
 
-/* Per-process ART property overrides (matching Koboweread jit-config.c):
-   WeRead (com.tencent.weread.eink & :seg) gets MS collector, 4m-8m free heap, 0.75 utilization,
-   96m memory class (for Glide cover bitmap cache), and JIT hot-method profiling;
-   other app processes keep standard Android CMS defaults and 64m memory class. */
+/* Per-process ART property overrides (matching Koboweread jit-config.c).
+   Main (com.tencent.weread.eink) keeps the verified 96m/10m-20m/0.62 profile with
+   8M JIT; the :seg worker gets a tighter 64m/6m-12m/0.72 profile and 2M JIT so a
+   chapter-segmentation spike cannot push its RSS over the 512 MB device's limit.
+   Other app processes keep standard Android CMS defaults and 64m memory class. */
 int __system_property_get(const char *name, char *value)
 {
     const char *setting = NULL;
     if (name && value) {
         if (is_weread_proc()) {
+            int seg = is_weread_seg_proc();
             if (str_eq(name, "dalvik.vm.gctype")) setting = "CMS";
-            else if (str_eq(name, "dalvik.vm.heapminfree")) setting = "10m";
-            else if (str_eq(name, "dalvik.vm.heapmaxfree")) setting = "20m";
-            else if (str_eq(name, "dalvik.vm.heaptargetutilization")) setting = "0.62";
-            else if (str_eq(name, "dalvik.vm.heapgrowthlimit")) setting = "96m";
+            else if (str_eq(name, "dalvik.vm.heapminfree")) setting = seg ? "6m" : "10m";
+            else if (str_eq(name, "dalvik.vm.heapmaxfree")) setting = seg ? "12m" : "20m";
+            else if (str_eq(name, "dalvik.vm.heaptargetutilization")) setting = seg ? "0.72" : "0.62";
+            else if (str_eq(name, "dalvik.vm.heapgrowthlimit")) setting = seg ? "64m" : "96m";
             else if (str_eq(name, "dalvik.vm.usejit")) setting = "true";
             else if (str_eq(name, "dalvik.vm.usejitprofiles")) setting = "true";
-            else if (str_eq(name, "dalvik.vm.jitinitialsize")) setting = "256K";
-            else if (str_eq(name, "dalvik.vm.jitmaxsize")) setting = "8M";
+            else if (str_eq(name, "dalvik.vm.jitinitialsize")) setting = seg ? "128K" : "256K";
+            else if (str_eq(name, "dalvik.vm.jitmaxsize")) setting = seg ? "2M" : "8M";
         } else if (getuid() >= 10000) {
             if (str_eq(name, "dalvik.vm.heapgrowthlimit")) setting = "64m";
         }
@@ -1440,22 +1443,29 @@ static void configure_weread_art_heap(const char *proc, int (*say)(int, const ch
     if (!rt_sym || !*rt_sym) return;
     uint32_t *heap = *(uint32_t **)(*rt_sym + 0xc8u);
     if (!heap) return;
-    if (heap[0xec / 4] == (192u << 20) && heap[0xf0 / 4] == (96u << 20) &&
+    if (heap[0xec / 4] == (192u << 20) &&
+        (heap[0xf0 / 4] == (96u << 20) || heap[0xf0 / 4] == (64u << 20) ||
+         heap[0xf0 / 4] == (128u << 20)) &&
         (heap[0x58 / 4] == 1u || heap[0x58 / 4] == 2u) &&
         (heap[0x5c / 4] == 1u || heap[0x5c / 4] == 2u) &&
         heap[0x2d8 / 4] >= (512u << 10) && heap[0x2d8 / 4] <= (32u << 20)) {
         /* Keep Concurrent Mark-Sweep (CMS) active on Kobo Libra 2 single-core Cortex-A9!
-           Main process (~18-32 MB live) gets a 10m-20m / 0.62 free window (still guarded by
-           MemoryTrim when MemAvailable < 150 MB and hard 96 MB growth cap) so neither initial
-           chapter layout (~18 MB live) nor continuous reading (~30 MB live) hits 0%-free sticky
-           GC storms. :seg (~4 MB live) stays tight at 4m-8m / 0.75. */
+           Main (~18-32 MB live) gets a 10m-20m / 0.62 free window (hard 96 MB growth cap) so
+           neither initial chapter layout nor continuous reading hits 0%-free sticky GC storms.
+           :seg (~4 MB live, IK dictionary spikes) gets 6m-12m / 0.72, a hard 64 MB growth cap
+           and a 2M JIT code cache (was 8M): enough headroom for one chapter, no room for the
+           heap to balloon into LMK before SegDictRelease/MemoryTrim can return it. */
         int is_main = proc && str_eq(proc, "main");
-        heap[0x2d8 / 4] = (is_main ? 10u : 4u) << 20;
-        heap[0x2dc / 4] = (is_main ? 20u : 8u) << 20;
-        float util = is_main ? 0.62f : 0.75f;
+        uint32_t minfree = (is_main ? 10u : 6u) << 20;
+        uint32_t maxfree = (is_main ? 20u : 12u) << 20;
+        float util = is_main ? 0.62f : 0.72f;
+        heap[0x2d8 / 4] = minfree;
+        heap[0x2dc / 4] = maxfree;
         if (set_util) set_util(heap, util);
-        if (say) say(4, "KoboWeRead", "ART_HEAP proc=%s gctype=CMS minfree=%um maxfree=%um util=%.2f growth=96m",
-                     proc ? proc : "?", is_main ? 10u : 4u, is_main ? 20u : 8u, (double)util);
+        /* Only cap a :seg heap that Zygote forked above 64m; never raise a lower one. */
+        if (!is_main && heap[0xf0 / 4] > (64u << 20)) heap[0xf0 / 4] = 64u << 20;
+        if (say) say(4, "KoboWeRead", "ART_HEAP proc=%s gctype=CMS minfree=%um maxfree=%um util=%.2f growth=%um",
+                     proc ? proc : "?", minfree >> 20, maxfree >> 20, (double)util, heap[0xf0 / 4] >> 20);
     } else if (say) {
         say(4, "KoboWeRead", "ART_HEAP proc=%s skipped cap=%u growth=%u fg=%u",
             proc, heap[0xec / 4], heap[0xf0 / 4], heap[0x5c / 4]);
@@ -1498,7 +1508,7 @@ static void *weread_opt_thread(void *unused)
     int (*say)(int, const char *, const char *, ...) =
         log ? (int (*)(int, const char *, const char *, ...))dlsym(log, "__android_log_print") : NULL;
 
-    /* 0. Apply WeRead-only ART Heap (4m-12m, 0.75) keeping concurrent CMS GC */
+    /* 0. Apply the main-process WeRead ART heap (10m-20m, 0.62, 96m cap) keeping concurrent CMS GC */
     configure_weread_art_heap("main", say);
 
     /* 1. Install NEON Skia blitters (byte-for-byte self-verified) + 16 MB Skia glyph cache */
@@ -1576,6 +1586,8 @@ static void *weread_opt_thread(void *unused)
 static volatile int init_pid = 0;
 static int weread_pid;
 static int weread_flag;
+static int seg_pid;
+static int seg_flag;
 
 static int is_weread_proc(void)
 {
@@ -1592,6 +1604,28 @@ static int is_weread_proc(void)
     int match = str_eq(cmd, "com.tencent.weread.eink") || str_starts(cmd, "com.tencent.weread.eink:");
     __atomic_store_n(&weread_flag, match, __ATOMIC_RELAXED);
     __atomic_store_n(&weread_pid, pid, __ATOMIC_RELEASE);
+    return match;
+}
+
+/* WeRead's segment worker process (com.tencent.weread.eink:seg). Cached per pid
+   like is_weread_proc(); the main process's cmdline is never ":seg". */
+static int is_weread_seg_proc(void)
+{
+    int pid = getpid();
+    if (__builtin_expect(__atomic_load_n(&seg_pid, __ATOMIC_ACQUIRE) == pid, 1))
+        return __atomic_load_n(&seg_flag, __ATOMIC_RELAXED);
+    /* Do not cache before Zygote's setArgV0(): an early "zygote" / unreadable
+       cmdline must stay uncached so the real process name is seen later. */
+    if (getuid() < 10000)
+        return 0;
+    char cmd[64];
+    if (read_small_file("/proc/self/cmdline", cmd, sizeof(cmd)) <= 0)
+        return 0;
+    if (str_starts(cmd, "zygote") || str_starts(cmd, "<pre-initialized>"))
+        return 0;
+    int match = str_eq(cmd, "com.tencent.weread.eink:seg");
+    __atomic_store_n(&seg_flag, match, __ATOMIC_RELAXED);
+    __atomic_store_n(&seg_pid, pid, __ATOMIC_RELEASE);
     return match;
 }
 

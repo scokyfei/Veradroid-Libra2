@@ -67,7 +67,9 @@ if [ -n "${BIONIC_LIBC:-}" ] && [ -f "$BIONIC_LIBC" ]; then
         rm -f "$OUT/.audio_kobo.o"
     fi
     BIONIC_LIBLOG=${BIONIC_LIBLOG:-$(dirname "$BIONIC_LIBC")/liblog.so}
-    HWC_HDR=${HWC_HDR:-}
+    # AOSP_HDR alone is enough: the canonical hardware/hwcomposer.h lives there
+    # (never point this at tests/hwc/include, whose stand-in is host-only).
+    HWC_HDR=${HWC_HDR:-${AOSP_HDR:-}}
     if [ -n "${AOSP_HDR:-}" ] && [ -f "$AOSP_HDR/hardware/hardware.h" ] && \
        [ -n "$HWC_HDR" ] && [ -f "$HWC_HDR/hardware/hwcomposer.h" ] && \
        [ -f "$BIONIC_LIBLOG" ]; then

@@ -175,8 +175,8 @@ check_heap_profile() (
         grep -Fxq "dalvik.vm.gctype=$DALVIK_GCTYPE" "$R/system/build.prop" &&
         [ "$SQUEEZE_MB" -eq 0 ] &&
         [ "$WEREAD_GCTYPE" = CMS ] &&
-        grep -Fq "\"dalvik.vm.heapminfree\")) setting = \"$WEREAD_HEAP_MINFREE\";" "$TOP/tools/kobo/libkobo_madvise.c" &&
-        grep -Fq "\"dalvik.vm.heapmaxfree\")) setting = \"$WEREAD_HEAP_MAXFREE\";" "$TOP/tools/kobo/libkobo_madvise.c" &&
+        grep -Fq "\"dalvik.vm.heapminfree\")) setting = seg ? \"6m\" : \"$WEREAD_HEAP_MINFREE\";" "$TOP/tools/kobo/libkobo_madvise.c" &&
+        grep -Fq "\"dalvik.vm.heapmaxfree\")) setting = seg ? \"12m\" : \"$WEREAD_HEAP_MAXFREE\";" "$TOP/tools/kobo/libkobo_madvise.c" &&
         grep -q 'configure_weread_art_heap' "$TOP/tools/kobo/libkobo_madvise.c" &&
         grep -q 'PAGE_QUIET_MS' "$TOP/tools/kobo/weread-opt/KoboWeReadOpt.java"
 )
@@ -1288,6 +1288,121 @@ if grep -qF 'applyPoolNice(6, 12, 14)' "$T/p0-openboost.java" \
     ok "P0-2 OpenBoost: restore/boost match native policy (glide 14/16, pools 12/16, WRCommonPool 6/12)"
 else
     fail "P0-2 OpenBoost pool priorities not aligned with native tune_weread_threads"
+fi
+
+# 19. P1-1 / P1-2 / P2-1 regression: :seg ART/JIT cap, HWC 1.2 planeAlpha + reject counters,
+#     and the NetlinkListener log silence.
+P11_MADV=$TOP/tools/kobo/libkobo_madvise.c
+P11_JAVA=$TOP/tools/kobo/weread-opt/KoboWeReadOpt.java
+P12_HWC=$TOP/android/hwcomposer/hwc_kindle.c
+P12_DEPLOY=$TOP/tools/kobo/deploy-kobo.sh
+P12_BUILD=$TOP/tools/kobo/build-kobo-bin.sh
+
+p11_ok=1
+grep -q '^static int is_weread_seg_proc(void)' "$P11_MADV" || p11_ok=0
+for needle in \
+    '"dalvik.vm.heapminfree")) setting = seg ? "6m" : "10m";' \
+    '"dalvik.vm.heapmaxfree")) setting = seg ? "12m" : "20m";' \
+    '"dalvik.vm.heaptargetutilization")) setting = seg ? "0.72" : "0.62";' \
+    '"dalvik.vm.heapgrowthlimit")) setting = seg ? "64m" : "96m";' \
+    '"dalvik.vm.jitinitialsize")) setting = seg ? "128K" : "256K";' \
+    '"dalvik.vm.jitmaxsize")) setting = seg ? "2M" : "8M";' \
+    'heap[0xec / 4] == (192u << 20)' \
+    'heap[0xf0 / 4] == (64u << 20)' \
+    'heap[0xf0 / 4] == (128u << 20)' \
+    'heap[0x2d8 / 4] = minfree;' \
+    'heap[0x2dc / 4] = maxfree;' \
+    'float util = is_main ? 0.62f : 0.72f;' \
+    'if (!is_main && heap[0xf0 / 4] > (64u << 20)) heap[0xf0 / 4] = 64u << 20;' \
+    'growth=%um' \
+    'str_starts(comm, "Binder:")'; do
+    grep -Fq "$needle" "$P11_MADV" || p11_ok=0
+done
+if [ "$p11_ok" -eq 1 ]; then
+    ok "P1-1 native: :seg 64m growth / 6m-12m / 0.72 / 2M JIT, main profile untouched, Binder/GC guard kept"
+else
+    fail "P1-1 native: :seg ART property/heap override or thread guard regressed"
+fi
+
+if grep -Fq 'IDLE_CHECKS_NEEDED = 2' "$P11_JAVA" \
+    && grep -Fq 'idleChecks >= IDLE_CHECKS_NEEDED && !recentlyTouched(5000)' "$P11_JAVA" \
+    && grep -Fq 'return s == null && !segBusy;' "$P11_JAVA" \
+    && grep -Fq 'SEG_HEAP_BELOW_KB = 90 * 1024' "$P11_JAVA" \
+    && grep -Fq 'SEG_RSS_HIGH_KB = 90 * 1024' "$P11_JAVA" \
+    && grep -Fq 'avail < SEG_HEAP_BELOW_KB' "$P11_JAVA" \
+    && grep -Fq 'readSelfRssKb() > SEG_RSS_HIGH_KB && !recentlyTouched(10000)' "$P11_JAVA" \
+    && grep -Fq 'emergency || !SegDictRelease.isBusy()' "$P11_JAVA"; then
+    ok "P1-1 Java: SegDictRelease 2-check/5s idle release (s==null guard) + :seg 90 MiB routine/RSS reclaim"
+else
+    fail "P1-1 Java: SegDictRelease idle window, null safety or :seg MemoryTrim thresholds regressed"
+fi
+
+if grep -q 'private static int readMemAvailableKb()' "$HOME_JAVA" \
+    && grep -Fq 'availKb > 0 && availKb < 92160' "$HOME_JAVA" \
+    && grep -Fq 'usedKb >= 4096' "$HOME_JAVA" \
+    && grep -q 'private static int readMemAvailableKb()' "$IME_JAVA" \
+    && grep -Fq 'level >= TRIM_MEMORY_RUNNING_CRITICAL || (availKb > 0 && availKb < 112640)' "$IME_JAVA" \
+    && grep -Fq 'usedKb >= 6144' "$IME_JAVA" \
+    && grep -q 'scheduleTrimHeap(level)' "$IME_JAVA"; then
+    ok "P1-1 VeraHome/VeraIME: explicit GC gated on MemAvailable (90/110 MiB) and own heap (4/6 MiB)"
+else
+    fail "P1-1 VeraHome/VeraIME memory-pressure GC gating missing"
+fi
+
+p12_ok=1
+for needle in \
+    'HWC_DEVICE_API_VERSION_1_2' \
+    '#define KFB_API11' \
+    'n_rej_skip, n_rej_scale, n_rej_xform, n_rej_blend' \
+    'n_rej_alpha, n_rej_fmt, n_rej_handle, n_rej_layers, n_rej_crop' \
+    ', rej(skip=%lu scale=%lu xform=%lu blend=%lu alpha=%lu fmt=%lu handle=%lu layers=%lu crop=%lu)' \
+    'HWC_BLENDING_COVERAGE' \
+    'l->planeAlpha == 255' \
+    'pa == 255' \
+    'blend_coverage_row' \
+    'blend565_pa_row'; do
+    grep -Fq "$needle" "$P12_HWC" || p12_ok=0
+done
+grep -Fq 'HWC_DEVICE_API_VERSION_1_2' "$TOP/tests/hwc/include/hardware/hwcomposer.h" || p12_ok=0
+grep -q 'planeAlpha' "$TOP/tests/hwc/run.c" || p12_ok=0
+grep -q 'COVERAGE' "$TOP/tests/hwc/run.c" || p12_ok=0
+grep -q 'rej(skip=' "$TOP/tests/hwc/run.c" || p12_ok=0
+if [ "$p12_ok" -eq 1 ]; then
+    ok "P1-2 HWC source/tests: 1.2 planeAlpha + COVERAGE + RGB565 PREMULT + rej() counters + rollback knob"
+else
+    fail "P1-2 HWC source or host unit tests missing 1.2/reject coverage"
+fi
+legacy_line=$(grep -n 'LEGACY_DIR/bin/hwcomposer.kindle.so' "$P12_DEPLOY" | head -1 | cut -d: -f1)
+bin_line=$(grep -n '\$BIN_DIR/hwcomposer.kindle.so' "$P12_DEPLOY" | tail -1 | cut -d: -f1)
+if [ -n "$legacy_line" ] && [ -n "$bin_line" ] && [ "$bin_line" -gt "$legacy_line" ] \
+    && grep -Fq 'HWC_HDR=${HWC_HDR:-${AOSP_HDR:-}}' "$P12_BUILD"; then
+    ok "P1-2 build/deploy: AOSP_HDR alone builds HWC; \$BIN_DIR module overrides the legacy fallback"
+else
+    fail "P1-2 build/deploy: HWC_HDR default or \$BIN_DIR/hwcomposer.kindle.so priority missing"
+fi
+
+if grep -Fq '_prop log.tag.NetlinkListener S' "$P0_MEM" \
+    && grep -Fq "adb_sh 'setprop log.tag.NetlinkListener S'" "$AFTER"; then
+    ok "P2-1: NetlinkListener=S written to build.prop and re-applied every boot"
+else
+    fail "P2-1: NetlinkListener log.tag silence missing from memory.sh/afterboot.sh"
+fi
+check_netlink_silence() (
+    set +eu
+    . "$TOP/host/kobo/models/libra2.conf" || exit 1
+    . "$TOP/host/kobo/boot/lib/memory.sh" || exit 1
+    R="$T/netlink-rootfs"
+    mkdir -p "$R/system" || exit 1
+    : > "$R/system/build.prop" || exit 1
+    t() { :; }
+    heap_fix
+    grep -Fxq 'log.tag.NetlinkListener=S' "$R/system/build.prop" &&
+        ! grep -q '^log.tag.NetlinkListener= ' "$R/system/build.prop"
+)
+if check_netlink_silence; then
+    ok "P2-1 behavioural: heap_fix writes log.tag.NetlinkListener=S once to a clean build.prop"
+else
+    fail "P2-1 behavioural: heap_fix did not write the NetlinkListener tag"
 fi
 
 [ "$FAIL" -eq 0 ] || exit 1

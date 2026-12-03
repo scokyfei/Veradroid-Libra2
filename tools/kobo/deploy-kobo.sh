@@ -59,6 +59,10 @@ if [ -n "$LEGACY_DIR" ] && [ -d "$LEGACY_DIR" ]; then
     [ -f "$LEGACY_DIR/fonts/LXGWWenKai-Regular.ttf" ] && cp "$LEGACY_DIR/fonts/LXGWWenKai-Regular.ttf" "$STAGE/fonts/"
 fi
 
+# A module rebuilt for this host carries the current HWC 1.2 planeAlpha path;
+# it must win over the legacy payload copied above.
+[ -f "$BIN_DIR/hwcomposer.kindle.so" ] && cp "$BIN_DIR/hwcomposer.kindle.so" "$STAGE/bin/hwcomposer.kindle.so"
+
 if [ -n "$KMOD_DIR" ] && [ -d "$KMOD_DIR" ]; then
     echo "[3/4] Staging Kobo 4.1.15 kernel modules ..."
     for kver in 4.1.15-00868-g58a2758be07 4.1.15-00838-g349fbf5767c; do

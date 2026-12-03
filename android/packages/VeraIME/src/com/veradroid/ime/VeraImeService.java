@@ -363,13 +363,42 @@ public class VeraImeService extends InputMethodService {
         user = null;
         engineLoadAttempted = false;
         Log.i(TAG, "trimmed pinyin engine (level=" + level + ")");
-        scheduleTrimHeap();
+        scheduleTrimHeap(level);
+    }
+
+    /** MemAvailable in kB from /proc/meminfo, 0 when unreadable (lightweight: trim must not allocate readers). */
+    private static int readMemAvailableKb() {
+        byte[] b = new byte[2048];
+        int n;
+        try (FileInputStream in = new FileInputStream("/proc/meminfo")) {
+            n = in.read(b);
+        } catch (Throwable ignored) {
+            return 0;
+        }
+        final String key = "MemAvailable:";
+        outer:
+        for (int i = 0; i + key.length() < n; i++) {
+            for (int k = 0; k < key.length(); k++)
+                if (b[i + k] != key.charAt(k)) continue outer;
+            int v = 0, j = i + key.length();
+            while (j < n && b[j] == ' ') j++;
+            while (j < n && b[j] >= '0' && b[j] <= '9') v = v * 10 + (b[j++] - '0');
+            return v;
+        }
+        return 0;
     }
 
     /** The pinyin engine is gone; return its now-empty heap pages to the kernel once the keyboard is hidden. */
-    private void scheduleTrimHeap() {
+    private void scheduleTrimHeap(int level) {
         long now = SystemClock.uptimeMillis();
         if (now - lastTrimHeapMs < 30000L) return;
+        int availKb = readMemAvailableKb();
+        Runtime rt = Runtime.getRuntime();
+        long usedKb = (rt.totalMemory() - rt.freeMemory()) >> 10;
+        /* Routine UI_HIDDEN with >= 110 MiB available and a < 6 MiB IME heap has nothing worth
+           reclaiming; skip the blocking GC on the single Cortex-A9. CRITICAL pressure always runs. */
+        if (!(level >= TRIM_MEMORY_RUNNING_CRITICAL || (availKb > 0 && availKb < 112640)
+                || usedKb >= 6144)) return;
         lastTrimHeapMs = now;
         Thread t = new Thread(new Runnable() {
             @Override public void run() {

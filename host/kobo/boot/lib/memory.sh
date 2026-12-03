@@ -39,6 +39,10 @@ heap_fix() {
     _prop dalvik.vm.dex2oat-threads "${DEX2OAT_THREADS:-1}"
     _prop dalvik.vm.image-dex2oat-threads "${DEX2OAT_THREADS:-1}"
     _prop ro.logd.size "${LOGD_SIZE:-64K}"
+    # netd/vold retry a netlink socket that returns EIO on this 4.1.15 kernel and flood
+    # the log every few seconds. SILENT (S) drops the tag before logd writes it; this was
+    # verified live on Libra 2 not to affect healthd, Wi-Fi or USB.
+    _prop log.tag.NetlinkListener S
     if [ -n "${DALVIK_GCTYPE:-}" ]; then
         _prop dalvik.vm.gctype "$DALVIK_GCTYPE"
     else

@@ -40,6 +40,7 @@ import android.widget.TextView;
 import android.view.inputmethod.InputMethodManager;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.text.Collator;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -70,12 +71,41 @@ public class HomeActivity extends Activity {
 
     private final Handler handler = new Handler();
     private static volatile long lastTrimHeapMs;
+
+    /** MemAvailable in kB from /proc/meminfo, 0 when unreadable (no BufferedReader/Scanner on a trim path). */
+    private static int readMemAvailableKb() {
+        byte[] b = new byte[2048];
+        int n;
+        try (FileInputStream in = new FileInputStream("/proc/meminfo")) {
+            n = in.read(b);
+        } catch (Throwable ignored) {
+            return 0;
+        }
+        final String key = "MemAvailable:";
+        outer:
+        for (int i = 0; i + key.length() < n; i++) {
+            for (int k = 0; k < key.length(); k++)
+                if (b[i + k] != key.charAt(k)) continue outer;
+            int v = 0, j = i + key.length();
+            while (j < n && b[j] == ' ') j++;
+            while (j < n && b[j] >= '0' && b[j] <= '9') v = v * 10 + (b[j++] - '0');
+            return v;
+        }
+        return 0;
+    }
+
     /** 重清理后桌面已在后台：先丢引用，再把空出来的堆页还给内核。 */
     private final Runnable trimHeapLater = new Runnable() {
         @Override public void run() {
             if (resumed || started || isDestroyed() || standalone) return;
             long now = SystemClock.uptimeMillis();
             if (now - lastTrimHeapMs < 30000L) return;
+            int availKb = readMemAvailableKb();
+            Runtime rt = Runtime.getRuntime();
+            long usedKb = (rt.totalMemory() - rt.freeMemory()) >> 10;
+            /* MemAvailable >= 90 MiB and Home's own heap < 4 MiB: nothing to return, and a
+               blocking GC would only stall the single Cortex-A9. Pressure always wins. */
+            if (!((availKb > 0 && availKb < 92160) || usedKb >= 4096)) return;
             lastTrimHeapMs = now;
             Thread t = new Thread(new Runnable() {
                 @Override public void run() {

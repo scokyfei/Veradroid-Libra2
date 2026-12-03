@@ -1289,6 +1289,7 @@ public final class KoboWeReadOpt {
     /* ---------------------------------------------------------------------- */
     private static final class SegDictRelease implements Runnable {
         private static final String SERVICE = "com.tencent.weread.reader.segment.aidl.SegmentService";
+        private static final int IDLE_CHECKS_NEEDED = 2;      /* 2 x 5 s idle checks after SegmentService unbinds */
         private enum DictionaryState { MISSING, BUSY, IDLE, RELEASED }
         private static volatile boolean segBusy;
         private final Application app;
@@ -1378,13 +1379,13 @@ public final class KoboWeReadOpt {
                         singleton = findField(Class.forName("moai.ik.dic.Dictionary", false, cl), "singleton");
                         Log.i(TAG, "SEG_DICT field_found");
                     }
-                    DictionaryState state = checkDictionary(idleChecks >= 5 && !recentlyTouched(6000));
+                    DictionaryState state = checkDictionary(idleChecks >= IDLE_CHECKS_NEEDED && !recentlyTouched(5000));
                     boolean loaded = state == DictionaryState.BUSY || state == DictionaryState.IDLE;
                     if (loaded && !wasLoaded) {
                         Log.i(TAG, "SEG_DICT loaded heap_kb=" + heapKb() + " rss_kb=" + readSelfRssKb());
                     }
                     wasLoaded = loaded;
-                    idleChecks = state == DictionaryState.IDLE ? Math.min(idleChecks + 1, 5) : 0;
+                    idleChecks = state == DictionaryState.IDLE ? Math.min(idleChecks + 1, IDLE_CHECKS_NEEDED) : 0;
                     if (state != DictionaryState.RELEASED) continue;
                     long before = heapKb();
                     int rss = readSelfRssKb();
@@ -2033,6 +2034,11 @@ public final class KoboWeReadOpt {
         private static final int APP_BELOW_KB = 75 * 1024;
         private static final int MAIN_RSS_HIGH_KB = 195 * 1024;
         private static final int MAIN_RSS_AVAIL_MAX_KB = 175 * 1024;
+        /* :seg is a ~4 MB process whose IK dictionary and chapter buffers spike transiently.
+           Do not churn GC while it is healthy: only trim under real pressure, or reclaim
+           post-spike RSS after a quiet window (SegDictRelease.isBusy() keeps the dictionary safe). */
+        private static final int SEG_HEAP_BELOW_KB = 90 * 1024;
+        private static final int SEG_RSS_HIGH_KB = 90 * 1024;
         private static final int BOOK_CLOSE_RSS_KB = 155 * 1024;
         private static final long BOOK_CLOSE_DELAY_MS = 5000;
         private static final long BOOK_CLOSE_QUIET_MS = 3000;
@@ -2177,9 +2183,15 @@ public final class KoboWeReadOpt {
                     int avail = readMemAvailableKb();
                     now = SystemClock.uptimeMillis();
                     boolean emergency = avail > 0 && avail < HEAP_EMERGENCY_KB;
-                    if (((avail > 0 && avail < HEAP_BELOW_KB) || (mainProc && avail > 0
-                            && avail < MAIN_RSS_AVAIL_MAX_KB && readSelfRssKb() > MAIN_RSS_HIGH_KB))
-                            && (mainProc || emergency || !SegDictRelease.isBusy())) {
+                    boolean over;
+                    if (mainProc) {
+                        over = (avail > 0 && avail < HEAP_BELOW_KB) || (avail > 0
+                                && avail < MAIN_RSS_AVAIL_MAX_KB && readSelfRssKb() > MAIN_RSS_HIGH_KB);
+                    } else {
+                        over = (avail > 0 && avail < SEG_HEAP_BELOW_KB) ||
+                               (readSelfRssKb() > SEG_RSS_HIGH_KB && !recentlyTouched(10000));
+                    }
+                    if (over && (mainProc || emergency || !SegDictRelease.isBusy())) {
                         trimHeap(avail, null);
                     }
                     if (mainProc && avail > 0 && avail < APP_BELOW_KB && now - lastApp >= APP_EVERY_MS
