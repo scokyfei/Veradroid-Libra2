@@ -571,6 +571,17 @@ container_start() {
                 && t "container: installed Kobo VeraHome.apk (cleared stale odex)"
         fi
     fi
+    # Install Kobo VeraIME.apk when staged in $VD/bin/VeraIME.apk
+    if [ -f "$VD/bin/VeraIME.apk" ] && [ -d "$R/system/app/VeraIME" ]; then
+        if ! cmp -s "$VD/bin/VeraIME.apk" "$R/system/app/VeraIME/VeraIME.apk"; then
+            cp "$VD/bin/VeraIME.apk" "$R/system/app/VeraIME/VeraIME.apk.new" \
+                && chmod 644 "$R/system/app/VeraIME/VeraIME.apk.new" \
+                && mv -f "$R/system/app/VeraIME/VeraIME.apk.new" "$R/system/app/VeraIME/VeraIME.apk" \
+                && rm -rf "$R/system/app/VeraIME/oat" \
+                && rm -f "$SYS/data/dalvik-cache/arm/system@app@VeraIME@VeraIME.apk@classes.dex" \
+                && t "container: installed Kobo VeraIME.apk (cleared stale odex)"
+        fi
+    fi
     # Install Wi-Fi-transport-enabled ethernet-service.jar so apps (WeRead offline book
     # download, etc.) see TYPE_WIFI + TRANSPORT_WIFI on shared hostnet wlan0
     if [ -f "$VD/bin/ethernet-service-wifi.jar" ] && [ -d "$R/system/framework" ]; then

@@ -50,6 +50,7 @@ done
 [ -f "$BIN_DIR/kobo-weread-opt.jar" ] && cp "$BIN_DIR/kobo-weread-opt.jar" "$STAGE/bin/kobo-weread-opt.jar"
 [ -f "$BIN_DIR/ethernet-service-wifi.jar" ] && cp "$BIN_DIR/ethernet-service-wifi.jar" "$STAGE/bin/ethernet-service-wifi.jar"
 [ -f "$BIN_DIR/VeraHome.apk" ] && cp "$BIN_DIR/VeraHome.apk" "$STAGE/bin/VeraHome.apk"
+[ -f "$BIN_DIR/VeraIME.apk" ] && cp "$BIN_DIR/VeraIME.apk" "$STAGE/bin/VeraIME.apk"
 
 if [ -n "$LEGACY_DIR" ] && [ -d "$LEGACY_DIR" ]; then
     [ -f "$LEGACY_DIR/bin/hwcomposer.kindle.so" ] && cp "$LEGACY_DIR/bin/hwcomposer.kindle.so" "$STAGE/bin/"

@@ -880,6 +880,19 @@ b3_need "$I/PinyinDict.java" 'fromTsv' 'PinyinDict.fromTsv lost'
 b3_file "$TOP/tools/kobo/build-veraime.sh"
 sh -n "$TOP/tools/kobo/build-veraime.sh" || fail "Batch 3: tools/kobo/build-veraime.sh syntax"
 
+# -- 3B-2 VeraIME.apk wired into container boot sync, deploy staging and release audit
+wired() { grep -qF -- "$2" "$1" || fail "Batch 3: $3 (missing in ${1#$TOP/})"; }
+VC=$TOP/host/kobo/boot/lib/container.sh
+VB=$TOP/tools/kobo/build-release.sh
+wired "$VC" '[ -f "$VD/bin/VeraIME.apk" ] && [ -d "$R/system/app/VeraIME" ]' 'container.sh VeraIME.apk install guard'
+wired "$VC" 'rm -rf "$R/system/app/VeraIME/oat"' 'container.sh VeraIME stale oat cleanup'
+wired "$VC" 'rm -f "$SYS/data/dalvik-cache/arm/system@app@VeraIME@VeraIME.apk@classes.dex"' 'container.sh VeraIME dalvik-cache cleanup'
+wired "$VC" 't "container: installed Kobo VeraIME.apk (cleared stale odex)"' 'container.sh VeraIME install log'
+wired "$TOP/tools/kobo/deploy-kobo.sh" '[ -f "$BIN_DIR/VeraIME.apk" ] && cp "$BIN_DIR/VeraIME.apk" "$STAGE/bin/VeraIME.apk"' 'deploy-kobo.sh VeraIME.apk staging'
+awk '/^REQ_BINS="$/,/^"$/' "$VB" | grep -qxF 'VeraIME.apk' || fail "Batch 3: build-release.sh REQ_BINS missing VeraIME.apk"
+wired "$VB" 'chmod 644 "$vd/bin/VeraHome.apk" "$vd/bin/VeraIME.apk"' 'build-release.sh chmod 644 VeraIME.apk'
+wired "$VB" "! -name 'VeraIME.apk'" 'build-release.sh extra_apks allows VeraIME.apk'
+
 # -- 3C Kobo integration
 b3_need "$J/BlocksFiles.java" 'migrateReaderPrefs' 'BlocksFiles.migrateReaderPrefs lost'
 b3_need "$J/BlocksFiles.java" 'copyTree' 'BlocksFiles.copyTree lost'
