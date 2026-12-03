@@ -79,12 +79,16 @@ public final class KoboWeReadOpt {
     /* Set by libkobo_madvise.so only after the NEON_BLIT16 self-test verified
        both SkRGB16 blitters bit-for-bit. Gates 16-bit reader surfaces. */
     public static volatile boolean neonBlit16Ready;
+    /* Set by libkobo_madvise.so after the 32-bit A8 glyph blitter self-test.
+       Persisted to kobo-neon.status so diagnostics survive log rotation. */
+    public static volatile boolean neonBlitReady;
 
     public static void init(Application app, String procName) {
         if (started || app == null || procName == null) return;
         started = true;
         if ("com.tencent.weread.eink".equals(procName)) {
             Log.i(TAG, "OPT_INIT proc=main");
+            writeNeonStatusWithRetry(app);
             StartupFontLoad.install(app);
             FontMap.start(app);
             FontSizeCache.start(app);
@@ -102,6 +106,50 @@ public final class KoboWeReadOpt {
             Log.i(TAG, "OPT_INIT proc=seg");
             SegDictRelease.start(app);
             MemoryTrim.start(app, false);
+        }
+    }
+
+    /* Persistent NEON status marker: written next to the app's private files so
+       blitter state can still be verified after logcat rotates. getFilesDir()
+       can be briefly unavailable during bindApplication, so retry once on the
+       main looper after 1500 ms if the first write did not land. */
+    private static void writeNeonStatusWithRetry(final Application app) {
+        if (writeNeonStatus(app)) return;
+        Looper main = Looper.getMainLooper();
+        if (main == null) return;
+        new Handler(main).postDelayed(new Runnable() {
+            @Override public void run() {
+                writeNeonStatus(app);
+            }
+        }, 1500);
+    }
+
+    /* Returns true only when the marker was atomically replaced for this process.
+       A stale marker from a previous PID must never suppress the retry. */
+    private static boolean writeNeonStatus(Application app) {
+        try {
+            if (app.getFilesDir() == null) return false;
+            File out = new File(app.getFilesDir(), "kobo-neon.status");
+            File tmp = new File(app.getFilesDir(), "kobo-neon.status.tmp");
+            FileOutputStream fos = new FileOutputStream(tmp);
+            try {
+                String body = "pid=" + Process.myPid()
+                        + "\nNEON_BLIT=" + (neonBlitReady ? 1 : 0)
+                        + "\nNEON_BLIT16=" + (neonBlit16Ready ? 1 : 0) + "\n";
+                fos.write(body.getBytes("UTF-8"));
+                fos.flush();
+            } finally {
+                try { fos.close(); } catch (Throwable ignored) {}
+            }
+            boolean ok = tmp.renameTo(out);
+            if (!ok) {
+                out.delete();
+                ok = tmp.renameTo(out);
+            }
+            if (!ok) tmp.delete();
+            return ok;
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 
@@ -569,15 +617,16 @@ public final class KoboWeReadOpt {
     }
 
     /* ========================================================================
-     * 0b. OpenBoost — yield background pools (nice 16)
-     *     for 2.5s when ReaderFragmentActivity is created so main (-10) and
-     *     TypeSetting (-6) own the single Cortex-A9 core during initial layout.
+     * 0b. OpenBoost — yield background pools for 2.5s when
+     *     ReaderFragmentActivity is created so UI (0) and TypeSetting (1) own
+     *     the single Cortex-A9 core during initial layout. The restore pass
+     *     matches libkobo_madvise.so's steady-state policy exactly.
      * ======================================================================== */
     static final class OpenBoost implements Application.ActivityLifecycleCallbacks {
         private static final long BOOST_MS = 2500;
         private final Handler handler = new Handler(Looper.getMainLooper());
         private final Runnable restore = new Runnable() {
-            @Override public void run() { applyPoolNice(10, 0); }
+            @Override public void run() { applyPoolNice(6, 12, 14); }
         };
 
         static void start(Application app) {
@@ -585,7 +634,8 @@ public final class KoboWeReadOpt {
             Log.i(TAG, "OPEN_BOOST ready ms=" + BOOST_MS);
         }
 
-        private static void applyPoolNice(int poolNice, int rxNice) {
+        /* commonNice: WRCommonPool; poolNice: network/DB/Rx pools; glideNice: glide-*. */
+        private static void applyPoolNice(int commonNice, int poolNice, int glideNice) {
             File taskDir = new File("/proc/self/task");
             String[] tids = taskDir.list();
             if (tids == null) return;
@@ -602,11 +652,16 @@ public final class KoboWeReadOpt {
                         // Noisy background log/telemetry writers stay pinned at nice 19
                         // on both the boost and restore passes; never raise them back.
                         Process.setThreadPriority(tid, 19);
-                    } else if (comm.startsWith("WRCommonPool") || comm.startsWith("WRNetworkPool") ||
-                        comm.startsWith("MPool") || comm.startsWith("OkHttp")) {
+                    } else if (comm.startsWith("Profile Saver")) {
+                        Process.setThreadPriority(tid, 15);
+                    } else if (comm.startsWith("glide-")) {
+                        Process.setThreadPriority(tid, glideNice);
+                    } else if (comm.startsWith("WRNetworkPool") || comm.startsWith("MPool") ||
+                        comm.startsWith("OkHttp") || comm.startsWith("WRLowPriorityPo") ||
+                        comm.startsWith("RxComputation") || comm.startsWith("RxIoScheduler")) {
                         Process.setThreadPriority(tid, poolNice);
-                    } else if (comm.startsWith("RxComputation") || comm.startsWith("RxIoScheduler")) {
-                        Process.setThreadPriority(tid, rxNice);
+                    } else if (comm.startsWith("WRCommonPool")) {
+                        Process.setThreadPriority(tid, commonNice);
                     }
                 } catch (Throwable ignored) {
                 } finally {
@@ -617,7 +672,7 @@ public final class KoboWeReadOpt {
 
         @Override public void onActivityCreated(Activity a, Bundle b) {
             if (a != null && "com.tencent.weread.ReaderFragmentActivity".equals(a.getClass().getName())) {
-                applyPoolNice(16, 16);
+                applyPoolNice(12, 16, 16);
                 handler.removeCallbacks(restore);
                 handler.postDelayed(restore, BOOST_MS);
             }
@@ -1976,11 +2031,12 @@ public final class KoboWeReadOpt {
         private static final int HEAP_BELOW_KB = 125 * 1024;
         private static final int HEAP_EMERGENCY_KB = 60 * 1024;
         private static final int APP_BELOW_KB = 75 * 1024;
-        private static final int MAIN_RSS_HIGH_KB = 175 * 1024;
+        private static final int MAIN_RSS_HIGH_KB = 195 * 1024;
+        private static final int MAIN_RSS_AVAIL_MAX_KB = 175 * 1024;
         private static final int BOOK_CLOSE_RSS_KB = 155 * 1024;
         private static final long BOOK_CLOSE_DELAY_MS = 5000;
         private static final long BOOK_CLOSE_QUIET_MS = 3000;
-        private static final long TOUCH_QUIET_MS = 6000;
+        private static final long TOUCH_QUIET_MS = 15000;
         private static final int TRIM_MEMORY_RUNNING_CRITICAL = 15;
 
         private final Application app;
@@ -2121,7 +2177,8 @@ public final class KoboWeReadOpt {
                     int avail = readMemAvailableKb();
                     now = SystemClock.uptimeMillis();
                     boolean emergency = avail > 0 && avail < HEAP_EMERGENCY_KB;
-                    if (((avail > 0 && avail < HEAP_BELOW_KB) || (mainProc && readSelfRssKb() > MAIN_RSS_HIGH_KB))
+                    if (((avail > 0 && avail < HEAP_BELOW_KB) || (mainProc && avail > 0
+                            && avail < MAIN_RSS_AVAIL_MAX_KB && readSelfRssKb() > MAIN_RSS_HIGH_KB))
                             && (mainProc || emergency || !SegDictRelease.isBusy())) {
                         trimHeap(avail, null);
                     }

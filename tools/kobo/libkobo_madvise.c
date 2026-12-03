@@ -93,6 +93,9 @@ static int madv_lock;
 /* Set only after RGB_565 glyph vtables are patched and self-verified. Read by
    load_weread_opt_jar() on host builds too, so keep it outside __ARM_NEON. */
 static volatile int neon_blit16_installed = 0;
+/* Set only after the 32-bit A8 glyph blitter is patched and self-verified.
+   Published to KoboWeReadOpt.neonBlitReady so status survives log rotation. */
+static volatile int neon_blit_installed = 0;
 
 static int kobo_madvise(unsigned long cmd, struct kobo_madv_req *req)
 {
@@ -413,11 +416,12 @@ int android_getaddrinfofornetcontext(const char *hostname, const char *servname,
  *     not constantly evicted and re-rasterized on page turns.
  *  2. Defer WRWebViewPool.preInit (sets isInited=true via JNI before home
  *     activity) to avoid loading ~27 MB libwebviewchromium on startup.
- *  3. Deprioritize heavy background pools (WRCommonPool, WRNetworkPool,
- *     WRLowPriorityPo, BUGLY_ASYNC, RxIo/Computation, glide) to nice 19 and
- *     boost TypeSetting to nice -2 so page turns & typesetting never starve.
- *  4. Call VMRuntime.trimHeap() when MemAvailable < 150 MB to keep long
- *     reading sessions snappy on 512 MB RAM.
+ *  3. Keep WeRead background pools (autoflush/Bugly/WRTimeReport at 19, glide at
+ *     14, network/DB/Rx pools at 12) below WRCommonPool (6) and TypeSetting (1),
+ *     so UI (nice 0) wins page draws on the single Cortex-A9 while typesetting
+ *     still outranks every background pool during chapter jumps.
+ *  4. Call VMRuntime.trimHeap() via the Java MemoryTrim helper when memory is
+ *     tight, keeping long reading sessions snappy on 512 MB RAM.
  */
 struct kobo_dirent {
     uint64_t d_ino;
@@ -480,6 +484,14 @@ static __attribute__((unused)) int read_mem_available_kb(void)
     return 999999;
 }
 
+/* LLVM folds the short str_starts() comparisons in tune_weread_threads() into
+   immediate constants, so keep one readable copy of the live policy in .rodata:
+   `strings libkobo_madvise.so` then documents exactly which threads are demoted
+   on the device without needing the matching source tree. */
+static const char kobo_thread_policy[] __attribute__((used)) =
+    "autoflush|BuglyThread|WRTimeReport|Profile Saver|glide-|WRNetworkPool|MPool|"
+    "OkHttp|RxIoScheduler|RxComputation|WRLowPriorityPo|WRCommonPool|TypeSetting";
+
 static void tune_weread_threads(void)
 {
     void *d = opendir("/proc/self/task");
@@ -511,20 +523,28 @@ static void tune_weread_threads(void)
             /* ART Profile Saver fsyncs primary.prof for up to 1.4s; demote below
                UI and reader work without starving it completely. */
             setpriority(PRIO_PROCESS, tid, 15);
-        } else if (str_starts(comm, "WRNetworkPool")) {
-            /* Keep WRNetworkPool at nice 10 (background sync yields to UI). */
-            setpriority(PRIO_PROCESS, tid, 10);
+        } else if (str_starts(comm, "glide-")) {
+            /* Glide disk/source/active/anim workers decode and upload images.
+               Nice 14 keeps them above telemetry writers but far below UI and
+               TypeSetting so page turns are never blocked behind image work. */
+            setpriority(PRIO_PROCESS, tid, 14);
+        } else if (str_starts(comm, "WRNetworkPool") || str_starts(comm, "MPool") ||
+                   str_starts(comm, "OkHttp") || str_starts(comm, "RxIoScheduler") ||
+                   str_starts(comm, "RxComputation") || str_starts(comm, "WRLowPriorityPo")) {
+            /* Network, image and Rx schedulers share nice 12: they still make
+               progress while UI (0), TypeSetting (1) and WRCommonPool (6) win. */
+            setpriority(PRIO_PROCESS, tid, 12);
         } else if (str_starts(comm, "WRCommonPool")) {
             /* WeRead creates WRCommonPool at THREAD_PRIORITY_BACKGROUND (nice 10), yet runs
                PageCursorWindow.preFillWindow() and SQLiteConnectionPool work on it while holding
                monitors that the UI thread acquires on page turns (causing 686ms priority-inversion
-               stalls on single-core Cortex-A9). Raise to nice 2 so locks release promptly without
-               preempting UI (0) or TypeSetting (-6). */
-            setpriority(PRIO_PROCESS, tid, 2);
+               stalls on single-core Cortex-A9). Nice 6 releases those locks promptly while still
+               yielding to UI (0) and TypeSetting (1), and stays above all background pools (12-19). */
+            setpriority(PRIO_PROCESS, tid, 6);
         } else if (str_starts(comm, "TypeSetting")) {
-            /* Give chapter typesetting near-UI priority (-6) so TOC chapter jumps
-               win the single Cortex-A9 core over background pools. */
-            setpriority(PRIO_PROCESS, tid, -6);
+            /* Nice 1 keeps typesetting just below UI (0) so active page draws are never
+               preempted, while chapter jumps still get 100% CPU the moment UI sleeps. */
+            setpriority(PRIO_PROCESS, tid, 1);
         }
     }
     closedir(d);
@@ -697,17 +717,29 @@ static const char *load_weread_opt_jar(JNIEnvPtr e, jobj app, const char *proc_n
     jni_clear_exc(e);
     if (!opt_cls) return "cls_missing";
 
-    /* The Java reader RGB_565 gate is only armed after the NEON_BLIT16 self-test
-       has verified both 16-bit blitters bit-for-bit. */
-    if (__atomic_load_n(&neon_blit16_installed, __ATOMIC_ACQUIRE)) {
+    /* Publish the verified NEON blitter state before init() so Java can persist
+       kobo-neon.status for post-mortem diagnosis (logcat may already be rotated).
+       Neither Java field exists in older JARs: lookup/clear exceptions defensively. */
+    if (__atomic_load_n(&neon_blit16_installed, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&neon_blit_installed, __ATOMIC_ACQUIRE)) {
         jobj (*get_sfid)(JNIEnvPtr, jobj, const char *, const char *) =
             (jobj (*)(JNIEnvPtr, jobj, const char *, const char *))((*e)[144]);
         void (*set_sbool)(JNIEnvPtr, jobj, jobj, uint8_t) =
             (void (*)(JNIEnvPtr, jobj, jobj, uint8_t))((*e)[155]);
-        jobj f_ready = get_sfid(e, opt_cls, "neonBlit16Ready", "Z");
-        jni_clear_exc(e);
-        if (f_ready) set_sbool(e, opt_cls, f_ready, 1);
-        jni_clear_exc(e);
+        /* The Java reader RGB_565 gate is only armed after the NEON_BLIT16
+           self-test has verified both 16-bit blitters bit-for-bit. */
+        if (__atomic_load_n(&neon_blit16_installed, __ATOMIC_ACQUIRE)) {
+            jobj f_ready = get_sfid(e, opt_cls, "neonBlit16Ready", "Z");
+            jni_clear_exc(e);
+            if (f_ready) set_sbool(e, opt_cls, f_ready, 1);
+            jni_clear_exc(e);
+        }
+        if (__atomic_load_n(&neon_blit_installed, __ATOMIC_ACQUIRE)) {
+            jobj f_blit = get_sfid(e, opt_cls, "neonBlitReady", "Z");
+            jni_clear_exc(e);
+            if (f_blit) set_sbool(e, opt_cls, f_blit, 1);
+            jni_clear_exc(e);
+        }
     }
 
     jobj m_init = get_smid(e, opt_cls, "init", "(Landroid/app/Application;Ljava/lang/String;)V");
@@ -969,6 +1001,7 @@ static void install_neon_blit(void *skia, int (*say)(int, const char *, const ch
     if (ok == 1) {
         refresh_font_gamma();
         *slot = neon_blit_mask;
+        __atomic_store_n(&neon_blit_installed, 1, __ATOMIC_RELEASE);
     }
     if (say) say(4, "KoboWeRead", "NEON_BLIT %s alpha_lane=%d font_gamma=%d", ok == 1 ? "installed" : "mismatch", sk_alpha_lane, font_gamma_level);
 }
@@ -1533,7 +1566,7 @@ static void *weread_opt_thread(void *unused)
 #ifdef __ARM_NEON
         refresh_font_gamma();
 #endif
-        int step = (ticks < 20) ? 2 : (ticks < 60) ? 10 : 60;
+        int step = (ticks < 20) ? 2 : (ticks < 60) ? 10 : 30;
         usleep((unsigned int)step * 1000000u);
         ticks += step;
     }

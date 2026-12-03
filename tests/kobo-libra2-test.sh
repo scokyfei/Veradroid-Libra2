@@ -1104,5 +1104,191 @@ else
     fail "container.sh /tmp staging cleanup missing or placed before mount"
 fi
 
+# 18. P0-1/P0-2: VM/zRAM profile, pressure-aware dedup, single-core thread policy,
+#     smart MemoryTrim and persistent NEON status marker.
+P0_CONF=$TOP/host/kobo/models/libra2.conf
+P0_MEM=$TOP/host/kobo/boot/lib/memory.sh
+P0_SET=$TOP/host/kobo/boot/lib/settings.sh
+P0_WD=$TOP/host/kobo/boot/lib/watchdog.sh
+P0_JAVA=$TOP/tools/kobo/weread-opt/KoboWeReadOpt.java
+
+if grep -qx 'VM_SWAPPINESS=30' "$P0_CONF" \
+    && grep -qx 'VM_MIN_FREE_KB=16384' "$P0_CONF" \
+    && grep -qx 'VM_VFS_CACHE_PRESSURE=120' "$P0_CONF" \
+    && grep -qx 'CACHE_DEDUP_S=30' "$P0_CONF" \
+    && grep -qx 'CACHE_DEDUP_PRESSURE_S=15' "$P0_CONF" \
+    && grep -qx 'CACHE_DEDUP_FREE_KB=28672' "$P0_CONF" \
+    && grep -qx 'CACHE_DEDUP_QUIET_S=5' "$P0_CONF" \
+    && grep -qx 'ZRAM_MB=256' "$P0_CONF" \
+    && grep -qx 'SQUEEZE_MB=0' "$P0_CONF" \
+    && grep -qx 'VM_DIRTY_BG_RATIO=5' "$P0_CONF" \
+    && grep -qx 'VM_DIRTY_RATIO=8' "$P0_CONF" \
+    && grep -q 'CACHE_DEDUP_PRESSURE_S' "$P0_SET" \
+    && grep -q 'CACHE_DEDUP_FREE_KB' "$P0_SET" \
+    && grep -q 'CACHE_DEDUP_QUIET_S' "$P0_SET" \
+    && grep -q 'VM_VFS_CACHE_PRESSURE' "$P0_SET" \
+    && grep -qF 'echo 0 > /proc/sys/vm/page-cluster' "$P0_MEM"; then
+    ok "P0-1 profile: swappiness=30, min_free=16MB, vfs pressure=120, pressure-aware dedup knobs allowlisted, page-cluster=0"
+else
+    fail "P0-1 profile: libra2.conf VM/dedup values, settings allowlist or page-cluster=0 regressed"
+fi
+
+# Behavioural dedup_tick: fresh page turns defer, pressure shortens the interval,
+# and the emergency floor bypasses the quiet window. DEDUP_UPTIME/DEDUP_MEMINFO
+# keep this runnable on the macOS host.
+check_dedup_tick() (
+    set +eu
+    D=$T/dedup; W=$D/w; X=$D/x; VD=$D/vd
+    rm -rf "$D"; mkdir -p "$W" "$X" "$VD/bin" || exit 1
+    printf '#!/bin/sh\nprintf r >> "%s/runs"\n' "$D" > "$VD/bin/vdloopdio" || exit 1
+    chmod 755 "$VD/bin/vdloopdio" || exit 1
+    : > "$D/sys.img" || exit 1
+    printf '1000.00 1.00\n' > "$D/uptime" || exit 1
+    printf 'MemTotal: 495000 kB\nMemFree: 40000 kB\n' > "$D/meminfo" || exit 1
+    # macOS stat has no -c; production BusyBox does. Shim the two fields we use.
+    if ! stat -c %Y / >/dev/null 2>&1; then
+        stat() {
+            if [ "$1" = "-c" ] && [ "$2" = "%Y" ]; then command stat -f %m "$3"
+            else command stat "$@"; fi
+        }
+    fi
+    SYSTEM_IMG=$D/sys.img
+    DEDUP_MEMINFO=$D/meminfo
+    DEDUP_UPTIME=$D/uptime
+    . "$P0_MEM" || exit 1
+    memfree() { printf 'MemTotal: 495000 kB\nMemFree: %s kB\n' "$1" > "$DEDUP_MEMINFO"; }
+    uptime_set() { printf '%s.00 1.00\n' "$1" > "$DEDUP_UPTIME"; }
+    runs() { if [ -f "$D/runs" ]; then wc -c < "$D/runs" | tr -d ' '; else echo 0; fi; }
+
+    # 1. Fresh page turn + comfortable MemFree: defer without consuming the slot.
+    touch "$X/lasttouch"
+    memfree 40000; uptime_set 1000; DEDUP_LAST_T=900
+    dedup_tick
+    [ "$(runs)" = 0 ] || exit 1
+
+    # 2. Stale touch + MemFree < 28672: 15s pressure interval gates the drop.
+    touch -t 200001010000 "$X/lasttouch"
+    memfree 20000; uptime_set 1100; DEDUP_LAST_T=1090
+    dedup_tick
+    [ "$(runs)" = 0 ] || exit 1
+    uptime_set 1106; DEDUP_LAST_T=1090
+    dedup_tick
+    [ "$(runs)" = 1 ] || exit 1
+
+    # 3. Fresh touch but MemFree < 12288: emergency drops immediately.
+    touch "$X/lasttouch"
+    memfree 8000; uptime_set 1200; DEDUP_LAST_T=1180
+    dedup_tick
+    [ "$(runs)" = 2 ] || exit 1
+
+    # 4. Same 16s age without pressure keeps the 30s interval.
+    touch -t 200001010000 "$X/lasttouch"
+    memfree 100000; uptime_set 1300; DEDUP_LAST_T=1280
+    dedup_tick
+    [ "$(runs)" = 2 ] || exit 1
+
+    # 5. No lasttouch: fall back to $W/lastinput for the quiet window.
+    rm -f "$X/lasttouch"; touch "$W/lastinput"
+    memfree 40000; uptime_set 1400; DEDUP_LAST_T=1360
+    dedup_tick
+    [ "$(runs)" = 2 ] || exit 1
+    exit 0
+)
+if check_dedup_tick; then
+    ok "P0-1 dedup_tick: fresh-touch defer, 15s pressure interval, 12MB emergency bypass, lastinput fallback"
+else
+    fail "P0-1 dedup_tick quiet guard / pressure interval / emergency bypass behavior wrong"
+fi
+
+if awk '
+    /if \[ \$\(\(_wt % 2\)\) -eq 0 \]; then$/ { inblk = 1; next }
+    inblk && /^            fi$/ { inblk = 0; next }
+    inblk && /dedup_tick/ { inside = 1 }
+    inblk && /compile_watch/ { cw = 1 }
+    inblk && /appslim_tick/ { at = 1 }
+    /^            type dedup_tick >\/dev\/null 2>&1 && dedup_tick$/ { outside = 1 }
+    END { exit !(outside && !inside && cw && at) }
+' "$P0_WD"; then
+    ok "P0-1 watchdog: dedup_tick runs every 30s awake tick; compile_watch/appslim_tick stay on the 60s block"
+else
+    fail "P0-1 watchdog: dedup_tick still inside _wt % 2 or compile/appslim moved out"
+fi
+
+awk '/^static void tune_weread_threads\(void\)/,/^}/' "$TOP/tools/kobo/libkobo_madvise.c" > "$T/p0-tune.c"
+p0_nice_for() {
+    awk -v pat="$1" '
+        index($0, pat) { found = 1 }
+        found && /setpriority\(PRIO_PROCESS, tid, -?[0-9]+\)/ {
+            s = $0
+            sub(/.*setpriority\(PRIO_PROCESS, tid, /, "", s)
+            sub(/\).*/, "", s)
+            print s
+            exit
+        }
+    ' "$T/p0-tune.c"
+}
+if [ "$(p0_nice_for 'str_starts(comm, "autoflush")')" = 19 ] \
+    && [ "$(p0_nice_for 'str_starts(comm, "BuglyThread")')" = 19 ] \
+    && [ "$(p0_nice_for 'str_starts(comm, "WRTimeReport")')" = 19 ] \
+    && [ "$(p0_nice_for 'str_starts(comm, "Profile Saver")')" = 15 ] \
+    && [ "$(p0_nice_for 'str_starts(comm, "glide-")')" = 14 ] \
+    && [ "$(p0_nice_for 'str_starts(comm, "WRNetworkPool")')" = 12 ] \
+    && [ "$(p0_nice_for 'str_starts(comm, "MPool")')" = 12 ] \
+    && [ "$(p0_nice_for 'str_starts(comm, "OkHttp")')" = 12 ] \
+    && [ "$(p0_nice_for 'str_starts(comm, "RxIoScheduler")')" = 12 ] \
+    && [ "$(p0_nice_for 'str_starts(comm, "RxComputation")')" = 12 ] \
+    && [ "$(p0_nice_for 'str_starts(comm, "WRLowPriorityPo")')" = 12 ] \
+    && [ "$(p0_nice_for 'str_starts(comm, "WRCommonPool")')" = 6 ] \
+    && [ "$(p0_nice_for 'str_starts(comm, "TypeSetting")')" = 1 ] \
+    && grep -qF 'int step = (ticks < 20) ? 2 : (ticks < 60) ? 10 : 30;' "$TOP/tools/kobo/libkobo_madvise.c" \
+    && grep -qF 'get_sfid(e, opt_cls, "neonBlitReady", "Z")' "$TOP/tools/kobo/libkobo_madvise.c" \
+    && grep -qF '__atomic_store_n(&neon_blit_installed, 1, __ATOMIC_RELEASE);' "$TOP/tools/kobo/libkobo_madvise.c"; then
+    ok "P0-2 native policy: glide=14, network/Rx=12, WRCommonPool=6, TypeSetting=1, 30s refresh, neonBlitReady published"
+else
+    fail "P0-2 native thread policy / refresh interval / neonBlitReady plumbing wrong"
+fi
+if awk '/^static void lower_seg_worker_priorities\(void\)/,/^}/' "$TOP/tools/kobo/libkobo_madvise.c" \
+    | grep -q 'setpriority(PRIO_PROCESS, tid, 12)' \
+    && awk '/^static void lower_seg_worker_priorities\(void\)/,/^}/' "$TOP/tools/kobo/libkobo_madvise.c" \
+    | grep -q 'str_starts(comm, "Binder:")' \
+    && awk '/^static void lower_seg_worker_priorities\(void\)/,/^}/' "$TOP/tools/kobo/libkobo_madvise.c" \
+    | grep -q 'str_starts(comm, "HeapTaskDaemon")'; then
+    ok "P0-2 :seg policy untouched: workers nice 12, Binder/GC threads skipped"
+else
+    fail "P0-2 :seg worker policy or Binder/GC guard regressed"
+fi
+
+awk '/static final class OpenBoost implements/{copy = 1} copy { print; if ($0 == "    }") exit }' \
+    "$P0_JAVA" > "$T/p0-openboost.java"
+if grep -q 'public static volatile boolean neonBlitReady;' "$P0_JAVA" \
+    && grep -qF 'new File(app.getFilesDir(), "kobo-neon.status")' "$P0_JAVA" \
+    && grep -qF 'new File(app.getFilesDir(), "kobo-neon.status.tmp")' "$P0_JAVA" \
+    && grep -q 'renameTo' "$P0_JAVA" \
+    && grep -qF 'postDelayed' "$P0_JAVA" \
+    && grep -qF '}, 1500);' "$P0_JAVA" \
+    && grep -qF '"pid=" + Process.myPid()' "$P0_JAVA" \
+    && grep -qF 'NEON_BLIT=" + (neonBlitReady ? 1 : 0)' "$P0_JAVA" \
+    && grep -qF 'NEON_BLIT16=" + (neonBlit16Ready ? 1 : 0)' "$P0_JAVA" \
+    && grep -qF 'TOUCH_QUIET_MS = 15000' "$P0_JAVA" \
+    && grep -qF 'MAIN_RSS_HIGH_KB = 195 * 1024' "$P0_JAVA" \
+    && grep -qF 'MAIN_RSS_AVAIL_MAX_KB = 175 * 1024' "$P0_JAVA" \
+    && grep -qF 'MAIN_RSS_AVAIL_MAX_KB && readSelfRssKb() > MAIN_RSS_HIGH_KB' "$P0_JAVA" \
+    && grep -qF 'HEAP_EMERGENCY_KB = 60 * 1024' "$P0_JAVA" \
+    && grep -qF 'APP_BELOW_KB = 75 * 1024' "$P0_JAVA"; then
+    ok "P0-2 Java: persistent kobo-neon.status marker + 15s quiet window + bounded RSS trigger"
+else
+    fail "P0-2 Java: NEON marker, MemoryTrim constants or periodic trigger regressed"
+fi
+if grep -qF 'applyPoolNice(6, 12, 14)' "$T/p0-openboost.java" \
+    && grep -qF 'applyPoolNice(12, 16, 16)' "$T/p0-openboost.java" \
+    && grep -qF 'startsWith("glide-")' "$T/p0-openboost.java" \
+    && grep -qF 'Process.setThreadPriority(tid, glideNice)' "$T/p0-openboost.java" \
+    && grep -qF 'startsWith("WRLowPriorityPo")' "$T/p0-openboost.java" \
+    && grep -qF 'startsWith("RxComputation") || comm.startsWith("RxIoScheduler")' "$T/p0-openboost.java"; then
+    ok "P0-2 OpenBoost: restore/boost match native policy (glide 14/16, pools 12/16, WRCommonPool 6/12)"
+else
+    fail "P0-2 OpenBoost pool priorities not aligned with native tune_weread_threads"
+fi
+
 [ "$FAIL" -eq 0 ] || exit 1
 echo "ALL KOBO LIBRA 2 STATIC CHECKS PASSED"

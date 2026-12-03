@@ -232,13 +232,49 @@ proc_limit_apply() {
 }
 
 # Drop duplicate vfat backing page cache for veradroid-sys.img on 4.1 kernel.
-# Runs inline inside watchdog() every CACHE_DEDUP_S (default 60s) with zero-fork uptime check.
+# Runs inline inside watchdog() on every awake 30s tick. The interval tightens to
+# CACHE_DEDUP_PRESSURE_S under low MemFree, and drops defer during an active page
+# turn unless memory is already at the emergency floor. Uptime/MemFree reads use
+# zero forks; DEDUP_UPTIME/DEDUP_MEMINFO keep the path testable on the host.
 dedup_tick() {
     [ -f "$W/dedup.off" ] && return 0
     [ "${CACHE_DEDUP:-1}" = 1 ] && [ -x "$VD/bin/vdloopdio" ] && [ -f "$SYSTEM_IMG" ] || return 0
-    read -r _dt_now _ < /proc/uptime 2>/dev/null || _dt_now=0
+    read -r _dt_now _ < "${DEDUP_UPTIME:-/proc/uptime}" 2>/dev/null || _dt_now=0
     _dt_now=${_dt_now%%.*}
-    [ $((_dt_now - ${DEDUP_LAST_T:-0})) -ge "${CACHE_DEDUP_S:-60}" ] || return 0
+    case "$_dt_now" in ''|*[!0-9]*) _dt_now=0 ;; esac
+    _dt_free=0
+    _dt_mi=${DEDUP_MEMINFO:-/proc/meminfo}
+    if [ -r "$_dt_mi" ]; then
+        while read -r _mk _mv _; do
+            case "$_mk" in MemFree:) _dt_free=$_mv; break ;; esac
+        done < "$_dt_mi"
+    fi
+    case "$_dt_free" in ''|*[!0-9]*) _dt_free=0 ;; esac
+    _dt_int=${CACHE_DEDUP_S:-30}
+    if [ "$_dt_free" -gt 0 ] && [ "$_dt_free" -lt "${CACHE_DEDUP_FREE_KB:-28672}" ]; then
+        _dt_int=${CACHE_DEDUP_PRESSURE_S:-15}
+    fi
+    [ $((_dt_now - ${DEDUP_LAST_T:-0})) -lt "$_dt_int" ] && return 0
+    # A page turn rewrites the vfat cache we are about to drop; wait for a quiet
+    # window unless MemFree is below the emergency floor (or cannot be read).
+    if [ "$_dt_free" -eq 0 ] || [ "$_dt_free" -ge 12288 ]; then
+        _dt_quiet=${CACHE_DEDUP_QUIET_S:-5}
+        if [ "$_dt_quiet" -gt 0 ]; then
+            _dt_stamp=${X:-/tmp/veradroid/kfb}/lasttouch
+            [ -e "$_dt_stamp" ] || _dt_stamp=${W:-/tmp/veradroid}/lastinput
+            if [ -e "$_dt_stamp" ]; then
+                _dt_mt=$(stat -c %Y "$_dt_stamp" 2>/dev/null) || _dt_mt=
+                _dt_ep=$(date +%s 2>/dev/null) || _dt_ep=
+                case "$_dt_mt$_dt_ep" in
+                    ''|*[!0-9]*) ;;
+                    *)
+                        _dt_age=$((_dt_ep - _dt_mt))
+                        [ "$_dt_age" -ge 0 ] && [ "$_dt_age" -lt "$_dt_quiet" ] && return 0
+                        ;;
+                esac
+            fi
+        fi
+    fi
     DEDUP_LAST_T=$_dt_now
     "$VD/bin/vdloopdio" --drop "$SYSTEM_IMG" 2>/dev/null || true
 }
@@ -247,7 +283,7 @@ dedup_start() {
     rm -f "$W/dedup.off"
     [ "${CACHE_DEDUP:-1}" = 1 ] && [ -x "$VD/bin/vdloopdio" ] && [ -f "$SYSTEM_IMG" ] || return 0
     if "$VD/bin/vdloopdio" --drop "$SYSTEM_IMG" >/dev/null 2>&1; then
-        t "cache dedup: active inside watchdog (interval ${CACHE_DEDUP_S:-60}s)"
+        t "cache dedup: active inside watchdog (interval ${CACHE_DEDUP_S:-30}s, pressure ${CACHE_DEDUP_PRESSURE_S:-15}s below ${CACHE_DEDUP_FREE_KB:-28672}kB)"
     else
         touch "$W/dedup.off"
         t "cache dedup: skipped (kernel lacks posix_fadvise and /dev/kobo_pagecache)"

@@ -372,10 +372,12 @@ watchdog() {
                 type status_write >/dev/null 2>&1 && status_write 2>/dev/null || true
             fi
             if [ $((_wt % 2)) -eq 0 ]; then
-                type dedup_tick >/dev/null 2>&1 && dedup_tick
                 [ -f "$W/booted" ] && type compile_watch >/dev/null 2>&1 && compile_watch
                 [ -f "$W/booted" ] && type appslim_tick >/dev/null 2>&1 && appslim_tick
             fi
+            # Pressure-aware dedup self-paces: CACHE_DEDUP_S awake, CACHE_DEDUP_PRESSURE_S
+            # under low MemFree, and defers while a page turn is in flight.
+            type dedup_tick >/dev/null 2>&1 && dedup_tick
             if [ -f "$W/booted" ] && type bgnice_tick >/dev/null 2>&1; then
                 cur_bg_fg=
                 [ -r "$X/fg" ] && read -r cur_bg_fg < "$X/fg" 2>/dev/null || true
