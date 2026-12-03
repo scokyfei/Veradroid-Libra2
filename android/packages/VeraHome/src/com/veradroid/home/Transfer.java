@@ -39,7 +39,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.RejectedExecutionException;
 
 /**
  * Wireless file transfer: a small web server inside the system. A phone or computer on the same Wi-Fi opens
@@ -103,11 +102,14 @@ final class Transfer {
 
     final Context ctx;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final ExecutorService pool = Executors.newFixedThreadPool(16);
-    private static final long HEADER_TIMEOUT_MS = 10000;
+    /** At most this many connections are served at once (a thread each); the rest are closed straight away. */
+    static final int MAX_CONN = 16, MAX_CONN_PER_IP = 10;
+    /** A request head must arrive within HEAD_DEADLINE_MS in total and no read may stall for more than HEAD_READ_MS (slow-drip clients). */
+    static final int HEAD_READ_MS = 10000, HEAD_DEADLINE_MS = 20000, BODY_READ_MS = 60000;
+    private final ExecutorService pool = Executors.newFixedThreadPool(MAX_CONN);
     private static final long SPACE_RESERVE = 64L << 20;
     private static final Object PUBLISH_LOCK = new Object();
-    private final java.util.concurrent.Semaphore connLimit = new java.util.concurrent.Semaphore(16);
+    private final ConnGate gate = new ConnGate(MAX_CONN, MAX_CONN_PER_IP);
     private final SecureRandom rnd = new SecureRandom();
     private volatile ServerSocket server;
     private Thread acceptThread;
@@ -293,12 +295,12 @@ final class Transfer {
                 if (!running || server != ss || ss.isClosed()) break;
                 continue;
             }
-            final long deadline = android.os.SystemClock.elapsedRealtime() + HEADER_TIMEOUT_MS;
             if (!running || server != ss) {
                 closeSocket(s);
                 break;
             }
-            if (!connLimit.tryAcquire()) {
+            final String ip = s.getInetAddress() == null ? "?" : s.getInetAddress().getHostAddress();
+            if (!gate.tryAcquire(ip)) {
                 closeSocket(s);
                 continue;
             }
@@ -306,21 +308,17 @@ final class Transfer {
             if (!running || server != ss) {
                 socks.remove(s);
                 closeSocket(s);
-                connLimit.release();
+                gate.release(ip);
                 break;
             }
             try {
                 pool.execute(new Runnable() { @Override public void run() {
-                    try { handle(s, deadline); } finally {
-                        socks.remove(s);
-                        closeSocket(s);
-                        connLimit.release();
-                    }
+                    try { handle(s, socks); } finally { gate.release(ip); }
                 } });
-            } catch (RejectedExecutionException e) {
+            } catch (Throwable e) {
                 socks.remove(s);
                 closeSocket(s);
-                connLimit.release();
+                gate.release(ip);
             }
         }
     }
@@ -334,13 +332,14 @@ final class Transfer {
         long length = -1;
     }
 
-    private void handle(Socket s, long deadline) {
+    private void handle(Socket s, Set<Socket> socks) {
         try {
+            s.setSoTimeout(HEAD_READ_MS);
             InputStream in = new BufferedInputStream(s.getInputStream(), 65536);
             OutputStream out = s.getOutputStream();
-            Req r = readHead(s, in, deadline);
+            Req r = readHead(in, System.nanoTime() + HEAD_DEADLINE_MS * 1000000L);
             if (r == null) return;
-            s.setSoTimeout(60000);
+            s.setSoTimeout(BODY_READ_MS);
             r.ip = s.getInetAddress().getHostAddress();
             route(r, in, out);
             out.flush();
@@ -348,24 +347,24 @@ final class Transfer {
             // Close stalled connections.
         } catch (Throwable e) {
             android.util.Log.e("Transfer", "request failed", e);
+        } finally {
+            if (socks != null) socks.remove(s);
+            closeSocket(s);
         }
     }
 
-    private Req readHead(Socket socket, InputStream in, long deadline) throws IOException {
+    private Req readHead(InputStream in, long deadlineNanos) throws IOException {
         ByteArrayOutputStream bo = new ByteArrayOutputStream();
         int state = 0, c;
-        while (true) {
-            long remaining = deadline - android.os.SystemClock.elapsedRealtime();
-            if (remaining <= 0) return null;
-            if (in.available() == 0 || bo.size() == 0) socket.setSoTimeout((int) remaining);
-            c = in.read();
-            if (c < 0 || android.os.SystemClock.elapsedRealtime() >= deadline) return null;
+        while ((c = in.read()) >= 0) {
+            if (System.nanoTime() - deadlineNanos > 0) return null;   // slow drip: give up
             bo.write(c);
             if (bo.size() > 32768) return null;
             if (c == '\r' && (state == 0 || state == 2)) state++;
             else if (c == '\n' && (state == 1 || state == 3)) { state++; if (state == 4) break; }
             else state = 0;
         }
+        if (c < 0) return null;
         String[] lines = bo.toString("UTF-8").split("\r\n");
         String[] first = lines[0].split(" ");
         if (first.length < 2) return null;

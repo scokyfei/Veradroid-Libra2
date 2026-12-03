@@ -278,7 +278,7 @@ cmd_listen() {
         restart) do_restart ;;
         reboot)  do_reboot ;;
         poweroff) do_poweroff ;;
-        sleep)   [ -p "$W/power.fifo" ] && ( ( echo sleep > "$W/power.fifo" ) </dev/null >/dev/null 2>&1 & ) ;;
+        sleep|sleepnow)   [ -p "$W/power.fifo" ] && ( ( echo sleep > "$W/power.fifo" ) </dev/null >/dev/null 2>&1 3>&- & ) ;;
         diag)    ( ( diag_save; touch "$X/ctl/diag.done"; chmod 644 "$X/ctl/diag.done" 2>/dev/null ) </dev/null >>"$LOG" 2>&1 & ) ;;
         diagexport) ( ( diag_export ) </dev/null >>"$LOG" 2>&1 & ) ;;
         cfgbackup)  ( ( cfg_backup_cmd "$a" ) </dev/null >>"$LOG" 2>&1 & ) ;;

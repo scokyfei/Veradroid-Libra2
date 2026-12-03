@@ -42,7 +42,13 @@ final class Books {
     // ------------------------------------------------------------------ metadata
 
     static Info info(File f) {
-        if (!f.getName().toLowerCase(Locale.US).endsWith(".epub")) return fileInfo(f);
+        String name = f.getName();
+        if (Mobi.isMobi(name)) {
+            Info i = fileInfo(f);
+            try { String t = Mobi.title(f); if (t != null && t.trim().length() > 0) i.title = t.trim(); } catch (Throwable ignored) { }
+            return i;
+        }
+        if (!name.toLowerCase(Locale.US).endsWith(".epub")) return fileInfo(f);
         ZipFile z = null;
         try {
             z = new ZipFile(f);
@@ -131,6 +137,21 @@ final class Books {
         String n = f.getName().toLowerCase(Locale.US);
         try {
             if (n.endsWith(".pdf")) return pdfCover(f, tw, th);
+            if (Mobi.isMobi(n)) {
+                byte[] data = Mobi.cover(f, 8 * 1024 * 1024);
+                if (data == null) return null;
+                BitmapFactory.Options bounds = new BitmapFactory.Options();
+                bounds.inJustDecodeBounds = true;
+                BitmapFactory.decodeByteArray(data, 0, data.length, bounds);
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+                int sample = 1;
+                while (bounds.outWidth / sample > tw * 2 || bounds.outHeight / sample > th * 2) sample *= 2;
+                BitmapFactory.Options opts = new BitmapFactory.Options();
+                opts.inSampleSize = sample;
+                opts.inPreferredConfig = Bitmap.Config.RGB_565;
+                Bitmap src = BitmapFactory.decodeByteArray(data, 0, data.length, opts);
+                return fit(src, tw, th);
+            }
             if (!n.endsWith(".epub")) return null;
             ZipFile z = new ZipFile(f);
             try {
@@ -298,9 +319,13 @@ final class Books {
             ByteArrayOutputStream bo = new ByteArrayOutputStream();
             byte[] b = new byte[8192];
             int n;
-            while ((n = in.read(b)) > 0) { bo.write(b, 0, n); if (bo.size() > 4 * 1024 * 1024) break; }
-            in.close();
-            return new String(bo.toByteArray(), "UTF-8");
+            try {
+                while ((n = in.read(b)) > 0) { bo.write(b, 0, n); if (bo.size() > 4 * 1024 * 1024) break; }
+            } finally {
+                try { in.close(); } catch (Throwable ignored) { }
+            }
+            byte[] raw = bo.toByteArray();
+            return Epub.decodeText(raw, raw.length);
         } catch (Throwable t) {
             return null;
         }

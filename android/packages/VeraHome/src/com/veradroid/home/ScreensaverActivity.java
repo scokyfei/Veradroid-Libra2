@@ -10,6 +10,7 @@ import android.os.Handler;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.Button;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -43,6 +44,14 @@ public class ScreensaverActivity extends Activity {
     private final List<Item> items = new ArrayList<Item>();
     private LinearLayout page, grid;
     private TextView modeText, foundText, pageLabel;
+    private Button transBtn, manageBtn, delBtn;
+    private LinearLayout actions, delRow;
+    private TextView hintText;
+    /** 删除模式：点图片是选中 / 取消，不是“用这张”；选中的 key 跨页保留。 */
+    private boolean manage;
+    private final java.util.Set<String> picked = new java.util.LinkedHashSet<String>();
+    private boolean deleting;
+    private boolean transMode;
     /** 三个放图的地方，和宿主写进两个文件夹的“把屏保图片放这里.txt”说的一样。 */
     static final String WHERE =
             "图片（jpg / png / webp / bmp / gif，大小写都行，竖图最好）放在下面任一目录都行：\n"
@@ -50,9 +59,12 @@ public class ScreensaverActivity extends Activity {
           + "· Android 内部存储：Screensaver 文件夹（下面的“从内部存储导入…”也会拷到这里）\n"
           + "· 传书网页：“文件” → Screensaver 文件夹 → 上传\n"
           + "放好后回到这一页就能看到（打开这一页时会把图转成适合这块屏的灰度图）。手机的 HEIC 照片请先转成 JPG。";
+    static final String HINT_PICK = "点一张图：每次休眠都只用这一张。不要的图：点“删除图片…”选中后删掉（也可以长按一张图）。";
+    static final String HINT_MANAGE = "删除模式：点图片选中 / 取消（可以翻页继续选），再点“删除所选”。Kobo 自带的不是文件，删不了。";
     private Blocks.Pager pager;
     private int pageNo;
     private String mode, file;   // 当前选择
+    private boolean hasSavedChoice;   // .vd-saver 是否已有显式选择
     private int gen;             // 换页 / 重读时作废还在解码的上一批
 
     static final class Item {
@@ -96,9 +108,23 @@ public class ScreensaverActivity extends Activity {
             @Override public void onClick(View v) { choose("rotate", null); }
         }), weight());
         page.addView(modes);
-        TextView hint = Ui.text(this, "点一张图：每次休眠都只用这一张。", 15, false);
-        hint.setPadding(0, dp(10), 0, dp(4));
-        page.addView(hint);
+        LinearLayout transRow = new LinearLayout(this);
+        transRow.setOrientation(LinearLayout.HORIZONTAL);
+        transRow.setGravity(Gravity.CENTER_VERTICAL);
+        transRow.setPadding(0, dp(8), 0, dp(2));
+        LinearLayout transInfo = new LinearLayout(this);
+        transInfo.setOrientation(LinearLayout.VERTICAL);
+        transInfo.addView(Ui.text(this, "透明息屏", 15, true));
+        transInfo.addView(Ui.text(this, "保留当前阅读页面，叠加透明 PNG 屏保图", 13, false));
+        transRow.addView(transInfo, weight());
+        transBtn = Ui.button(this, "已关闭", 15, false, new View.OnClickListener() {
+            @Override public void onClick(View v) { toggleTrans(); }
+        });
+        transRow.addView(transBtn);
+        page.addView(transRow);
+        hintText = Ui.text(this, HINT_PICK, 15, false);
+        hintText.setPadding(0, dp(10), 0, dp(4));
+        page.addView(hintText);
         grid = new PagedBox(this);
         grid.setOrientation(LinearLayout.VERTICAL);
         ((PagedBox) grid).setListener(new PagedBox.Listener() { @Override public void onPage(int dir) { turn(dir); } });
@@ -111,11 +137,21 @@ public class ScreensaverActivity extends Activity {
         nav.addView(pageLabel, weight());
         nav.addView(Ui.button(this, "下一页", 17, false, new View.OnClickListener() { @Override public void onClick(View v) { turn(1); } }), weight());
         page.addView(nav);
-        LinearLayout actions = new LinearLayout(this);
+        actions = new LinearLayout(this);
         actions.setPadding(0, dp(6), 0, 0);
         actions.addView(Ui.button(this, "返回", 17, false, new View.OnClickListener() { @Override public void onClick(View v) { finish(); } }), weight());
+        manageBtn = Ui.button(this, "删除图片…", 17, false, new View.OnClickListener() { @Override public void onClick(View v) { setManage(!manage); } });
+        actions.addView(manageBtn, weight());
         actions.addView(Ui.button(this, "从内部存储导入…", 17, true, new View.OnClickListener() { @Override public void onClick(View v) { importImage(); } }), weight());
         page.addView(actions);
+        delRow = new LinearLayout(this);
+        delRow.setPadding(0, dp(6), 0, 0);
+        delRow.addView(Ui.button(this, "取消", 17, false, new View.OnClickListener() { @Override public void onClick(View v) { setManage(false); } }), weight());
+        delRow.addView(Ui.button(this, "全选", 17, false, new View.OnClickListener() { @Override public void onClick(View v) { pickAll(); } }), weight());
+        delBtn = Ui.button(this, "删除所选", 17, true, new View.OnClickListener() { @Override public void onClick(View v) { confirmDelete(); } });
+        delRow.addView(delBtn, weight());
+        delRow.setVisibility(View.GONE);
+        page.addView(delRow);
         if (Blocks.useSettingsHead(this)) {   // 方块页头；“上一页 / 下一页”换成翻页条
             Blocks.restyle(this, page, title, actions, "Sleep / screensaver");
             int at = page.indexOfChild(nav);
@@ -140,7 +176,25 @@ public class ScreensaverActivity extends Activity {
         }, 200);
     }
 
+    @Override protected void onResume() {
+        super.onResume();
+        StatusBarService.setSuppressed("screensaver", true);
+        StatusBarService.refresh(this);
+    }
+
+    @Override public void onBackPressed() {
+        if (manage && !deleting) { setManage(false); return; }
+        super.onBackPressed();
+    }
+
+    @Override protected void onStop() {
+        StatusBarService.setSuppressed("screensaver", false);
+        StatusBarService.refresh(this);
+        super.onStop();
+    }
+
     @Override protected void onDestroy() {
+        StatusBarService.setSuppressed("screensaver", false);
         handler.removeCallbacksAndMessages(null);
         HostLink.cmd("saver done");
         super.onDestroy();
@@ -162,6 +216,8 @@ public class ScreensaverActivity extends Activity {
     }
 
     private void load() {
+        ++gen;
+        cacheNote = null;
         items.clear();
         File kp = new File(VD_DIR, ".kindle-preview.png");
         items.add(new Item("kindle", kp.isFile() ? kp : null, "Kobo 自带"));
@@ -177,7 +233,7 @@ public class ScreensaverActivity extends Activity {
             items.add(it); nVd++;
         }
         elsewhere = elsewhere();
-        if (mode == null) mode = items.size() > 1 ? "rotate" : "kindle";   // 没选过：宿主照旧做法，有用户图就轮换
+        if (!hasSavedChoice) mode = items.size() > 1 ? "rotate" : "kindle";   // 没选过：宿主照旧做法，有用户图就轮换
         foundText.setText(found(nSd, nVd));
         pageNo = 0;
         showMode();
@@ -211,6 +267,7 @@ public class ScreensaverActivity extends Activity {
      * 后台：先快速查一遍每张能不能用（文件头、尺寸），再显示第一页；然后逐张转成灰度 PNG（SaverImage.convert，没变的跳过）。
      * 转换失败的标上原因；在当前页上的话重画这一页。
      */
+    private volatile String cacheNote;   // 转换缓存写不进去时的说明（不影响宿主直接画的 PNG / JPEG）
     private volatile int prepGen;   // 重读时作废上一轮的检查 / 转换线程
 
     private void prepare() {
@@ -241,11 +298,12 @@ public class ScreensaverActivity extends Activity {
         if (it.f == null || it.why != null || it.key.equals("kindle")) return;
         final String why = SaverImage.convert(it.key, it.f, p[0], p[1]);
         if (why == null) return;
-        it.why = why;
+        if (SaverImage.isIo(why) && SaverImage.hostCanDraw(it.f)) { cacheNote = why; }   // PNG / JPEG 宿主直接画原图，不算用不了
+        else it.why = why;
         handler.post(new Runnable() {
             @Override public void run() {
                 if (isFinishing()) return;
-                showFound();
+                showFound(); showMode();
                 int idx = items.indexOf(it);
                 if (idx >= pageNo * PER && idx < (pageNo + 1) * PER) renderPage();
             }
@@ -255,7 +313,8 @@ public class ScreensaverActivity extends Activity {
     private void showFound() {
         int bad = 0;
         for (Item it : items) if (it.why != null) bad++;
-        foundText.setText(found(nSd, nVd) + (bad > 0 ? "其中 " + bad + " 张用不了（格子上写着原因）。" : "") + elsewhere);
+        foundText.setText(found(nSd, nVd) + (bad > 0 ? "其中 " + bad + " 张用不了（格子上写着原因）。" : "")
+                + (cacheNote != null ? "\n" + cacheNote + "（PNG / JPG 照常使用，webp 等要转换的格式暂时用不了）" : "") + elsewhere);
     }
 
     /** “找到 N 张你的图片”：分开说两个文件夹各几张，一张都没有时说下一步做什么。 */
@@ -265,16 +324,41 @@ public class ScreensaverActivity extends Activity {
     }
 
     private void readChoice() {
-        mode = null; file = null;
+        mode = null; file = null; hasSavedChoice = false;
         java.util.Map<String, String> m = HostLink.kv(SEL);
         String md = m.get("mode");
-        if ("kindle".equals(md) || "rotate".equals(md) || "one".equals(md)) { mode = md; file = m.get("file"); }
+        if ("kindle".equals(md) || "rotate".equals(md) || "one".equals(md)) { mode = md; file = m.get("file"); hasSavedChoice = true; }
+        transMode = "1".equals(HostLink.kv(HostLink.KFB + "settings").get("KFB_SAVER_TRANS"));
+        updateTransBtn();
+    }
+
+    private void updateTransBtn() {
+        if (transBtn == null) return;
+        transBtn.setText(transMode ? "已开启" : "已关闭");
+        transBtn.setBackground(Ui.frame(this, transMode));
+        transBtn.setTextColor(transMode ? Color.WHITE : Color.BLACK);
+    }
+
+    /** 透明息屏：保留当前页面，只叠加带透明通道的自定义 PNG（宿主 sleep.sh 读这个键）。 */
+    private void toggleTrans() {
+        boolean next = !transMode;
+        if (!HostLink.settings("KFB_SAVER_TRANS=" + (next ? "1" : "0") + "\n")) {
+            VeraToast.show(this, "没能保存透明息屏设置");
+            return;
+        }
+        transMode = next;
+        updateTransBtn();
+        VeraToast.show(this, transMode ? "已开启透明息屏（对带透明通道的自定义 PNG 生效）" : "已关闭透明息屏");
     }
 
     private void showMode() {
         String s;
         if ("one".equals(mode) && file != null) s = "当前：只用一张（" + file.substring(file.indexOf('/') + 1) + "）";
-        else if ("rotate".equals(mode)) s = "当前：轮换全部图片（共 " + (items.size() - 1) + " 张，没有图片时用 Kobo 自带的）";
+        else if ("rotate".equals(mode)) {
+            int usable = 0;
+            for (Item it : items) if (!"kindle".equals(it.key) && it.why == null) usable++;
+            s = "当前：轮换全部图片（共 " + usable + " 张，没有图片时用 Kobo 自带的）";
+        }
         else s = "当前：Kobo 自带的屏保";
         modeText.setText(s);
     }
@@ -320,10 +404,17 @@ public class ScreensaverActivity extends Activity {
         if (pager != null) pager.set(pageNo + 1, pages);
         final int cw = Math.max(dp(80), (getResources().getDisplayMetrics().widthPixels - dp(32)) / COLS - dp(12));
         final int ch = cw * 4 / 3;
+        final File[] files = new File[to - from];
+        for (int i = from; i < to; i++) {
+            Item t = items.get(i);
+            files[i - from] = t.f;
+            // 转好的灰度图就是休眠时真正画的那张：有且和原图对得上就用它做缩略图（所见即所得，带透明的也不会预览成黑的）
+            if (t.f != null && t.why == null && !t.key.equals("kindle") && SaverImage.cacheValid(t.key, t.f)) files[i - from] = SaverImage.cacheFile(t.key);
+        }
         new Thread(new Runnable() {
             @Override public void run() {
                 final Bitmap[] bm = new Bitmap[to - from];
-                for (int i = from; i < to && my == gen; i++) bm[i - from] = thumb(items.get(i).f, cw, ch);
+                for (int i = from; i < to && my == gen; i++) bm[i - from] = thumb(files[i - from], cw, ch);
                 handler.post(new Runnable() { @Override public void run() { if (my == gen && !isFinishing()) fill(from, to, bm, cw, ch); } });
             }
         }, "saver-thumbs").start();
@@ -347,7 +438,8 @@ public class ScreensaverActivity extends Activity {
             int idx = from + i;
             if (idx >= to) continue;
             final Item it = items.get(idx);
-            boolean sel = selected(it);
+            boolean mark = manage && picked.contains(it.key);
+            boolean sel = manage ? mark : selected(it);
             GradientDrawable bg = new GradientDrawable();
             bg.setColor(Color.WHITE);
             bg.setStroke(sel ? dp(4) : 2, Color.BLACK);
@@ -367,7 +459,8 @@ public class ScreensaverActivity extends Activity {
                 none.setGravity(Gravity.CENTER);
                 cell.addView(none, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
             }
-            TextView name = Ui.text(this, (sel ? "[当前] " : it.why != null ? "[用不了] " : "") + it.label, 13, sel);
+            String tag = manage ? (mark ? "[已选] " : it.key.equals("kindle") ? "[不能删] " : "") : sel ? "[当前] " : it.why != null ? "[用不了] " : "";
+            TextView name = Ui.text(this, tag + it.label, 13, sel);
             name.setSingleLine(true);
             name.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
             name.setGravity(Gravity.CENTER);
@@ -375,6 +468,7 @@ public class ScreensaverActivity extends Activity {
             cell.setClickable(true);
             cell.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
+                    if (manage) { togglePick(it); return; }
                     if (it.why != null) {
                         new VeraDialog.Builder(ScreensaverActivity.this).title("这张图用不了")
                             .message(it.label + "\n\n" + it.why + "\n\n能用的格式：JPG、PNG、WEBP、BMP、GIF（扩展名大小写都行）。")
@@ -384,8 +478,118 @@ public class ScreensaverActivity extends Activity {
                     if (it.key.equals("kindle")) choose("kindle", null); else choose("one", it.key);
                 }
             });
+            cell.setOnLongClickListener(new View.OnLongClickListener() {
+                @Override public boolean onLongClick(View v) {
+                    if (!SaverDelete.deletable(it.key)) {
+                        if (it.key.equals("kindle")) VeraToast.show(ScreensaverActivity.this, "Kobo 自带的不是文件，删不了");
+                        return true;
+                    }
+                    if (!manage) { picked.clear(); picked.add(it.key); setManage(true); } else togglePick(it);
+                    return true;
+                }
+            });
             Ui.fast(cell);
         }
+    }
+
+    // ---- 删除 ----
+
+    private void setManage(boolean on) {
+        if (deleting) return;
+        manage = on;
+        if (!on) picked.clear();
+        hintText.setText(on ? HINT_MANAGE : HINT_PICK);
+        actions.setVisibility(on ? View.GONE : View.VISIBLE);
+        delRow.setVisibility(on ? View.VISIBLE : View.GONE);
+        updateDelBtn();
+        renderPage();
+    }
+
+    private void updateDelBtn() {
+        if (delBtn == null) return;
+        delBtn.setText(picked.isEmpty() ? "删除所选" : "删除所选（" + picked.size() + "）");
+        delBtn.setEnabled(!picked.isEmpty());
+    }
+
+    private void togglePick(Item it) {
+        if (!SaverDelete.deletable(it.key)) {
+            VeraToast.show(this, it.key.equals("kindle") ? "Kobo 自带的不是文件，删不了" : "这个文件名不能在这里删");
+            return;
+        }
+        if (!picked.remove(it.key)) picked.add(it.key);
+        updateDelBtn();
+        renderPage();
+    }
+
+    private void pickAll() {
+        int n = 0;
+        for (Item it : items) if (SaverDelete.deletable(it.key)) n++;
+        if (picked.size() >= n) picked.clear();      // 已经全选：再点一次取消全选
+        else for (Item it : items) if (SaverDelete.deletable(it.key)) picked.add(it.key);
+        updateDelBtn();
+        renderPage();
+    }
+
+    private void confirmDelete() {
+        if (deleting || picked.isEmpty()) return;
+        final List<String> keys = new ArrayList<String>(picked);
+        List<String> all = new ArrayList<String>();
+        for (Item it : items) all.add(it.key);
+        new VeraDialog.Builder(this).title("删除屏保图片")
+            .message(SaverDelete.confirmMessage(keys, SaverDelete.twins(picked, all)))
+            .negative("不删", null)
+            .positive("删除", new Runnable() { @Override public void run() { doDelete(keys); } }).show();
+    }
+
+    /** 后台逐张删：Android 的图自己删，USB 的图请宿主删（wa 请求 saverdel）；各自的转换缓存一起删。 */
+    private void doDelete(final List<String> keys) {
+        deleting = true;
+        VeraToast.show(this, "正在删除…");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                final SaverDelete.Result r = new SaverDelete.Result();
+                String cache = SaverImage.CACHE;
+                for (String k : keys) {
+                    String name = SaverDelete.nameOf(k), why;
+                    if (k.startsWith("vd/")) {
+                        byte[] raw = HostReq.run(ScreensaverActivity.this, "saverdel", name, null, 12000L);
+                        why = SaverDelete.hostReply(raw == null ? null : new String(raw, java.nio.charset.Charset.forName("UTF-8")));
+                    } else {
+                        why = SaverDelete.deleteLocal(new File(SD_DIR, name));
+                    }
+                    if (why == null) { r.ok.add(k); SaverDelete.deleteCache(cache, k); }
+                    else r.fail(k, why);
+                }
+                handler.post(new Runnable() { @Override public void run() { if (!isFinishing()) deleted(r); } });
+            }
+        }, "saver-delete").start();
+    }
+
+    private void deleted(SaverDelete.Result r) {
+        deleting = false;
+        java.util.Set<String> gone = r.okSet();
+        for (java.util.Iterator<Item> i = items.iterator(); i.hasNext();) if (gone.contains(i.next().key)) i.remove();
+        nSd = 0; nVd = 0;
+        int usable = 0;
+        for (Item it : items) {
+            if (it.key.startsWith("sd/")) nSd++; else if (it.key.startsWith("vd/")) nVd++;
+            if (!it.key.equals("kindle") && it.why == null) usable++;
+        }
+        picked.clear();
+        picked.addAll(r.failed);                              // 没删掉的留着选中，方便重试
+        // 正在用的那张删了：回到轮换（还有图）或 Kobo 自带，.vd-saver 里不留悬空引用
+        String[] next = SaverDelete.choiceAfter(mode, file, gone, usable);
+        if (next != null) choose(next[0], next[1]);
+        if (!hasSavedChoice) mode = items.size() > 1 ? "rotate" : "kindle";
+        if (r.failed.isEmpty()) setManage(false); else updateDelBtn();
+        foundText.setText(found(nSd, nVd));
+        showFound(); showMode();
+        int pages = Math.max(1, (items.size() + PER - 1) / PER);
+        if (pageNo >= pages) pageNo = pages - 1;
+        renderPage();
+        String msg = r.summary();
+        if (r.failed.isEmpty()) VeraToast.show(this, msg);
+        else new VeraDialog.Builder(this).title("有图片没删掉").message(msg).positive("知道了", null).show();
     }
 
     /** 格子里放得下的短原因（冒号前那半句）。 */
@@ -395,24 +599,57 @@ public class ScreensaverActivity extends Activity {
         return s.length() > 18 ? s.substring(0, 18) + "…" : s;
     }
 
-    /** 灰度、按格子大小缩小；坏图 / 太大的图返回 null。 */
+    /**
+     * 灰度、按格子大小缩小；坏图 / 太大的图返回 null（格子上写“无法预览”）。
+     * 统一按 ARGB_8888 解码：webp / gif 带透明通道时，RGB_565 的透明处会变成黑色；有透明的先垫白底（和 SaverImage.convert 一样）。
+     * 解出来几乎全黑（采样每个点都是黑，多半解码出了问题）也当作预览失败，不显示一块黑。
+     */
     static Bitmap thumb(File f, int w, int h) {
         if (f == null || !f.isFile() || f.length() > SaverImage.MAX_BYTES) return null;
         try {
             BitmapFactory.Options o = new BitmapFactory.Options();
             o.inJustDecodeBounds = true;
             BitmapFactory.decodeFile(f.getPath(), o);
-            if (o.outWidth <= 0 || o.outHeight <= 0) return null;
+            int sw = o.outWidth, sh = o.outHeight;
+            if (sw <= 0 || sh <= 0) return null;
             int s = 1;
-            while (o.outWidth / (s * 2) >= w && o.outHeight / (s * 2) >= h) s *= 2;
+            while (sw / (s * 2) >= w && sh / (s * 2) >= h) s *= 2;
+            while ((long) (sw / s) * (sh / s) > 2_000_000L || sw / s > 2048 || sh / s > 2048) {
+                if (s >= 1024) break;
+                s *= 2;
+            }
             o = new BitmapFactory.Options();
             o.inSampleSize = s;
-            o.inPreferredConfig = Bitmap.Config.RGB_565;
+            o.inPreferredConfig = Bitmap.Config.ARGB_8888;
             Bitmap bm = BitmapFactory.decodeFile(f.getPath(), o);
-            return bm == null ? null : SaverImage.upright(bm, f);   // 照片的 EXIF 方向（和转好的屏保图一样）
+            if (bm == null) return null;
+            bm = onWhite(bm);
+            bm = SaverImage.upright(bm, f);   // 照片的 EXIF 方向（和转好的屏保图一样）
+            if (looksBlack(bm)) { bm.recycle(); return null; }
+            return bm;
         } catch (Throwable t) {
             return null;
         }
+    }
+
+    /** 有透明通道的图垫白底（墨水屏上透明 = 白纸）。 */
+    private static Bitmap onWhite(Bitmap b) {
+        if (!b.hasAlpha()) return b;
+        Bitmap r = Bitmap.createBitmap(b.getWidth(), b.getHeight(), Bitmap.Config.RGB_565);
+        android.graphics.Canvas c = new android.graphics.Canvas(r);
+        c.drawColor(Color.WHITE);
+        c.drawBitmap(b, 0, 0, null);
+        b.recycle();
+        return r;
+    }
+
+    /** 采样 24×24 个点，几乎都是黑的（亮度 ≤ 3）就算“解码失败的黑块”。判断本身在 SaverFormat.blank（纯 Java，有单测）。 */
+    private static boolean looksBlack(Bitmap b) {
+        int w = b.getWidth(), h = b.getHeight(), n = 24;
+        if (w < 1 || h < 1) return true;
+        int[] lum = new int[n * n];
+        for (int j = 0; j < n; j++) for (int i = 0; i < n; i++) lum[j * n + i] = SaverFormat.gray(b.getPixel(Math.min(w - 1, i * w / n), Math.min(h - 1, j * h / n)) | 0xff000000);
+        return SaverFormat.blank(lum);
     }
 
     /** 从内部存储（Pictures、Download、Kobo 的 documents……）挑一张，复制进 /sdcard/Screensaver/ 并设成“只用这一张”。 */
@@ -421,7 +658,7 @@ public class ScreensaverActivity extends Activity {
             @Override public void run() {
                 final List<File> all = Theme.findImages();
                 final List<File> imgs = new ArrayList<File>();
-                for (File f : all) if (!f.getParent().equals(SD_DIR) && isImage(f.getName())) imgs.add(f);
+                for (File f : all) if (!SD_DIR.equals(f.getParent()) && isImage(f.getName())) imgs.add(f);
                 handler.post(new Runnable() {
                     @Override public void run() {
                         if (isFinishing()) return;

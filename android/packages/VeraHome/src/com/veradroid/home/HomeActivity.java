@@ -243,7 +243,10 @@ public class HomeActivity extends Activity {
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
         if (!standalone) {
         startService(new Intent(this, HostService.class));
-        if (prefs.getBoolean("statusbar", true)) StatusBarService.start(this);
+        boolean sbOn = prefs.getBoolean("statusbar", true);
+        StatusBarService.syncPolicy(this, sbOn);
+        if (sbOn) StatusBarService.start(this);
+        MiniStatusService.sync(this, true);   // 角落小状态：默认关；状态栏开着时不显示
         NavBarService.apply(this);
         }
         // the app list changes by itself: the user storage unlocks a moment after we start, and apps get installed / removed
@@ -1336,6 +1339,12 @@ public class HomeActivity extends Activity {
                 .positive("知道了", null).show();
         } });
         items.add("默认阅读器…"); acts.add(new Runnable() { @Override public void run() { readerDefaultDialog(); } });
+        if (!b.hideRecent) {
+            items.add("从最近移除（保留文件）"); acts.add(new Runnable() { @Override public void run() {
+                Lib.removeFromRecent(HomeActivity.this, b.path);
+                VeraToast.show(HomeActivity.this, "已从最近阅读移除（文件已保留）");
+            } });
+        }
         items.add("删除…"); acts.add(new Runnable() { @Override public void run() {
             confirm("删除《" + b.title + "》？", "文件会从设备上删掉，不能恢复。", new Runnable() {
                 @Override public void run() { if (!Lib.delete(HomeActivity.this, b)) VeraToast.show(HomeActivity.this, "删不掉（权限或只读）"); }
@@ -2824,6 +2833,10 @@ public class HomeActivity extends Activity {
                 section(list, "状态栏与字重");
                 localChoice(list, "界面字重", "方块风格的界面字体粗细。", Fonts.WEIGHT_KEY, Fonts.WEIGHT_L, 0, 2);
                 localSwitch(list, "状态栏", "在别的应用顶部显示时间和电量，点它打开下拉面板。", "statusbar", true);
+                section(list, "角落小状态");
+                localSwitch(list, "显示 Wi-Fi / 电量小图标", "在别的应用的一个角上显示 Wi-Fi 图标（实线 = 已连接，虚线 = 开着但没连上，划掉 = 已关）和电量 %，点 Wi-Fi 图标可以开 / 关 Wi-Fi。默认关；上面的“状态栏”开着时不显示。", MiniStatusService.KEY_ON, false);
+                localChoice(list, "小图标位置", "小图标放在屏幕哪个角。", MiniStatusService.KEY_POS, MiniLogic.POS_LABELS, 0, 0);
+                localSwitch(list, "小图标里显示时间", "多显示一个时间（每分钟重画一小块，想省电就别开）。默认关。", MiniStatusService.KEY_CLOCK, false);
             } else {
                 fillAppGridSettings(list);
                 localChoice(list, "图标样式", "长按应用图标可为单个应用更换图标。", "iconstyle", ICONSTYLE_L, 0, 0);
@@ -3134,6 +3147,7 @@ public class HomeActivity extends Activity {
                 // 壁纸 / 图标的样子变了：趁还在设置页，在后台先做好，回主页时直接用
                 if ("wallmode".equals(key) || "wallpaperdim".equals(key)) Theme.prepareAsync(HomeActivity.this, null);
                 if ("iconstyle".equals(key) || "size".equals(key)) reload();
+                if (MiniStatusService.KEY_POS.equals(key)) MiniStatusService.sync(HomeActivity.this, true);
             }
         });
         ((LinearLayout) r.getTag()).addView(vb);
@@ -3145,6 +3159,7 @@ public class HomeActivity extends Activity {
         if ("size".equals(key)) showSettings();
         if ("wallmode".equals(key) || "wallpaperdim".equals(key)) Theme.prepareAsync(HomeActivity.this, null);
         if ("iconstyle".equals(key) || "size".equals(key)) reload();
+        if (MiniStatusService.KEY_POS.equals(key)) MiniStatusService.sync(this, true);
     }
 
     /** 界面风格：经典（照 Kobo）/ 方块（底部四个标签、卡片式首页）。 */
@@ -3207,8 +3222,12 @@ public class HomeActivity extends Activity {
                     if (mainTab == TAB_LIB) mainTab = TAB_HOME;
                 }
                 if ("statusbar".equals(key)) {
+                    StatusBarService.syncPolicy(HomeActivity.this, on);
                     if (on) StatusBarService.start(HomeActivity.this);
                     else { StatusBarService.setSuppressed(false); StatusBarService.stop(HomeActivity.this); }
+                }
+                if (MiniStatusService.KEY_ON.equals(key) || MiniStatusService.KEY_CLOCK.equals(key) || "statusbar".equals(key)) {
+                    MiniStatusService.sync(HomeActivity.this, true);
                 }
                 if (Blocks.CAPS_KEY.equals(key) && blocks != null) { showSettings(); changed(); }   // 英文小字：方块的页面要重搭
             }

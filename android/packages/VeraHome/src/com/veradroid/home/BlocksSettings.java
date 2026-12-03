@@ -112,7 +112,7 @@ final class BlocksSettings {
             + "|" + st.get("bton") + "|" + st.get("btdev") + "|" + st.get("btaudio") + "|" + st.get("usbmtp")
             + "|" + st.get("usbconn") + "|" + st.get("extpwr") + "|" + st.get("charging") + "|" + Transfer.get(a).running()
             + "|" + prefs.getInt("xfer_idle", 30) + (HostLink.isKobo() ? "" : "|" + AdbWifi.on() + "|" + BlocksHome.storageUsed());
-        case BlocksHome.S_UI: return prefs.getString("name", "VeraDroid") + "|" + prefs.getString("quick", "") + "|" + prefs.getString("panelname", "") + "|" + Fonts.weight(a) + "|" + Blocks.caps(a) + "|" + Blocks.anim(a) + "|" + Blocks.on(a) + "|" + prefs.getInt("size", 1);
+        case BlocksHome.S_UI: return prefs.getString("name", "VeraDroid") + "|" + prefs.getString("quick", "") + "|" + prefs.getString("panelname", "") + "|" + Fonts.weight(a) + "|" + Blocks.caps(a) + "|" + Blocks.anim(a) + "|" + Blocks.on(a) + "|" + prefs.getInt("size", 1) + "|" + prefs.getBoolean("statusbar", true);
         case BlocksHome.S_LAYOUT:
         case BlocksHome.S_WALLPAPER: return a.settingsSig() + "|" + Theme.version();
         case BlocksHome.S_PERFORMANCE: return cfg + "|" + prefs.getInt(Cleaner.LIMIT_KEY, Cleaner.defaultLimit()) + "|" + compileSummary();
@@ -532,6 +532,7 @@ final class BlocksSettings {
             @Override public void onToggle(boolean on) { prefs.edit().putBoolean(Blocks.CAPS_KEY, on).commit(); h.show(BlocksHome.S_UI); a.changed(); } })));
         add(ui, Blocks.row(a, "桌面动画", "E-ink animation", new Blocks.Stepper(a, Blocks.ANIM_L, Blocks.anim(a), new Blocks.Stepper.Listener() {
             @Override public void onStep(int i) { prefs.edit().putInt(Blocks.ANIM_KEY, i).apply(); } })));
+        addMiniStatus(c);
         if (kobo) {
             addTopic(c, "布局与图标", "应用网格 · 排序 · 图标", BlocksHome.S_LAYOUT);
             addTopic(c, "壁纸与状态栏", "壁纸 · 界面字重 · 状态栏", BlocksHome.S_WALLPAPER);
@@ -540,6 +541,37 @@ final class BlocksSettings {
                 @Override public void onClick(View v) { h.openCat(3); } }), Blocks.gap(a, 14));
         }
         return shell("System / appearance", "桌面与外观", c);
+    }
+
+    /**
+     * 角落小状态（MiniStatusService）：Wi-Fi / 电量小图标，默认关；完整状态栏开着时服务自己不画。
+     * 和状态栏 / 导航栏同属“桌面与外观”，三项都只改偏好并让服务按新设置重搭。
+     */
+    private void addMiniStatus(LinearLayout c) {
+        LinearLayout g = group(c, "角落小状态");
+        final boolean sbOn = prefs.getBoolean("statusbar", true);
+        add(g, Blocks.row(a, "显示 Wi-Fi / 电量小图标",
+                sbOn ? "状态栏开着时不显示；关掉“壁纸与状态栏”里的状态栏后生效。默认关。" : "点 Wi-Fi 图标可以开 / 关 Wi-Fi；只在状态变化时重画。默认关。",
+                toggle(prefs.getBoolean(MiniStatusService.KEY_ON, false), new Icons.Toggle.Listener() {
+                    @Override public void onToggle(boolean on) {
+                        prefs.edit().putBoolean(MiniStatusService.KEY_ON, on).commit();
+                        MiniStatusService.sync(a, true);
+                    }
+                })));
+        add(g, Blocks.row(a, "小图标位置", "Screen corner", new Blocks.Stepper(a, MiniLogic.POS_LABELS,
+                MiniLogic.clampPos(prefs.getInt(MiniStatusService.KEY_POS, MiniLogic.TOP_RIGHT)), new Blocks.Stepper.Listener() {
+                    @Override public void onStep(int i) {
+                        prefs.edit().putInt(MiniStatusService.KEY_POS, i).commit();
+                        MiniStatusService.sync(a, true);
+                    }
+                }).wrap()));
+        add(g, Blocks.row(a, "小图标里显示时间", "Clock in the mini status",
+                toggle(prefs.getBoolean(MiniStatusService.KEY_CLOCK, false), new Icons.Toggle.Listener() {
+                    @Override public void onToggle(boolean on) {
+                        prefs.edit().putBoolean(MiniStatusService.KEY_CLOCK, on).commit();
+                        MiniStatusService.sync(a, true);
+                    }
+                })));
     }
 
     // ------------------------------------------------------------------ 3. 电源与省电

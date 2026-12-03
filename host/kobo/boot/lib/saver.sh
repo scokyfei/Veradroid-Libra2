@@ -54,3 +54,48 @@ saver_cmd() {
     done) rm -rf $X/saver $X/saver.tmp $X/ctl/saver.listed ;;
     esac
 }
+
+# 屏保图片的格式（和桌面 SaverFormat.EXTS 一样，不分大小写）：宿主能直接画的 PNG / JPEG / GIF / BMP，
+# 桌面转过缓存的 webp / heic 等也认；真正的格式看文件头（sleep.sh 画之前会判断能不能画）。
+SAVER_EXTS='png jpg jpeg jpe jfif bmp gif webp heic heif avif tif tiff'
+SAVER_CACHE=$SYS/data/media/0/Screensaver/.vd-cache
+saver_is_img() {   # $1 = 文件名：扩展名在 SAVER_EXTS 里（不分大小写），不以 . 开头，不含路径
+    case "${1##*/}" in .*|*/*|*\\*) return 1 ;; *.*) ;; *) return 1 ;; esac
+    se=$(printf '%s' "${1##*.}" | tr 'A-Z' 'a-z')
+    case " $SAVER_EXTS " in *" $se "*) return 0 ;; esac
+    return 1
+}
+
+# 屏保页的“删除”：删 Kobo 盘 .adds/Veradroid-Libra2/screensaver 里的一张图（Android 看不到那个文件夹，只能宿主删）
+# + 它的转换缓存（.vd-cache/vd-<名字>.png 和 .src）+ 给桌面看的临时副本（$X/saver/）和 .cached / .skipped 里的那一行。
+# 只删这一个名字：Android 的 Screensaver/<名字>（sd-）和它的缓存是另一份，不碰。名字必须是普通屏保图片文件名
+# （不含 / \ ..、不以 . 开头、扩展名在 SAVER_EXTS 里、不是 default.png），软链不删；没有这个文件算已经删好。
+# 从桌面经 wa 请求 saverdel 来（webadmin.sh），输出写给桌面看：ok=1 / error=name / error=rm。
+saver_delete() {
+    sdn_=$1
+    case "$sdn_" in ''|*/*|*\\*|.*|..) echo "error=name"; return 0 ;; esac
+    [ "$(printf '%s' "$sdn_" | tr -d '\000-\037\177')" = "$sdn_" ] || { echo "error=name"; return 0; }
+    saver_is_img "$sdn_" || { echo "error=name"; return 0; }
+    case "$sdn_" in default.png|default.PNG) echo "error=name"; return 0 ;; esac
+    [ -L "$VD/screensaver" ] && { echo "error=name"; return 0; }
+    sdf_=$VD/screensaver/$sdn_
+    if [ -L "$sdf_" ]; then echo "error=name"; return 0; fi
+    if [ -e "$sdf_" ]; then
+        [ -f "$sdf_" ] || { echo "error=name"; return 0; }
+        rm -f "$sdf_" 2>/dev/null
+        if [ -e "$sdf_" ]; then t "screensaver: could not delete $sdf_"; echo "error=rm"; return 0; fi
+    fi
+    # 缓存目录可能是软链（Screensaver 是 Android 可写的 777 目录）：软链时不清缓存，免得删到别处。
+    sdc_=$SAVER_CACHE
+    if [ -L "$SYS/data/media/0/Screensaver" ] || [ -L "$SAVER_CACHE" ]; then sdc_=; fi
+    if [ -n "$sdc_" ]; then rm -f "$sdc_/vd-$sdn_.png" "$sdc_/vd-$sdn_.png.src" 2>/dev/null; fi
+    rm -f "$X/saver/$sdn_" 2>/dev/null
+    for sdl_ in .skipped .cached; do
+        [ -f "$X/saver/$sdl_" ] || continue
+        SDN=$sdn_ awk -F'\t' 'BEGIN { n = ENVIRON["SDN"] } $1 != n' "$X/saver/$sdl_" > "$X/saver/$sdl_.new" 2>/dev/null && cat "$X/saver/$sdl_.new" > "$X/saver/$sdl_" 2>/dev/null
+        rm -f "$X/saver/$sdl_.new" 2>/dev/null
+    done
+    t "screensaver: deleted screensaver/$sdn_ (and its converted copy)"
+    echo "ok=1"
+    return 0
+}

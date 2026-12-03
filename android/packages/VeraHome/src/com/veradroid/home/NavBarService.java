@@ -44,10 +44,35 @@ public class NavBarService extends Service {
     private int builtDpi;
     private int retries;
     private boolean destroyed;
+    private final android.os.Handler retryHandler = new android.os.Handler(android.os.Looper.getMainLooper());
 
+    /** 显示密度 / 方向变了：TYPE_NAVIGATION_BAR 只重搭按键；overscan 退路还要更新高度和底部位置。 */
     @Override public void onConfigurationChanged(android.content.res.Configuration c) {
         super.onConfigurationChanged(c);
-        if (bar instanceof android.widget.FrameLayout && c.densityDpi != builtDpi && !overscanUsed) {
+        if (overscanUsed && bar != null && wm != null) {
+            int h = Ui.dp(this, HEIGHT_DP);
+            android.util.DisplayMetrics real = new android.util.DisplayMetrics();
+            wm.getDefaultDisplay().getRealMetrics(real);
+            if (c.densityDpi != builtDpi && bar instanceof LinearLayout) {
+                builtDpi = c.densityDpi;
+                LinearLayout wrap = (LinearLayout) bar;
+                wrap.removeAllViews();
+                wrap.addView(build(h), new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, h));
+            }
+            android.view.ViewGroup.LayoutParams vlp = bar.getLayoutParams();
+            if (vlp instanceof WindowManager.LayoutParams) {
+                WindowManager.LayoutParams lp = (WindowManager.LayoutParams) vlp;
+                lp.height = h;
+                lp.y = real.heightPixels - h;
+                try {
+                    wm.updateViewLayout(bar, lp);
+                    setOverscanBottom(h);
+                } catch (Throwable t) {
+                    Log.w(TAG, "updateViewLayout overscan failed: " + t);
+                }
+            }
+        } else if (bar instanceof android.widget.FrameLayout && c.densityDpi != builtDpi && !overscanUsed) {
+            // 窗口不撤（系统里只能有一个导航栏窗口），只把里面的按键按新密度重搭
             builtDpi = c.densityDpi;
             android.widget.FrameLayout f = (android.widget.FrameLayout) bar;
             f.removeAllViews();
@@ -59,6 +84,7 @@ public class NavBarService extends Service {
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (mode(this) == 0) { stopSelf(); return START_NOT_STICKY; }
+        retries = 0;
         show();
         return START_STICKY;
     }
@@ -86,9 +112,9 @@ public class NavBarService extends Service {
             bar = sys;
             return;
         } catch (Throwable t) {
-            if (String.valueOf(t.getMessage()).contains("already exists") && retries++ < 3) {
+            if (String.valueOf(t.getMessage()).contains("already exists") && retries++ < 6) {
                 Log.w(TAG, "nav bar window still there, retrying: " + t);
-                new android.os.Handler().postDelayed(new Runnable() { @Override public void run() { show(); } }, 700);
+                retryHandler.postDelayed(new Runnable() { @Override public void run() { show(); } }, 700);
                 return;
             }
             Log.w(TAG, "TYPE_NAVIGATION_BAR not allowed, falling back to overscan: " + t);
@@ -192,18 +218,29 @@ public class NavBarService extends Service {
         } catch (Throwable t) { Log.w(TAG, "overscan check failed: " + t); }
     }
 
-    /** IWindowManager.setOverscan(display 0, 0, 0, 0, bottom): apps lay out above the bar instead of under it. */
+    /** IWindowManager.setOverscan(display 0, left, top, right, bottom): apps lay out above the bar instead of under it. */
     private void setOverscanBottom(int px) {
         try {
+            int l = 0, t = 0, r = 0;
+            try {
+                android.view.Display d = ((WindowManager) getSystemService(WINDOW_SERVICE)).getDefaultDisplay();
+                Class<?> dic = Class.forName("android.view.DisplayInfo");
+                Object info = dic.newInstance();
+                android.view.Display.class.getMethod("getDisplayInfo", dic).invoke(d, info);
+                l = dic.getField("overscanLeft").getInt(info);
+                t = dic.getField("overscanTop").getInt(info);
+                r = dic.getField("overscanRight").getInt(info);
+            } catch (Throwable ignored) { }
             Class<?> g = Class.forName("android.view.WindowManagerGlobal");
             Object wms = g.getMethod("getWindowManagerService").invoke(null);
             wms.getClass().getMethod("setOverscan", int.class, int.class, int.class, int.class, int.class)
-                .invoke(wms, 0, 0, 0, 0, px);
+                .invoke(wms, 0, l, t, r, px);
         } catch (Throwable t) { Log.w(TAG, "setOverscan failed: " + t); }
     }
 
     @Override public void onDestroy() {
         destroyed = true;
+        retryHandler.removeCallbacksAndMessages(null);
         if (bar != null) {
             try { wm.removeViewImmediate(bar); } catch (Throwable ignored) { }
             bar = null;

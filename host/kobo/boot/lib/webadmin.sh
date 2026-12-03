@@ -32,10 +32,16 @@ wa_request() {
     fi
     req=$(head -c 9000 "$f" 2>/dev/null)
     rm -f "$f"
-    l1=$(printf '%s\n' "$req" | sed -n 1p | tr -cd 'A-Za-z0-9 ._-' | cut -c1-160)
+    raw1=$(printf '%s\n' "$req" | sed -n 1p | tr -d '\r')
+    l1=$(printf '%s\n' "$raw1" | tr -cd 'A-Za-z0-9 ._-' | cut -c1-160)
     l2=$(printf '%s\n' "$req" | sed -n 2p | tr -d '\r')
     verb=${l1%% *}; arg=
     [ "$verb" = "$l1" ] || arg=${l1#* }
+    # 屏保文件名可能是中文 / 空格：saverdel 的 arg 不能用上面的 ASCII 过滤，只去掉控制字符；
+    # 路径 / .. / 软链 / 扩展名由 saver.sh 的 saver_delete 严格校验（行首动词已经过 ASCII 过滤）。
+    if [ "$verb" = saverdel ]; then
+        arg=$(printf '%s\n' "$raw1" | sed -n 's/^saverdel //p' | tr -d '\000-\037\177' | cut -c1-200)
+    fi
     mkdir -p "$WA_OUT" && chown 0:0 "$WA_OUT" && chmod 711 "$WA_OUT" || return 1
     # 只清理已完成的结果（*.out）；正在写的 *.tmp* 一个都不碰
     ls -t "$WA_OUT"/*.out 2>/dev/null | tail -n +13 | while read -r o; do
@@ -79,6 +85,7 @@ wa_do() {
     storageresize) case "$arg" in ''|*[!0-9]*) echo "error=nan" ;; *) type st_request >/dev/null 2>&1 && st_request "$arg" || echo "error=notool" ;; esac | wa_put "$n" "$u" ;;
     storageauto)   case "$arg" in 0|1) type st_cmd >/dev/null 2>&1 && st_cmd auto "$arg" >/dev/null 2>&1; echo "ok=1"; type st_info >/dev/null 2>&1 && st_info ;; *) echo "error=bad value" ;; esac | wa_put "$n" "$u" ;;
     wifipsk)       wa_wifipsk "$arg" "$data" | wa_put "$n" "$u" ;;
+    saverdel)      { case "$arg" in '') echo "error=name" ;; *) type saver_delete >/dev/null 2>&1 && saver_delete "$arg" || echo "error=unknown" ;; esac; } | wa_put "$n" "$u" ;;
     libput)        wa_libput "$arg" "$u" "$data" | wa_put "$n" "$u" ;;
     diagget)       wa_diagget "$n" "$u" ;;
     adbstart)      echo "adb.error=noipv6" | wa_put "$n" "$u" ;;

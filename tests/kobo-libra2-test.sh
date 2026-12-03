@@ -850,5 +850,89 @@ else
     fail "appprofiles.conf: unsupported key or empty token"
 fi
 
+# 16. Batch 3 regression: reader import (3A), VeraIME (3B), Kobo integration + saver delete / transparent (3C-2).
+b3_need() { grep -qE "$2" "$1" || fail "Batch 3: $3 (missing in ${1#$TOP/})"; }
+b3_file() { [ -f "$1" ] || fail "Batch 3: missing ${1#$TOP/}"; }
+J=$TOP/android/packages/VeraHome/src/com/veradroid/home
+
+# -- 3A reader import
+b3_file "$J/Mobi.java"
+b3_need "$J/Epub.java" 'readLimitedEntry' 'Epub.readLimitedEntry lost'
+b3_need "$J/Epub.java" 'decodeText' 'Epub.decodeText lost'
+b3_need "$J/Epub.java" 'withVolumes' 'Epub.withVolumes lost'
+b3_need "$J/ReaderActivity.java" 'Ui\.lowExecutor' 'Reader Ui.lowExecutor lost'
+b3_need "$J/ReaderActivity.java" 'vmarginDp' 'Reader vmarginDp lost'
+b3_need "$J/ReaderActivity.java" 'footStatus' 'Reader footStatus lost'
+b3_need "$J/ReaderActivity.java" 'showImage' 'Reader showImage lost'
+b3_need "$J/ReaderTurn.java" 'prevStartNear' 'ReaderTurn.prevStartNear lost'
+b3_need "$J/ReaderTurn.java" 'markerLimit' 'ReaderTurn.markerLimit lost'
+
+# -- 3B VeraIME
+b3_need "$TOP/android/packages/VeraIME/AndroidManifest.xml" 'versionCode="70"' 'VeraIME versionCode != 70'
+b3_need "$TOP/android/packages/VeraIME/AndroidManifest.xml" 'versionName="0\.25\.10"' 'VeraIME versionName != 0.25.10'
+I=$TOP/android/packages/VeraIME/src/com/veradroid/ime
+b3_need "$I/VeraImeService.java" 'onTrimMemory' 'VeraImeService.onTrimMemory lost'
+b3_need "$I/VeraImeService.java" 'pinyin\.tsv' 'VeraIME pinyin.tsv fallback lost'
+b3_need "$I/VeraImeService.java" 'onShiftClick' 'VeraIME onShiftClick lost'
+b3_need "$I/VeraImeService.java" 'rowH = Math\.max\(dp\(38\), kbH / 4\)' 'VeraIME landscape 4-row sizing lost'
+b3_need "$I/PinyinDict.java" 'checkRange' 'PinyinDict.checkRange lost'
+b3_need "$I/PinyinDict.java" 'fromTsv' 'PinyinDict.fromTsv lost'
+b3_file "$TOP/tools/kobo/build-veraime.sh"
+sh -n "$TOP/tools/kobo/build-veraime.sh" || fail "Batch 3: tools/kobo/build-veraime.sh syntax"
+
+# -- 3C Kobo integration
+b3_need "$J/BlocksFiles.java" 'migrateReaderPrefs' 'BlocksFiles.migrateReaderPrefs lost'
+b3_need "$J/BlocksFiles.java" 'copyTree' 'BlocksFiles.copyTree lost'
+b3_need "$J/BlocksFiles.java" 'deleteTree' 'BlocksFiles.deleteTree lost'
+b3_need "$J/Lib.java" 'removeFromRecent' 'Lib.removeFromRecent lost'
+b3_need "$J/Panel.java" 'sleepnow' 'Panel sleepnow lost'
+b3_need "$J/BlocksPanel.java" 'sleepnow' 'BlocksPanel sleepnow lost'
+b3_need "$TOP/host/kobo/boot/lib/cmd.sh" 'sleep\|sleepnow' 'cmd.sh sleep/sleepnow lost'
+b3_need "$J/VeraDialog.java" 'Gravity\.TOP' 'VeraDialog top gravity lost'
+b3_file "$J/ConnGate.java"
+b3_need "$J/Transfer.java" 'ConnGate' 'Transfer does not use ConnGate'
+b3_file "$J/MiniLogic.java"
+b3_file "$J/MiniStatusService.java"
+b3_file "$J/SaverDelete.java"
+b3_need "$J/StatusBarService.java" 'policy_control' 'StatusBarService immersive policy sync lost'
+b3_need "$J/StatusBarService.java" 'TYPE_STATUS_BAR' 'StatusBarService status-bar reserve lost'
+b3_need "$J/SaverDelete.java" 'deletable' 'SaverDelete.deletable lost'
+b3_need "$TOP/host/kobo/boot/lib/settings.sh" 'KFB_SAVER_TRANS=0' 'settings.sh KFB_SAVER_TRANS default lost'
+b3_need "$TOP/host/kobo/boot/lib/webadmin.sh" 'saverdel' 'webadmin.sh saverdel verb lost'
+b3_need "$TOP/host/kobo/boot/lib/sleep.sh" 'KFB_SAVER_TRANS' 'sleep.sh transparent screensaver lost'
+
+# Fake-root behavioural check: saver_delete deletes a valid image + its cache, and refuses ../ and symlinks.
+check_b3_saver_delete() (
+    set +eu
+    D=$T/b3-saver; VD=$D/vd; X=$D/x; SYS=$D/sys
+    rm -rf "$D"; mkdir -p "$VD/screensaver" "$X/saver" "$X/ctl" "$SYS/data/media/0/Screensaver/.vd-cache" || exit 1
+    . "$TOP/host/kobo/boot/lib/saver.sh" || exit 1
+    t() { :; }
+    printf 'x' > "$VD/screensaver/a.jpg"
+    printf 'x' > "$VD/screensaver/keep.png"
+    printf 'x' > "$VD/screensaver/victim.png"
+    ln -s "$D/outside" "$VD/screensaver/link.png"; printf 'outside' > "$D/outside"
+    printf 'c' > "$SYS/data/media/0/Screensaver/.vd-cache/vd-a.jpg.png"
+    printf '1 2' > "$SYS/data/media/0/Screensaver/.vd-cache/vd-a.jpg.png.src"
+    printf 'x' > "$X/saver/a.jpg"
+    printf 'a.jpg\nkeep.png\n' > "$X/saver/.cached"
+    printf 'a.jpg\t9\tsize\nkeep.png\t3\tsize\n' > "$X/saver/.skipped"
+    [ "$(saver_delete a.jpg)" = "ok=1" ] || exit 1
+    [ ! -e "$VD/screensaver/a.jpg" ] || exit 1
+    [ ! -e "$SYS/data/media/0/Screensaver/.vd-cache/vd-a.jpg.png" ] || exit 1
+    [ ! -e "$SYS/data/media/0/Screensaver/.vd-cache/vd-a.jpg.png.src" ] || exit 1
+    [ ! -e "$X/saver/a.jpg" ] || exit 1
+    ! grep -q '^a.jpg' "$X/saver/.cached" || exit 1
+    ! grep -q '^a.jpg' "$X/saver/.skipped" || exit 1
+    [ -f "$VD/screensaver/keep.png" ] && grep -q '^keep.png' "$X/saver/.cached" || exit 1
+    case "$(saver_delete ../victim.png)" in error=name*) ;; *) exit 1 ;; esac
+    [ -f "$VD/screensaver/victim.png" ] || exit 1
+    case "$(saver_delete link.png)" in error=name*) ;; *) exit 1 ;; esac
+    [ -f "$D/outside" ] || exit 1
+    exit 0
+)
+if check_b3_saver_delete; then ok "Batch 3C: saver_delete fake-root deletes image+cache, rejects ../ and symlinks"
+else fail "Batch 3C: saver_delete fake-root behaviour wrong"; fi
+
 [ "$FAIL" -eq 0 ] || exit 1
 echo "ALL KOBO LIBRA 2 STATIC CHECKS PASSED"

@@ -25,7 +25,7 @@ need   display/epd.c "line\[0\] == 'H' && line\[1\] == ' '" 'the bridge understa
 if command -v python3 >/dev/null 2>&1 && command -v javac >/dev/null 2>&1 && javac -version >/dev/null 2>&1; then
     o=${TMPDIR:-/tmp}/vd-note-jvm.$$; rm -rf $o; mkdir -p $o/epubs
     python3 tests/reader/gen_note_epubs.py $o/epubs || fail=1
-    javac -encoding UTF-8 -nowarn -d $o $S/Epub.java $H/tests-jvm/com/veradroid/home/EpubNoteTest.java 2>&1 | grep -v '^Note'
+    javac -encoding UTF-8 -nowarn -d $o $S/Epub.java $S/Mobi.java $H/tests-jvm/com/veradroid/home/EpubNoteTest.java 2>&1 | grep -v '^Note'
     java -cp $o com.veradroid.home.EpubNoteTest $o/epubs || fail=1
     rm -rf $o
 else

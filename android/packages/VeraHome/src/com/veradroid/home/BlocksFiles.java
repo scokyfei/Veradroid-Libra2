@@ -64,7 +64,7 @@ final class BlocksFiles {
 
     String sig() { return String.valueOf(BlocksHome.storageUsed()); }
 
-    void showSeg(int s) { seg = s; page = 0; if (segBar != null) segBar.select(s); render(); }
+    void showSeg(int s) { if (s != seg) endSelectQuiet(); seg = s; page = 0; if (segBar != null) segBar.select(s); render(); }
 
     /** 点“文件”标签时已经在文件页：回到书籍的最上层。 */
     boolean toRoot() {
@@ -104,7 +104,7 @@ final class BlocksFiles {
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(16), 0, dp(16), dp(6));
         segBar = new Blocks.SegBar(a, SEGS, seg, new Blocks.SegBar.Listener() {
-            @Override public void onPick(int i) { seg = i; page = 0; render(); a.changed(); }
+            @Override public void onPick(int i) { if (i != seg) endSelectQuiet(); seg = i; page = 0; render(); a.changed(); }
         });
         box.addView(segBar, Blocks.match());
         // 路径条：左边路径，右边条数
@@ -287,7 +287,7 @@ final class BlocksFiles {
         String m = it.meta();
         if (m != null && m.length() > 0) r.addView(Ui.text(a, m, 13, false));
         final File f = it.file();
-        if (selecting && f != null && !it.folder()) {
+        if (selecting && f != null) {
             boolean on = picked.contains(f.getAbsolutePath());
             View box = new View(a);
             box.setBackground(on ? Blocks.plainFilled(a) : Blocks.plain(a));
@@ -297,10 +297,10 @@ final class BlocksFiles {
         }
         r.setClickable(true);
         r.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) {
-            if (selecting && f != null && !it.folder()) { String k = f.getAbsolutePath(); if (!picked.remove(k)) picked.add(k); render(); return; }
+            if (selecting && f != null) { String k = f.getAbsolutePath(); if (!picked.remove(k)) picked.add(k); render(); return; }
             it.open();
         } });
-        if (f != null && !it.folder() && seg != 3) r.setOnLongClickListener(new View.OnLongClickListener() { @Override public boolean onLongClick(View v) { fileMenu(it); return true; } });
+        if (f != null && seg != 3) r.setOnLongClickListener(new View.OnLongClickListener() { @Override public boolean onLongClick(View v) { fileMenu(it); return true; } });
         else Blocks.fast(r);
         return r;
     }
@@ -309,7 +309,7 @@ final class BlocksFiles {
 
     private void menu() {
         final String[] items = { "搜索…", query.length() > 0 ? "清除搜索" : null, "排序：" + new String[] { "名称", "时间", "大小" }[sortBy] + "（点一下换）",
-            selecting ? "结束多选" : "多选（批量移动 / 删除）", "更多…" };
+            seg == 3 ? null : (selecting ? "结束多选" : "多选（批量移动 / 删除）"), "更多…" };
         final List<String> shown = new ArrayList<String>();
         for (String x : items) if (x != null) shown.add(x);
         new VeraDialog.Builder(a).items(shown.toArray(new String[0]), new VeraDialog.OnPick() { @Override public void onPick(int w) {
@@ -339,21 +339,60 @@ final class BlocksFiles {
 
     private void fileMenu(final Item it) {
         final File f = it.file();
-        new VeraDialog.Builder(a).title(f.getName()).items(new String[] { "打开", "重命名…", "移动到…", "删除…", "多选" }, new VeraDialog.OnPick() {
-            @Override public void onPick(int w) {
-                List<String> one = new ArrayList<String>(); one.add(f.getAbsolutePath());
-                switch (w) {
-                case 0: it.open(); break;
-                case 1: renameDialog(f); break;
-                case 2: moveDialog(one); break;
-                case 3: deleteDialog(one); break;
-                default: selecting = true; picked.clear(); picked.add(f.getAbsolutePath()); render(); a.changed(); break;
-                }
-            }
+        final List<String> opts = new ArrayList<String>();
+        final List<Runnable> acts = new ArrayList<Runnable>();
+        final List<String> one = new ArrayList<String>(); one.add(f.getAbsolutePath());
+        opts.add("打开"); acts.add(new Runnable() { @Override public void run() { it.open(); } });
+        opts.add("重命名…"); acts.add(new Runnable() { @Override public void run() { renameDialog(f); } });
+        opts.add("移动到…"); acts.add(new Runnable() { @Override public void run() { moveDialog(one); } });
+        if (seg == 0) {
+            opts.add("从最近移除（保留文件）"); acts.add(new Runnable() { @Override public void run() {
+                Lib.removeFromRecent(a, f.getAbsolutePath());
+                render(); a.changed();
+                VeraToast.show(a, "已从最近阅读移除（文件已保留）");
+            } });
+        }
+        opts.add("删除…"); acts.add(new Runnable() { @Override public void run() { deleteDialog(one); } });
+        opts.add("多选"); acts.add(new Runnable() { @Override public void run() { selecting = true; picked.clear(); picked.add(f.getAbsolutePath()); render(); a.changed(); } });
+        new VeraDialog.Builder(a).title(f.getName()).items(opts.toArray(new String[0]), new VeraDialog.OnPick() {
+            @Override public void onPick(int w) { acts.get(w).run(); }
         }).negative("取消", null).show();
     }
 
+    private static boolean inLibrary(File f) {
+        if (f == null) return false;
+        String p = f.getAbsolutePath();
+        return p.equals(Transfer.KINDLE) || p.startsWith(Transfer.KINDLE + "/")
+            || p.equals("/data/media/0/KoboBooks") || p.startsWith("/data/media/0/KoboBooks/");
+    }
+
+    /** 统一拦截受保护路径、符号链接与只读目录（宿主脚本/SSH/Kobo 自带字体等）。 */
+    private static String blockedWhy(File f) {
+        if (f == null) return "文件不存在";
+        if (WebAdmin.isLink(f)) return "不能操作符号链接";
+        if (WebAdmin.isProtected(f.getName())) return "受保护的系统文件，不能修改或删除";
+        File parent = f.getParentFile();
+        if (parent != null && !isLibraryRoot(parent)) {
+            if (inLibrary(f)) {
+                String ro = WebAdmin.readOnlyWhy("kindle", parent);
+                if (ro != null) return ro;
+            } else if (parent.getPath().equals("/data/media/0") || parent.getPath().startsWith("/data/media/0/")) {
+                String ro = WebAdmin.readOnlyWhy("sdcard", parent);
+                if (ro != null) return ro;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isLibraryRoot(File f) {
+        if (f == null) return false;
+        String p = f.getAbsolutePath();
+        return p.equals(Transfer.KINDLE) || p.equals("/data/media/0/KoboBooks");
+    }
+
     private void renameDialog(final File f) {
+        String why = blockedWhy(f);
+        if (why != null) { VeraToast.show(a, why); return; }
         final android.widget.EditText in = new android.widget.EditText(a);
         in.setSingleLine(true);
         in.setTextSize(18);
@@ -362,54 +401,193 @@ final class BlocksFiles {
         in.setPadding(dp(12), dp(10), dp(12), dp(10));
         in.setText(f.getName());
         new VeraDialog.Builder(a).title("重命名").view(in).negative("取消", null).positive("改名", new Runnable() { @Override public void run() {
-            String n = in.getText().toString().trim();
-            if (n.length() == 0 || n.contains("/") || n.equals(f.getName())) return;
-            File to = new File(f.getParentFile(), n);
+            String raw = in.getText().toString().trim();
+            File parent = f.getParentFile();
+            if (parent == null || raw.length() == 0 || raw.equals(f.getName())) return;
+            String n = WebAdmin.checkName(raw);
+            if (n == null) { VeraToast.show(a, "新名字不能用（不能以点开头、含非法字符或为脚本/受保护文件名）"); return; }
+            File to = new File(parent, n);
             if (to.exists()) { VeraToast.show(a, "已经有同名的文件"); return; }
+            String oldPath = f.getAbsolutePath();
             if (!f.renameTo(to)) { VeraToast.show(a, "改不了名（权限或只读）"); return; }
-            changedOnDisk(f.getParentFile());
+            if (to.isDirectory()) migrateReaderPrefsDir(a, new File(oldPath), to);
+            else if (Lib.isBook(f.getName()) || Lib.isBook(n)) migrateReaderPrefs(a, oldPath, to.getAbsolutePath());
+            changedOnDisk(parent);
         } }).show();
+    }
+
+    private static boolean isSameOrSubDir(File src, File dst) {
+        if (src == null || dst == null) return false;
+        try {
+            String sp = src.getCanonicalPath();
+            String dp = dst.getCanonicalPath();
+            return dp.equals(sp) || dp.startsWith(sp + File.separator);
+        } catch (Throwable t) {
+            String sp = src.getAbsolutePath();
+            String dp = dst.getAbsolutePath();
+            return dp.equals(sp) || dp.startsWith(sp + "/");
+        }
     }
 
     /** 移动到：Books、下载、Kobo 书库三个地方之一。 */
     private void moveDialog(final List<String> paths) {
-        if (paths.isEmpty()) { VeraToast.show(a, "还没选文件"); return; }
+        if (paths.isEmpty()) { VeraToast.show(a, "还没选文件或文件夹"); return; }
         final String[][] r = roots();
         String[] names = new String[r.length];
         for (int i = 0; i < r.length; i++) names[i] = r[i][0];
-        new VeraDialog.Builder(a).title("把 " + paths.size() + " 个文件移动到").items(names, new VeraDialog.OnPick() { @Override public void onPick(final int w) {
-            new VeraDialog.Builder(a).title("确认移动").message(paths.size() + " 个文件移动到“" + r[w][0] + "”。").negative("取消", null)
+        new VeraDialog.Builder(a).title("把 " + paths.size() + " 项移动到").items(names, new VeraDialog.OnPick() { @Override public void onPick(final int w) {
+            final File dir = new File(r[w][1]);
+            for (String p : paths) {
+                File f = new File(p);
+                if (f.isDirectory() && isSameOrSubDir(f, dir)) {
+                    VeraToast.show(a, "不能把文件夹移动到自身或子目录内");
+                    return;
+                }
+            }
+            new VeraDialog.Builder(a).title("确认移动").message(paths.size() + " 项移动到“" + r[w][0] + "”。").negative("取消", null)
                 .positive("移动", new Runnable() { @Override public void run() {
-                    int ok = 0;
-                    File dir = new File(r[w][1]);
-                    dir.mkdirs();
-                    for (String p : paths) {
-                        File f = new File(p), to = new File(dir, f.getName());
-                        if (to.exists()) continue;
-                        if (f.renameTo(to) || (copy(f, to) && f.delete())) ok++;
-                    }
-                    VeraToast.show(a, "移动了 " + ok + " / " + paths.size() + " 个");
+                    final List<String> copyPaths = new ArrayList<String>(paths);
+                    VeraToast.show(a, "正在移动 " + copyPaths.size() + " 项…");
                     endSelectQuiet();
-                    changedOnDisk(dir);
+                    new Thread(new Runnable() { @Override public void run() {
+                        int ok = 0, skipped = 0, blocked = 0, selfErr = 0, srcLeft = 0;
+                        dir.mkdirs();
+                        boolean strictName = Transfer.isKindleRoot(dir);
+                        for (String p : copyPaths) {
+                            File f = new File(p);
+                            if (!f.exists() || blockedWhy(f) != null || (strictName && (WebAdmin.checkName(f.getName()) == null || (!f.isDirectory() && Transfer.isScript(f.getName()))))) {
+                                blocked++;
+                                continue;
+                            }
+                            if (f.isDirectory() && isSameOrSubDir(f, dir)) {
+                                selfErr++;
+                                continue;
+                            }
+                            File to = new File(dir, f.getName());
+                            if (to.exists()) { skipped++; continue; }
+                            boolean movedOk = false;
+                            File finalTo = to;
+                            if (f.isDirectory()) {
+                                if (f.renameTo(to)) {
+                                    movedOk = true;
+                                } else if (copyTree(f, to)) {
+                                    // Copy succeeded: keep destination intact even if source cleanup is partial.
+                                    movedOk = true;
+                                    if (!deleteTree(f, null)) srcLeft++;
+                                } else {
+                                    // Copy failed: remove partial destination so retries are not blocked.
+                                    deleteTree(to, null);
+                                }
+                                if (movedOk) {
+                                    migrateReaderPrefsDir(a, f, finalTo);
+                                    ok++;
+                                }
+                            } else {
+                                if (f.renameTo(to)) {
+                                    movedOk = true;
+                                } else if (copy(f, to)) {
+                                    if (f.delete()) movedOk = true;
+                                    else to.delete();
+                                }
+                                if (movedOk) {
+                                    if (Lib.isBook(f.getName())) migrateReaderPrefs(a, f.getAbsolutePath(), finalTo.getAbsolutePath());
+                                    ok++;
+                                }
+                            }
+                        }
+                        final int moved = ok, skipCnt = skipped, blkCnt = blocked, selfCnt = selfErr, leftCnt = srcLeft;
+                        a.runOnUiThread(new Runnable() { @Override public void run() {
+                            if (a.isFinishing()) return;
+                            String msg;
+                            if (selfCnt > 0 && moved == 0) {
+                                msg = "不能把文件夹移动到自身或子目录内";
+                            } else {
+                                msg = "移动了 " + moved + " / " + copyPaths.size() + " 项";
+                                if (skipCnt > 0) msg += "（" + skipCnt + " 项已存在跳过）";
+                                if (blkCnt > 0) msg += "（" + blkCnt + " 项受保护跳过）";
+                                if (selfCnt > 0) msg += "（" + selfCnt + " 个文件夹不能移入自身）";
+                                if (leftCnt > 0) msg += "（" + leftCnt + " 个原文件夹有残留未删完，已保留目标副本）";
+                            }
+                            VeraToast.show(a, msg);
+                            changedOnDisk(dir);
+                        } });
+                    } }, "vd-file-move").start();
                 } }).show();
         } }).negative("取消", null).show();
     }
 
     private void deleteDialog(final List<String> paths) {
-        if (paths.isEmpty()) { VeraToast.show(a, "还没选文件"); return; }
+        if (paths.isEmpty()) { VeraToast.show(a, "还没选文件或文件夹"); return; }
+        if (paths.size() == 1) {
+            String why = blockedWhy(new File(paths.get(0)));
+            if (why != null) { VeraToast.show(a, why); return; }
+        }
         String first = new File(paths.get(0)).getName();
-        new VeraDialog.Builder(a).title("删除 " + paths.size() + " 个文件？")
-            .message((paths.size() == 1 ? "《" + first + "》" : "包括《" + first + "》") + "会从设备上删掉，不能恢复。").negative("取消", null)
+        boolean anyDir = false;
+        for (String p : paths) if (new File(p).isDirectory()) { anyDir = true; break; }
+        final boolean hasDir = anyDir;
+        new VeraDialog.Builder(a).title("删除 " + paths.size() + " 项？")
+            .message((paths.size() == 1 ? "《" + first + "》" : "包括《" + first + "》") + (hasDir ? "（含文件夹及其全部内容）" : "") + "会从设备上删掉，不能恢复。").negative("取消", null)
             .positive("删除", new Runnable() { @Override public void run() {
-                int ok = 0;
-                for (String p : paths) {
-                    Lib.Book b = known(p);
-                    if (b != null ? Lib.delete(a, b) : new File(p).delete()) ok++;
-                }
-                VeraToast.show(a, "删除了 " + ok + " / " + paths.size() + " 个");
+                final List<String> delPaths = new ArrayList<String>(paths);
                 endSelectQuiet();
-                changedOnDisk(null);
+                if (delPaths.size() > 1 || hasDir) VeraToast.show(a, "正在删除 " + delPaths.size() + " 项…");
+                new Thread(new Runnable() { @Override public void run() {
+                    int ok = 0, blocked = 0;
+                    final List<String> deletedPaths = new ArrayList<String>();
+                    for (String p : delPaths) {
+                        File f = new File(p);
+                        if (blockedWhy(f) != null) { blocked++; continue; }
+                        if (deleteTree(f, deletedPaths)) ok++;
+                    }
+                    final int deleted = ok, blkCnt = blocked;
+                    a.runOnUiThread(new Runnable() { @Override public void run() {
+                        for (String p : deletedPaths) Lib.removeFromIndex(a, p);
+                        if (a.isFinishing()) return;
+                        String msg = "删除了 " + deleted + " / " + delPaths.size() + " 项";
+                        if (blkCnt > 0) msg += "（" + blkCnt + " 项受保护跳过）";
+                        VeraToast.show(a, msg);
+                        changedOnDisk(null);
+                    } });
+                } }, "vd-file-delete").start();
             } }).show();
+    }
+
+    private boolean deleteTree(File f, List<String> deletedFiles) {
+        if (f == null || !f.exists() || blockedWhy(f) != null) return false;
+        if (f.isDirectory()) {
+            File[] cs = f.listFiles();
+            if (cs != null) {
+                for (File c : cs) {
+                    if (!deleteTree(c, deletedFiles)) return false;
+                }
+            }
+            return f.delete();
+        }
+        String p = f.getAbsolutePath();
+        if (f.delete()) {
+            if (deletedFiles != null) {
+                deletedFiles.add(p);
+                Lib.purgeReaderState(a, p);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean copyTree(File src, File dst) {
+        if (src == null || !src.exists() || blockedWhy(src) != null) return false;
+        if (src.isDirectory()) {
+            if (!dst.mkdirs() && !dst.isDirectory()) return false;
+            File[] cs = src.listFiles();
+            if (cs != null) {
+                for (File c : cs) {
+                    if (!copyTree(c, new File(dst, c.getName()))) return false;
+                }
+            }
+            return true;
+        }
+        return copy(src, dst);
     }
 
     private void endSelectQuiet() { selecting = false; picked.clear(); }
@@ -422,15 +600,83 @@ final class BlocksFiles {
         a.changed();
     }
 
-    private static boolean copy(File from, File to) {
+    /** 书籍改名或移动后，把 reader 偏好里以旧路径为后缀的进度与书签迁到新路径。 */
+    static void migrateReaderPrefs(android.content.Context c, String oldPath, String newPath) {
+        if (oldPath == null || newPath == null || oldPath.equals(newPath)) return;
         try {
-            java.io.FileInputStream in = new java.io.FileInputStream(from);
-            java.io.FileOutputStream out = new java.io.FileOutputStream(to);
+            android.content.SharedPreferences p = Store.prefs(c, "reader");
+            Map<String, ?> all = p.getAll();
+            android.content.SharedPreferences.Editor e = null;
+            for (Map.Entry<String, ?> entry : all.entrySet()) {
+                String k = entry.getKey();
+                int colon = k.indexOf(':');
+                if (colon <= 0 || !k.substring(colon + 1).equals(oldPath)) continue;
+                String nk = k.substring(0, colon + 1) + newPath;
+                Object v = entry.getValue();
+                if (e == null) e = p.edit();
+                if (v instanceof String) e.putString(nk, (String) v);
+                else if (v instanceof Integer) e.putInt(nk, (Integer) v);
+                else if (v instanceof Long) e.putLong(nk, (Long) v);
+                else if (v instanceof Boolean) e.putBoolean(nk, (Boolean) v);
+                else if (v instanceof Float) e.putFloat(nk, (Float) v);
+                e.remove(k);
+            }
+            if (e != null) e.apply();
+        } catch (Throwable ignored) { }
+    }
+
+    /** 文件夹改名或移动后，把 reader 偏好里该目录下所有书籍的进度与书签迁到新目录。 */
+    static void migrateReaderPrefsDir(android.content.Context c, File oldDir, File newDir) {
+        if (oldDir == null || newDir == null) return;
+        String oldPrefix = oldDir.getAbsolutePath();
+        String newPrefix = newDir.getAbsolutePath();
+        while (oldPrefix.length() > 1 && oldPrefix.endsWith("/")) oldPrefix = oldPrefix.substring(0, oldPrefix.length() - 1);
+        while (newPrefix.length() > 1 && newPrefix.endsWith("/")) newPrefix = newPrefix.substring(0, newPrefix.length() - 1);
+        if (oldPrefix.equals(newPrefix)) return;
+        String match = oldPrefix + "/";
+        String repl = newPrefix + "/";
+        try {
+            android.content.SharedPreferences p = Store.prefs(c, "reader");
+            Map<String, ?> all = p.getAll();
+            android.content.SharedPreferences.Editor e = null;
+            for (Map.Entry<String, ?> entry : all.entrySet()) {
+                String k = entry.getKey();
+                int colon = k.indexOf(':');
+                if (colon <= 0) continue;
+                String path = k.substring(colon + 1);
+                if (!path.startsWith(match)) continue;
+                String nk = k.substring(0, colon + 1) + repl + path.substring(match.length());
+                Object v = entry.getValue();
+                if (e == null) e = p.edit();
+                if (v instanceof String) e.putString(nk, (String) v);
+                else if (v instanceof Integer) e.putInt(nk, (Integer) v);
+                else if (v instanceof Long) e.putLong(nk, (Long) v);
+                else if (v instanceof Boolean) e.putBoolean(nk, (Boolean) v);
+                else if (v instanceof Float) e.putFloat(nk, (Float) v);
+                e.remove(k);
+            }
+            if (e != null) e.apply();
+        } catch (Throwable ignored) { }
+    }
+
+    private static boolean copy(File from, File to) {
+        java.io.FileInputStream in = null;
+        java.io.FileOutputStream out = null;
+        try {
+            in = new java.io.FileInputStream(from);
+            out = new java.io.FileOutputStream(to);
             byte[] b = new byte[65536]; int n;
             while ((n = in.read(b)) > 0) out.write(b, 0, n);
-            in.close(); out.close();
-            return to.length() == from.length();
+            out.flush();
+            out.close(); out = null;
+            if (to.length() == from.length()) return true;
+            to.delete();
+            return false;
         } catch (Throwable t) { to.delete(); return false; }
+        finally {
+            try { if (in != null) in.close(); } catch (Throwable ignored) {}
+            try { if (out != null) out.close(); } catch (Throwable ignored) {}
+        }
     }
 
     private List<Item> items() {
@@ -438,7 +684,7 @@ final class BlocksFiles {
         switch (seg) {
         case 0:
             if (!a.libOn()) break;
-            for (final Lib.Book b : Lib.sorted(Lib.SORT_RECENT, Lib.FILTER_ALL, null)) out.add(bookItem(b));
+            for (final Lib.Book b : Lib.sorted(Lib.SORT_RECENT, Lib.FILTER_ALL, null)) if (!b.hideRecent) out.add(bookItem(b));
             break;
         case 1:
             if (ROOT.equals(path)) {
@@ -526,7 +772,7 @@ final class BlocksFiles {
             }
             public String type() { return ext.length() > 4 ? ext.substring(0, 4) : ext; }
             public boolean folder() { return e.dir; }
-            public File file() { return e.dir ? null : f; }
+            public File file() { return f; }
             public long mtime() { return e.mtime; }
             public long length() { return e.length; }
             public void open() {

@@ -27,6 +27,50 @@ final class SaverImage {
     /** 太大的文件不转（宿主导出 veradroid/screensaver 的上限是 32 MB；Android 里的文件也按这个说）。 */
     static final long MAX_BYTES = 32L * 1024 * 1024;
 
+    /** 转换结果的前缀：写转换缓存失败（目录主人不对、没权限）。原图本身还能用的格式（PNG / JPEG / GIF / BMP）不因此算“用不了”。 */
+    static final String IO_PREFIX = "写不进转换缓存：";
+    static boolean isIo(String why) { return why != null && why.startsWith(IO_PREFIX); }
+    /** 原图是宿主 fbink 能直接画的格式（不靠转换缓存）。 */
+    static boolean hostCanDraw(File f) {
+        String k = SaverFormat.sniff(f);
+        return "png".equals(k) || "jpeg".equals(k) || "gif".equals(k) || "bmp".equals(k);
+    }
+
+    /** 把“Permission denied”之类说成用户能照着做的话（目录 / 文件的主人不是现在的桌面：系统重装、上次开机没走完之后会这样）。 */
+    static String explain(String msg) {
+        String m = msg == null ? "" : msg;
+        if (m.contains("Permission denied") || m.contains("EACCES") || m.contains("EPERM") || m.contains("Read-only")) {
+            return "没有写入权限（屏保文件夹里有文件的主人不是现在的桌面，常见于系统重装或上次开机没走完）。"
+                 + "请退出 VeraDroid 回到 Kobo，再重新打开一次，开机时会自动修好；急用的话把图放到 Kobo 盘的 .adds/Veradroid-Libra2/screensaver 文件夹。（" + m + "）";
+        }
+        return m;
+    }
+
+    /** 转换缓存目录能写；不能写（主人不对 / 是个文件）就整个挪到 .vd-cache.bad-时间 再建新的（只挪，不删原图和导入的图）。null = 能用。 */
+    static synchronized String ensureCache() {
+        File d = new File(CACHE);
+        if (d.isDirectory() && probe(d)) return null;
+        File parent = d.getParentFile();
+        if (d.exists() && parent != null) {
+            File bad = new File(parent, ".vd-cache.bad-" + System.currentTimeMillis());
+            if (!d.renameTo(bad)) return IO_PREFIX + explain("Permission denied: " + CACHE);
+        }
+        d.mkdirs();
+        open(d);
+        return probe(d) ? null : IO_PREFIX + explain("Permission denied: " + CACHE);
+    }
+
+    private static void open(File d) { d.setReadable(true, false); d.setWritable(true, false); d.setExecutable(true, false); }
+
+    private static boolean probe(File d) {
+        File t = new File(d, ".w" + android.os.Process.myPid());
+        try {
+            if (!t.createNewFile() && !t.exists()) return false;
+            return true;
+        } catch (Exception e) { return false; }
+        finally { t.delete(); }
+    }
+
     /** 屏保画在多大的屏上（竖着：宽 ≤ 高）。先看宿主写的 .panel，再看 /dev/kfb/info，最后用显示尺寸。 */
     static int[] panel(Context c) {
         int[] p = readPair(new File(HostLink.KFB + "saver/.panel"));
@@ -52,6 +96,7 @@ final class SaverImage {
     /** 快速判断这张能不能用（只读文件头和尺寸）：null = 能用，否则是给用户看的原因。 */
     static String check(File f) {
         if (f == null || !f.isFile()) return "文件不在了";
+        if (!f.canRead()) return "读不了这张图（文件的主人不是现在的桌面，常见于系统重装后）：退出 VeraDroid 回到 Kobo 再重新打开一次会自动修好，或者重新导入";
         if (f.length() == 0) return "是空文件（0 字节）";
         if (f.length() > MAX_BYTES) return "太大（" + (f.length() >> 20) + " MB）：请缩小到 32 MB 以内";
         String kind = SaverFormat.sniff(f);
@@ -96,6 +141,8 @@ final class SaverImage {
         String why = check(src);
         if (why != null) return why;
         if (cacheValid(key, src)) return null;
+        String cw = ensureCache();
+        if (cw != null) return cw;
         String kind = SaverFormat.sniff(src);
         Bitmap b = null;
         try {
@@ -132,23 +179,24 @@ final class SaverImage {
             }
             b.recycle(); b = null;
             if (keepAlpha && !anyClear) a = null;
-            File dir = new File(CACHE);
-            dir.mkdirs();
-            dir.setReadable(true, false); dir.setExecutable(true, false);
-            File out = cacheFile(key), tmp = new File(out.getPath() + ".tmp");
+            File out = cacheFile(key);
+            String uniq = "." + android.os.Process.myPid() + "." + System.nanoTime() % 1000000 + ".tmp";   // 固定名字的旧 .tmp 属于别的 uid 时写不了
+            File tmp = new File(out.getPath() + uniq);
             OutputStream os = new BufferedOutputStream(new FileOutputStream(tmp), 65536);
             try { SaverFormat.writePng(os, w, h, g, a); } finally { os.close(); }
-            File stamp = new File(out.getPath() + ".src"), stmp = new File(stamp.getPath() + ".tmp");
+            File stamp = new File(out.getPath() + ".src"), stmp = new File(stamp.getPath() + uniq);
             FileWriter fw = new FileWriter(stmp);
             try { fw.write(SaverFormat.stamp(src.length(), src.lastModified()) + "\n"); } finally { fw.close(); }
             stamp.delete();                                  // 先让旧的 .src 失效，宿主不会拿新原图配旧转换图
             if (!tmp.renameTo(out)) throw new java.io.IOException("rename");
-            out.setReadable(true, false);
+            out.setReadable(true, false); out.setWritable(true, false);
             if (!stmp.renameTo(stamp)) throw new java.io.IOException("rename");
-            stamp.setReadable(true, false);
+            stamp.setReadable(true, false); stamp.setWritable(true, false);
             return null;
         } catch (OutOfMemoryError e) {
             return "分辨率太高，内存不够转换：请缩小一些再放进来";
+        } catch (java.io.IOException e) {
+            return IO_PREFIX + explain(e.getMessage());
         } catch (Throwable e) {
             return "转换失败：" + e.getMessage();
         } finally {
@@ -187,7 +235,9 @@ final class SaverImage {
 
     /** 删掉原图已经不在了的转换图（keys = 现在两个文件夹里的全部 "sd/名字"、"vd/名字"）。宿主没导出 veradroid/screensaver 时
      *  （宿主太旧、4 秒没回）不知道那边有哪些图，vd- 的不删（withVd = false）。 */
-    static void prune(Set<String> keys, boolean withVd) {
+    static synchronized void prune(Set<String> keys, boolean withVd) {
+        File[] top = new File(ScreensaverActivity.SD_DIR).listFiles();   // ensureCache 挪开的旧缓存目录：里面只有转换图，能删就删
+        if (top != null) for (File d : top) if (d.isDirectory() && d.getName().startsWith(".vd-cache.bad-")) rmTree(d);
         File[] l = new File(CACHE).listFiles();
         if (l == null) return;
         for (File f : l) {
@@ -197,5 +247,11 @@ final class SaverImage {
             String k = base.substring(0, 2) + "/" + base.substring(3, base.length() - 4);
             if ((base.startsWith("sd-") || (withVd && base.startsWith("vd-"))) && !keys.contains(k)) f.delete();
         }
+    }
+
+    private static void rmTree(File d) {
+        File[] l = d.listFiles();
+        if (l != null) for (File f : l) { if (f.isDirectory()) rmTree(f); else f.delete(); }
+        d.delete();
     }
 }

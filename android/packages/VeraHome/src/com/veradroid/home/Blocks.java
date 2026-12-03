@@ -489,14 +489,15 @@ final class Blocks {
     }
 
     /**
-     * 别的应用上面的状态栏（StatusBarService，18dp 高，盖在窗口上面）在这一页会不会显示：显示的话内容从它下面开始。
+     * 别的应用上面的状态栏（StatusBarService，系统 status_bar_height 高，盖在窗口上面）在这一页会不会显示：显示的话内容从它下面开始。
      * 这几页自己在 onResume 里把状态栏藏起来了（setSuppressed），不用让。
      */
     static int statusInset(android.app.Activity a) {
         if (a instanceof StatsActivity || a instanceof StorageActivity || a instanceof BackupActivity || a instanceof StoreActivity || a instanceof FontStoreActivity || a instanceof InboxActivity
-            || a instanceof TransferActivity || a instanceof HomeActivity) return 0;
+            || a instanceof TransferActivity || a instanceof HomeActivity || a instanceof ScreensaverActivity) return 0;
         try { if (!Store.prefs(a, "home").getBoolean("statusbar", true)) return 0; } catch (Throwable ignored) { }
-        return dp(a, 18);
+        if (StatusBarService.reserving()) return 0;   // 系统按真的状态栏让位了：不用再手工让一次
+        return StatusBarService.height(a);
     }
 
     /**

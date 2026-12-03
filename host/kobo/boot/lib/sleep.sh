@@ -3,6 +3,26 @@
 # Driven by hardware KEY_POWER (via veradroid-input -> action.sh power -> $W/power.fifo),
 # VeraHome "sleep" command, and optional idle timeout ($SLEEP_TIMEOUT).
 
+# 透明息屏：每次休眠实时读设置（sleep_watch 是开机时 fork 的独立子进程，不能只靠启动时的环境变量）。
+saver_trans_on() {
+    _st=
+    [ -r "$X/settings" ] && _st=$(sed -n 's/^KFB_SAVER_TRANS=\([01]\)$/\1/p' "$X/settings" 2>/dev/null | tail -1)
+    [ -n "$_st" ] || case "${KFB_SAVER_TRANS:-}" in 0|1) _st=$KFB_SAVER_TRANS ;; esac
+    [ -n "$_st" ] || { [ -r "$SYS/settings.conf" ] && _st=$(sed -n 's/^KFB_SAVER_TRANS=\([01]\)$/\1/p' "$SYS/settings.conf" 2>/dev/null | tail -1); }
+    [ "$_st" = 1 ]
+}
+
+# PNG 是否带透明通道：文件头第 26 字节是颜色类型，4 / 6 带 alpha；3（调色板）含 tRNS 块也带透明。
+saver_png_alpha() {
+    case "$(dd if="$1" bs=1 skip=1 count=3 2>/dev/null)" in PNG) ;; *) return 1 ;; esac
+    ct=$(dd if="$1" bs=1 skip=25 count=1 2>/dev/null | od -An -tu1 2>/dev/null | tr -d ' ')
+    case "$ct" in
+        4|6) return 0 ;;
+        3) dd if="$1" bs=4096 count=1 2>/dev/null | grep -q tRNS && return 0 ;;
+    esac
+    return 1
+}
+
 saver_resolve_img() {
     case "$1" in
         "$SYS/data/media/0/Screensaver/"*)
@@ -51,6 +71,20 @@ screensaver_show() {
         img=$(sed -n "${i}p" "$list")
         draw_img=$(saver_resolve_img "$img")
         if [ -f "$draw_img" ]; then
+            # 透明息屏只对用户自己的图生效：带 alpha 的 PNG 不清屏、不整屏闪，直接叠在当前阅读画面上。
+            trans=0
+            case "$img" in
+                "$VD/screensaver/"*|"$SYS/data/media/0/Screensaver/"*)
+                    type saver_trans_on >/dev/null 2>&1 && saver_trans_on && saver_png_alpha "$draw_img" && trans=1 ;;
+            esac
+            if [ "$trans" = 1 ]; then
+                if "$fb_img" -q -i "$draw_img" -g w=-2,h=-2,halign=CENTER,valign=CENTER,dither >/dev/null 2>&1; then
+                    t "screensaver: $img (transparent, over the page)"
+                    return 0
+                fi
+                t "screensaver: transparent fbink failed for $draw_img, keeping the page"
+                return 0
+            fi
             if "$fb_img" -q -c -f -i "$draw_img" -g w=-2,h=-2,halign=CENTER,valign=CENTER,dither >/dev/null 2>&1; then
                 t "screensaver: $img"
                 return 0

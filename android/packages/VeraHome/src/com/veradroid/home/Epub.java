@@ -37,7 +37,18 @@ final class Epub {
         List<Link> links = java.util.Collections.emptyList();
         /** 这个文件里的标题：{在 text 里的位置, 级别}；级别 1~6 = h1~h6，3 = class 带 title / chapter 的段落，PAT_* = “第X章”一类的短行。 */
         List<int[]> heads = java.util.Collections.emptyList();
+        /** 正文里的插图：每张在 text 里占一个 IMG 字符（单独一行），翻到它时整页显示这张图（ReaderActivity）。 */
+        List<Img> imgs = java.util.Collections.emptyList();
+        /** text 里 pos 处的插图；没有返回 null。 */
+        Img imgAt(int pos) { for (Img g : imgs) if (g.pos == pos) return g; return null; }
     }
+    /** 一张插图：pos = 在章节文字里的位置（那个字是 IMG），src = EPUB 里的文件名（已按章节文件的目录解析好）。 */
+    static final class Img {
+        final int pos; final String src;
+        Img(int pos, String src) { this.pos = pos; this.src = src; }
+    }
+    /** 插图在正文里的占位字符（Unicode 的“对象替换字符”）。书里原有的这个字会被换成空格，所以它一定是插图。 */
+    static final char IMG = '\uFFFC';
     /** 正文里的一个书内链接：text[start, end) 是链接文字，target = “章节文件#id” 或 “章节文件”。 */
     static final class Link {
         int start, end; String target; boolean noteref, back;
@@ -73,10 +84,11 @@ final class Epub {
     // 正则都只编译一次（ART 上 String.replaceAll 每次都重新编译：1000 多个文件的书光编译正则就要十几秒）
     private static final Map<String, Pattern[]> ATTR = new HashMap<String, Pattern[]>();
     private static final Map<String, Pattern> CLOSE = new HashMap<String, Pattern>();
-    private static final Pattern P_COMMENT = Pattern.compile("(?s)<!--.*?-->");
     private static final Pattern P_STRIP0 = Pattern.compile("(?is)<head[^>]*>.*?</head>");
     private static final Pattern P_STRIP1 = Pattern.compile("(?is)<script[^>]*>.*?</script>");
     private static final Pattern P_STRIP2 = Pattern.compile("(?is)<style[^>]*>.*?</style>");
+    private static final Pattern P_COMMENT = Pattern.compile("(?s)<!--.*?-->");
+    private static final Pattern P_RAW_NL = Pattern.compile("[\\r\\n]+");
     private static final Pattern P_STRIP3 = Pattern.compile("(?i)<br\\s*/?>");
     private static final Pattern P_STRIP4 = Pattern.compile("(?i)</p\\s*>");
     private static final Pattern P_STRIP5 = Pattern.compile("(?i)</div\\s*>");
@@ -85,28 +97,34 @@ final class Epub {
     private static final Pattern P_STRIP8 = Pattern.compile("(?s)<[^>]+>");
     private static final Pattern P_STRIP9 = Pattern.compile("[ \\t\\x0B\\f]+");
     private static final Pattern P_STRIP10 = Pattern.compile("\\n[ \\t]+");
+    private static final Pattern P_TRAIL_WS = Pattern.compile("[ \\t]+\\n");
     private static final Pattern P_STRIP11 = Pattern.compile("\\n{3,}");
     private static final Pattern P_ANYTAG = Pattern.compile("<[^>]+>");
     private static final Pattern P_SCHEME = Pattern.compile("(?i)^[a-z][a-z0-9+.-]*:.*");
     private static final Pattern P_HTMLEXT = Pattern.compile("(?i).*\\.(x?html?|htm)$");
-    private static final Pattern P_NUMENT = Pattern.compile("&#(x?)([0-9a-fA-F]+);");
-    private static final Pattern P_ITEM = Pattern.compile("(?is)<(?:[a-zA-Z0-9_-]+:)?item\\b[^>]*>");
-    private static final Pattern P_SPINE = Pattern.compile("(?is)<(?:[a-zA-Z0-9_-]+:)?spine\\b[^>]*>");
-    private static final Pattern P_ITEMREF = Pattern.compile("(?is)<(?:[a-zA-Z0-9_-]+:)?itemref\\b[^>]*>");
+    private static final Pattern P_NUMENT = Pattern.compile("&#([xX]?)([0-9a-fA-F]{1,7});");
+    private static final Pattern P_ITEM = Pattern.compile("(?is)<(?:\\w+:)?item\\b[^>]*>");
+    private static final Pattern P_SPINE = Pattern.compile("(?is)<(?:\\w+:)?spine\\b[^>]*>");
+    private static final Pattern P_ITEMREF = Pattern.compile("(?is)<(?:\\w+:)?itemref\\b[^>]*>");
+
+    private static String findOpf(ZipFile z) {
+        String opf = null;
+        String container = readEntry(z, "META-INF/container.xml");
+        if (container != null) opf = attr(container, "rootfile", "full-path");
+        if (opf == null) {
+            Enumeration<? extends ZipEntry> en = z.entries();
+            while (en.hasMoreElements()) {
+                String n = en.nextElement().getName();
+                if (n.toLowerCase(Locale.US).endsWith(".opf")) { opf = n; break; }
+            }
+        }
+        return opf;
+    }
 
     static Book load(File f) throws Exception {
         ZipFile z = new ZipFile(f);
         try {
-            String opf = null;
-            String container = readEntry(z, "META-INF/container.xml");
-            if (container != null) opf = attr(container, "rootfile", "full-path");
-            if (opf == null) {
-                Enumeration<? extends ZipEntry> en = z.entries();
-                while (en.hasMoreElements()) {
-                    String n = en.nextElement().getName();
-                    if (n.toLowerCase(Locale.US).endsWith(".opf")) { opf = n; break; }
-                }
-            }
+            String opf = findOpf(z);
             if (opf == null) throw new Exception("EPUB 缺少 OPF");
             EntryText opfEntry = readLimitedEntry(z, opf);
             if (opfEntry == null) throw new Exception("EPUB 的 OPF 读不到");
@@ -162,19 +180,19 @@ final class Epub {
                 if (entry == null) { name = href; entry = readLimitedEntry(z, name); }
                 if (entry == null) continue;
                 Chapter c = parseChapter(entry.text, name);
-                if (total + c.text.length() > MAX_CHARS) { book.truncated = true; break; }
-                if (c.text.length() >= 8) {
-                    total += c.text.length();
-                    int idx = book.chapters.size();
-                    for (String skippedName : skipped) spineAt.put(skippedName, idx);
-                    skipped.clear();
-                    spineAt.put(name, idx);
-                    rawTitles.add(titleTag(entry.text));
-                    book.chapters.add(c);
-                } else skipped.add(name);
+                // 只有插图的页（封面、插画页）要留着：ReaderActivity 翻到它时整页显示这张图
+                if (c.text.length() < 8 && c.imgs.isEmpty()) { skipped.add(name); continue; }
+                if (total + c.text.length() > MAX_CHARS && !book.chapters.isEmpty()) { book.truncated = true; break; }
+                total += c.text.length();
+                int idx = book.chapters.size();
+                for (String skippedName : skipped) spineAt.put(skippedName, idx);
+                skipped.clear();
+                spineAt.put(name, idx);
+                rawTitles.add(titleTag(entry.text));
+                book.chapters.add(c);
                 if (entry.truncated) {
                     book.truncated = true;
-                    book.partialChapter = c.text.length() >= 8;
+                    book.partialChapter = true;
                     break;
                 }
             }
@@ -186,11 +204,13 @@ final class Epub {
             if (navHref != null) {
                 String name = resolve(base, pctDecode(navHref));
                 String xml = readEntry(z, name);
+                if (xml == null) { String raw = resolve(base, navHref); xml = readEntry(z, raw); if (xml != null) name = raw; }
                 if (xml != null) nav = resolveToc(parseNav(xml), dirOf(name), spineAt, book.chapters);
             }
             if (ncxHref != null) {
                 String name = resolve(base, pctDecode(ncxHref));
                 String xml = readEntry(z, name);
+                if (xml == null) { String raw = resolve(base, ncxHref); xml = readEntry(z, raw); if (xml != null) name = raw; }
                 if (xml != null) ncx = resolveToc(parseNcx(xml), dirOf(name), spineAt, book.chapters);
             }
             List<TocItem> given = null; String src = null;
@@ -210,25 +230,36 @@ final class Epub {
     static Chapter firstChapter(File f) throws Exception {
         ZipFile z = new ZipFile(f);
         try {
-            String container = readEntry(z, "META-INF/container.xml");
-            String opf = container != null ? attr(container, "rootfile", "full-path") : null;
+            String opf = findOpf(z);
             String opfXml = opf != null ? readEntry(z, opf) : null;
             if (opfXml == null) return null;
             String base = opf.contains("/") ? opf.substring(0, opf.lastIndexOf('/') + 1) : "";
             Map<String, String> items = new HashMap<String, String>();
+            List<String> htmlItems = new ArrayList<String>();
             Matcher im = P_ITEM.matcher(opfXml);
-            while (im.find()) { String id = attr(im.group(), "id"), href = attr(im.group(), "href"); if (id != null && href != null) items.put(id, href); }
-            Matcher sp = P_ITEMREF.matcher(opfXml);
-            for (int tries = 0; sp.find() && tries < 12; tries++) {
-                String href = items.get(attr(sp.group(), "idref"));
+            while (im.find()) {
+                String id = attr(im.group(), "id"), href = attr(im.group(), "href");
                 if (href == null) continue;
+                if (id != null) items.put(id, href);
+                if (P_HTMLEXT.matcher(href).matches()) htmlItems.add(href);
+            }
+            List<String> order = new ArrayList<String>();
+            Matcher sp = P_ITEMREF.matcher(opfXml);
+            while (sp.find()) {
+                String href = items.get(attr(sp.group(), "idref"));
+                if (href != null) order.add(href);
+            }
+            if (order.isEmpty()) order.addAll(htmlItems);
+            int tries = 0;
+            for (String href : order) {
+                if (tries++ >= 64) break;
                 String name = resolve(base, pctDecode(href));
                 String html = readEntry(z, name);
                 if (html == null) { String raw = resolve(base, href); html = readEntry(z, raw); if (html != null) name = raw; }
                 if (html == null) { html = readEntry(z, href); name = href; }
                 if (html == null) continue;
                 Chapter c = parseChapter(html, name);
-                if (c.text.length() < 8) continue;
+                if (c.text.length() < 8 && c.imgs.isEmpty()) continue;
                 c.title = "";
                 return c;
             }
@@ -243,7 +274,8 @@ final class Epub {
     /** 目录缓存：下次打开时整本还没读完目录就能用（跳到某一章只读那一个文件）。 */
     static final class Cached { final List<String> entries = new ArrayList<String>(); final List<TocItem> toc = new ArrayList<TocItem>(); String source; }
 
-    private static final String CACHE_VER = "vdtoc1";
+    // vdtoc3：只有插图的章节（封面、插画页）不再跳过，章节编号和 vdtoc1 对不上
+    private static final String CACHE_VER = "vdtoc3";
 
     /** 缓存文件名：路径 + 大小 + 修改时间，书换了就是另一个文件。 */
     static String cacheName(File book) {
@@ -420,12 +452,47 @@ final class Epub {
         if (given != null && given.size() >= 2 && !(pat >= 3 && pat > given.size() * 3 / 2 + 2 && heads.size() > given.size())) {
             b.toc.addAll(given); b.tocSource = src;
             fillGaps(b, heads);
-        } else if (heads.size() >= 2) { b.toc.addAll(heads); b.tocSource = "headings"; }
+        } else if (heads.size() >= 2) { b.toc.addAll(withVolumes(heads, given)); b.tocSource = "headings"; }
         else if (given != null && !given.isEmpty()) { b.toc.addAll(given); b.tocSource = src; }
         else {
             for (int i = 0; i < b.chapters.size(); i++) b.toc.add(new TocItem(b.chapters.get(i).title, 0, i, 0));
             b.tocSource = "files";
         }
+    }
+
+    /** 分卷标题：第N卷 / 册 / 部 / 集 / 篇，Volume N / Part N / Book N。 */
+    private static final Pattern VOLUME_LIKE = Pattern.compile(
+        "^(?:第\\s*[0-9０-９零〇一二三四五六七八九十百千万两]{1,9}\\s*[卷部集篇册]|(?:volume|vol\\.?|part|book)\\s*[0-9ivxlc]+\\b)", Pattern.CASE_INSENSITIVE);
+
+    /**
+     * 正文标题盖过了书里的目录（目录只列了“卷 / 册”，正文里每一册的章又各自从“第一章”数起）时，书里的分卷条目不能丢：
+     * 合订本（阿加莎全集一类）丢了它们，目录里就只剩一长串重复的“第一章”，没有地方跳到第二册。
+     * 只捡分卷条目（有下一层的条目，或者标题像“第N册 / Volume N”）；标题和那一章里的正文标题一样的不重复收（目录只是列短了的网文）。
+     * 收进来以后正文标题往下缩一层，卷在上、章在下。
+     */
+    static List<TocItem> withVolumes(List<TocItem> heads, List<TocItem> given) {
+        if (given == null || given.isEmpty()) return heads;
+        int minDepth = Integer.MAX_VALUE;
+        for (TocItem t : given) minDepth = Math.min(minDepth, t.depth);
+        List<TocItem> vols = new ArrayList<TocItem>();
+        for (int i = 0; i < given.size(); i++) {
+            TocItem t = given.get(i);
+            if (t.depth != minDepth) continue;
+            boolean parent = i + 1 < given.size() && given.get(i + 1).depth > t.depth;
+            if (!parent && !VOLUME_LIKE.matcher(t.title).find()) continue;
+            boolean dup = false;
+            for (TocItem h : heads) if (h.chapter == t.chapter && h.title.equals(t.title)) { dup = true; break; }
+            if (!dup) vols.add(t);
+        }
+        if (vols.isEmpty()) return heads;
+        List<TocItem> out = new ArrayList<TocItem>(heads.size() + vols.size());
+        int j = 0;
+        for (TocItem h : heads) {
+            while (j < vols.size() && !before(h, vols.get(j))) { TocItem v = vols.get(j++); out.add(new TocItem(v.title, 0, v.chapter, v.offset)); }
+            out.add(new TocItem(h.title, h.depth + 1, h.chapter, h.offset));
+        }
+        while (j < vols.size()) { TocItem v = vols.get(j++); out.add(new TocItem(v.title, 0, v.chapter, v.offset)); }
+        return out;
     }
 
     private static void fillGaps(Book b, List<TocItem> heads) {
@@ -487,7 +554,7 @@ final class Epub {
 
     /** “第一章 / 第12章 / 第一百零三回 / 第三卷 / 序章 / 楔子 / 番外……”开头、40 字以内的一行。卷、部、集、篇算分卷。 */
     private static final Pattern CHAP = Pattern.compile(
-        "^(?:第\\s*[0-9０-９零〇一二三四五六七八九十百千万两]{1,9}\\s*([章节回卷部集篇幕话])|(序章|序言|序幕|楔子|引子|尾声|后记|终章|番外|大结局)|(?:chapter|CHAPTER|Chapter)\\s*[0-9]+)");
+        "^(?:第\\s*[0-9０-９零〇一二三四五六七八九十百千万两]{1,9}\\s*([章节回卷部集篇册幕话])|(序章|序言|序幕|楔子|引子|尾声|后记|终章|番外|大结局)|(?:chapter|CHAPTER|Chapter)\\s*[0-9]+)");
 
     /** 一行是不是章节标题：PAT_VOLUME / PAT_CHAPTER，不是返回 0。 */
     static int patLevel(String line) {
@@ -497,7 +564,7 @@ final class Epub {
         Matcher m = CHAP.matcher(line);
         if (!m.find()) return 0;
         String k = m.group(1);
-        if (k != null && "卷部集篇".contains(k)) return PAT_VOLUME;
+        if (k != null && "卷部集篇册".contains(k)) return PAT_VOLUME;
         // 句子不算（“第一章就写到这里了，……”）：标题里一般没有句号 / 逗号连着一大段
         if (line.length() > 24 && (line.indexOf('。') >= 0 || line.indexOf('，') > 0 && line.indexOf('，') < 12)) return 0;
         return PAT_CHAPTER;
@@ -537,6 +604,7 @@ final class Epub {
         boolean sp = false;
         for (int i = 0; i < s.length(); i++) {
             char ch = s.charAt(i);
+            if (ch == '\uFEFF') continue;
             if (Character.isWhitespace(ch) || ch == '\u3000' || ch == '\u00a0') { sp = b.length() > 0; continue; }
             if (sp) { b.append(' '); sp = false; }
             b.append(ch);
@@ -577,7 +645,8 @@ final class Epub {
                 Integer n = count.get(r);
                 if (r.length() > 0 && !r.equals(bookTitle) && (chs.size() < 4 || n == null || n * 2 <= chs.size())) t = r;
             }
-            if (t.length() == 0) { String l = lineAt(c.text, 0); if (l.length() > 0 && l.length() <= 30) t = l; }
+            if (t.length() == 0) { String l = lineAt(c.text, 0); if (l.length() > 0 && l.length() <= 30 && l.indexOf(IMG) < 0) t = l; }
+            if (t.length() == 0 && !c.imgs.isEmpty() && c.text.trim().length() <= 1) t = "插图";
             if (t.length() == 0) t = "第 " + (i + 1) + " 节";
             c.title = t;
         }
@@ -610,10 +679,197 @@ final class Epub {
                     out.write(buffer, 0, n);
                 }
                 boolean truncated = out.size() == MAX_ENTRY && in.read() != -1;
-                return new EntryText(new String(out.toByteArray(), Charset.forName("UTF-8")), truncated);
+                byte[] raw = out.toByteArray();
+                return new EntryText(decodeText(raw, raw.length), truncated);
             }
         } catch (Exception e) {
             return null;
+        }
+    }
+
+    /**
+     * 文本编码识别（EPUB 章节与 TXT 电子书共用）：
+     * 1. UTF-16LE / UTF-16BE / UTF-8 BOM 精确识别并去 BOM；
+     * 2. 无 BOM 时用严格 UTF-8 解码校验，遇到任何非法 UTF-8 序列即改用 GB18030（回退 GBK），
+     *    彻底解决短中文 TXT 误判为 UTF-8 乱码与 Windows/网文 UTF-16 TXT 整本乱码。
+     */
+    static String decodeText(byte[] b, int len) {
+        if (b == null || len <= 0) return "";
+        int n = Math.min(len, b.length);
+        String s;
+        if (n >= 2 && (b[0] & 0xff) == 0xFF && (b[1] & 0xff) == 0xFE) {
+            s = new String(b, 2, n - 2, Charset.forName("UTF-16LE"));
+        } else if (n >= 2 && (b[0] & 0xff) == 0xFE && (b[1] & 0xff) == 0xFF) {
+            s = new String(b, 2, n - 2, Charset.forName("UTF-16BE"));
+        } else if (n >= 3 && (b[0] & 0xff) == 0xEF && (b[1] & 0xff) == 0xBB && (b[2] & 0xff) == 0xBF) {
+            s = new String(b, 3, n - 3, Charset.forName("UTF-8"));
+        } else {
+            s = null;
+            String declared = sniffXmlEncoding(b, n);
+            if (declared != null && !declared.equalsIgnoreCase("utf-8") && !declared.equalsIgnoreCase("utf8")) {
+                try {
+                    if (Charset.isSupported(declared)) s = new String(b, 0, n, Charset.forName(declared));
+                } catch (Throwable ignored) { }
+            }
+            if (s == null) {
+                try {
+                    java.nio.charset.CharsetDecoder dec = Charset.forName("UTF-8").newDecoder()
+                        .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                        .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT);
+                    s = dec.decode(java.nio.ByteBuffer.wrap(b, 0, n)).toString();
+                } catch (java.nio.charset.CharacterCodingException badUtf8) {
+                    // A read cut at a size cap (or a half-downloaded file) can end in the middle of a multi-byte character:
+                    // that alone must not turn the whole text into GB18030 mojibake.
+                    for (int k = 1; k <= 3 && s == null && n - k > 0; k++) {
+                        try {
+                            s = Charset.forName("UTF-8").newDecoder()
+                                .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                                .decode(java.nio.ByteBuffer.wrap(b, 0, n - k)).toString();
+                        } catch (java.nio.charset.CharacterCodingException stillBad) { }
+                    }
+                    if (s == null && looksMostlyUtf8(b, n)) {
+                        try {
+                            s = Charset.forName("UTF-8").newDecoder()
+                                .onMalformedInput(java.nio.charset.CodingErrorAction.REPLACE)
+                                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPLACE)
+                                .decode(java.nio.ByteBuffer.wrap(b, 0, n)).toString();
+                        } catch (java.nio.charset.CharacterCodingException ignored) { }
+                    }
+                    if (s == null) for (String cs : new String[] { "GB18030", "GBK" }) {
+                        try { s = new String(b, 0, n, Charset.forName(cs)); break; } catch (Throwable ignored) { }
+                    }
+                }
+            }
+            if (s == null) s = new String(b, 0, n, Charset.forName("UTF-8"));
+        }
+        if (s.length() > 0 && s.charAt(0) == '\uFEFF') s = s.substring(1);
+        return s;
+    }
+
+    /**
+     * Fast byte-level UTF-8 structure check on up to 64KB: returns true when the buffer
+     * is overwhelmingly valid multi-byte UTF-8 with <5% stray corrupt bytes, so a single
+     * malformed byte does not trigger GB18030 mojibake.
+     */
+    static boolean looksMostlyUtf8(byte[] b, int n) {
+        int limit = Math.min(n, 65536);
+        int validMb = 0;
+        int badBytes = 0;
+        int i = 0;
+        while (i < limit) {
+            int c0 = b[i] & 0xff;
+            if (c0 < 0x80) {
+                i++;
+            } else if (c0 >= 0xC2 && c0 <= 0xDF) {
+                if (i + 1 < limit && (b[i + 1] & 0xC0) == 0x80) {
+                    validMb++;
+                    i += 2;
+                } else {
+                    badBytes++;
+                    i++;
+                }
+            } else if (c0 >= 0xE0 && c0 <= 0xEF) {
+                if (i + 2 < limit) {
+                    int c1 = b[i + 1] & 0xff;
+                    int c2 = b[i + 2] & 0xff;
+                    boolean ok = (c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80
+                        && !(c0 == 0xE0 && c1 < 0xA0)
+                        && !(c0 == 0xED && c1 >= 0xA0);
+                    if (ok) {
+                        validMb++;
+                        i += 3;
+                        continue;
+                    }
+                }
+                badBytes++;
+                i++;
+            } else if (c0 >= 0xF0 && c0 <= 0xF4) {
+                if (i + 3 < limit) {
+                    int c1 = b[i + 1] & 0xff;
+                    int c2 = b[i + 2] & 0xff;
+                    int c3 = b[i + 3] & 0xff;
+                    boolean ok = (c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80
+                        && !(c0 == 0xF0 && c1 < 0x90)
+                        && !(c0 == 0xF4 && c1 >= 0x90);
+                    if (ok) {
+                        validMb++;
+                        i += 4;
+                        continue;
+                    }
+                }
+                badBytes++;
+                i++;
+            } else {
+                badBytes++;
+                i++;
+            }
+        }
+        return validMb >= 8 && badBytes * 20 <= validMb;
+    }
+
+    private static final Pattern P_XML_ENC = Pattern.compile("(?is)<\\?xml[^>]*encoding\\s*=\\s*[\"']([A-Za-z0-9._-]+)[\"']");
+
+    private static String sniffXmlEncoding(byte[] b, int n) {
+        int headLen = Math.min(n, 256);
+        if (headLen < 20) return null;
+        String head = new String(b, 0, headLen, Charset.forName("ISO-8859-1"));
+        Matcher m = P_XML_ENC.matcher(head);
+        return m.find() ? m.group(1).trim() : null;
+    }
+
+    /**
+     * &lt;img src&gt; / SVG 的 &lt;image xlink:href&gt;：要整页显示的插图的文件名；不是插图返回 null。
+     * 不要的：没有地址的、data: / http: 这类外部地址、明确标了很小尺寸的（生僻字图、行内小图标：width / height 都不到 64）、
+     * class 像是行内字图的（gaiji、char、emoji、icon、inline）。注释号的小图在调用处（在 &lt;a&gt; 里、class 带 note）已经排除。
+     */
+    static String picture(String name, String at) {
+        if (!"img".equals(name) && !"image".equals(name)) return null;
+        String src = "img".equals(name) ? attr(at, "src") : attr(at, "xlink:href");
+        if (src == null && "image".equals(name)) src = attr(at, "href");
+        if (src == null) return null;
+        src = src.trim();
+        if (src.length() == 0 || P_SCHEME.matcher(src).matches() && !src.startsWith(Mobi.REC)) return null;
+        int q = src.indexOf('#'); if (q >= 0) src = src.substring(0, q);
+        q = src.indexOf('?'); if (q >= 0) src = src.substring(0, q);
+        if (src.length() == 0) return null;
+        String cls = String.valueOf(attr(at, "class")).toLowerCase(Locale.US);
+        if (cls.contains("gaiji") || cls.contains("char") || cls.contains("emoji") || cls.contains("icon") || cls.contains("inline")) return null;
+        int w = px(attr(at, "width")), h = px(attr(at, "height"));
+        if (w > 0 && w < 64 && (h <= 0 || h < 64) || h > 0 && h < 64 && w <= 0) return null;
+        return src;
+    }
+    /** "120" / "120px" → 120；百分比、em 等返回 -1（不知道多大）。 */
+    private static int px(String v) {
+        if (v == null) return -1;
+        v = v.trim().toLowerCase(Locale.US);
+        if (v.endsWith("px")) v = v.substring(0, v.length() - 2).trim();
+        if (v.length() == 0 || v.length() > 6) return -1;
+        for (int i = 0; i < v.length(); i++) if ((v.charAt(i) < '0' || v.charAt(i) > '9') && v.charAt(i) != '.') return -1;
+        try { return (int) Float.parseFloat(v); } catch (NumberFormatException e) { return -1; }
+    }
+
+    /** EPUB 里一个文件的原始字节（插图用）；读不到返回 null。最多 maxBytes。 */
+    static byte[] readBytes(File f, String name, int maxBytes) {
+        if (name != null && name.startsWith(Mobi.REC)) return Mobi.resource(f, name, maxBytes);
+        ZipFile z = null;
+        try {
+            z = new ZipFile(f);
+            ZipEntry e = z.getEntry(name);
+            if (e == null) { String d = pctDecode(name); if (!d.equals(name)) e = z.getEntry(d); }
+            if (e == null) return null;
+            InputStream in = z.getInputStream(e);
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            try {
+                byte[] b = new byte[16384];
+                int k;
+                while ((k = in.read(b)) > 0) { bo.write(b, 0, k); if (bo.size() > maxBytes) return null; }
+            } finally { try { in.close(); } catch (Exception ignored) { } }
+            return bo.toByteArray();
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            if (z != null) try { z.close(); } catch (Exception ignored) { }
         }
     }
 
@@ -654,8 +910,8 @@ final class Epub {
         synchronized (ATTR) {
             ps = ATTR.get(attrName);
             if (ps == null) {
-                ps = new Pattern[] { Pattern.compile("(?is)" + Pattern.quote(attrName) + "\\s*=\\s*\"([^\"]*)\""),
-                    Pattern.compile("(?is)" + Pattern.quote(attrName) + "\\s*=\\s*'([^']*)'") };
+                ps = new Pattern[] { Pattern.compile("(?is)(?:^|[\\s\"'/])" + Pattern.quote(attrName) + "\\s*=\\s*\"([^\"]*)\""),
+                    Pattern.compile("(?is)(?:^|[\\s\"'/])" + Pattern.quote(attrName) + "\\s*=\\s*'([^']*)'") };
                 ATTR.put(attrName, ps);
             }
         }
@@ -674,6 +930,8 @@ final class Epub {
     private static final Pattern TAG = Pattern.compile("<(/?)([A-Za-z][\\w:.-]*)([^>]*)>");
     private static final java.util.Set<String> BLOCKS = new java.util.HashSet<String>(java.util.Arrays.asList(
         "p", "li", "div", "aside", "section", "dd", "dt", "td", "blockquote", "ol", "ul", "dl", "table", "body", "h1", "h2", "h3", "h4", "h5", "h6"));
+    private static final java.util.Set<String> NO_NEST_BLOCKS = new java.util.HashSet<String>(java.util.Arrays.asList(
+        "p", "dd", "dt", "h1", "h2", "h3", "h4", "h5", "h6"));
 
     /**
      * 一章的 HTML → 文字 + id 的位置 + 书内链接。文字和以前的 stripHtml 一模一样（续读位置、书签都按字符位置记，不能变），
@@ -683,10 +941,12 @@ final class Epub {
         Chapter c = new Chapter();
         c.entry = entry;
         String s = html;
+        s = P_COMMENT.matcher(s).replaceAll(" ");
         s = P_STRIP0.matcher(s).replaceAll(" ");
         s = P_STRIP1.matcher(s).replaceAll(" ");
         s = P_STRIP2.matcher(s).replaceAll(" ");
         if (s.indexOf(MK) >= 0 || s.indexOf(MK_END) >= 0) { s = s.replace(MK, ' ').replace(MK_END, ' '); }
+        if (s.indexOf(IMG) >= 0) s = s.replace(IMG, ' ');
         List<int[]> tags = new ArrayList<int[]>();          // {起, 止, 是闭合标签 1/0}
         List<String> names = new ArrayList<String>(), attrsL = new ArrayList<String>();
         Matcher m = TAG.matcher(s);
@@ -700,24 +960,43 @@ final class Epub {
         List<String> idNames = new ArrayList<String>();
         List<int[]> idInfo = new ArrayList<int[]>();             // {是注释 1/0, 是块 1/0, 是标题 1/0}
         List<Link> links = new ArrayList<Link>();
+        List<String> imgSrc = new ArrayList<String>();
         List<Object[]> headRaw = new ArrayList<Object[]>();     // {级别, 标题标签里的 HTML}
-        java.util.Map<Integer, List<Integer>> closeAt = new java.util.HashMap<Integer, List<Integer>>();
+        java.util.Map<String, List<Integer>> blockStack = new java.util.HashMap<String, List<Integer>>();
         StringBuilder out = new StringBuilder(s.length() + 64);
-        int last = 0, open = -1;
+        int last = 0, open = -1, aDepth = 0;
         for (int i = 0; i < tags.size(); i++) {
             int[] t = tags.get(i);
             String name = names.get(i), at = attrsL.get(i);
             out.append(s, last, t[0]);
-            List<Integer> ends = closeAt.get(i);
-            if (ends != null) for (int n : ends) out.append(MK).append('X').append(n).append(MK_END);
             if (t[2] == 1) {
-                if ("a".equals(name) && open >= 0) { out.append(MK).append('E').append(MK_END); open = -1; }
+                if (BLOCKS.contains(name)) {
+                    List<Integer> st = blockStack.get(name);
+                    if (st != null && !st.isEmpty()) {
+                        int popped = st.remove(st.size() - 1);
+                        if (popped >= 0) out.append(MK).append('X').append(popped).append(MK_END);
+                    }
+                }
+                if ("a".equals(name) && open >= 0) {
+                    if (aDepth > 0) aDepth--;
+                    else { out.append(MK).append('E').append(MK_END); open = -1; }
+                }
             } else {
+                boolean selfClose = at.trim().endsWith("/");
+                boolean block = BLOCKS.contains(name);
+                if (block && !selfClose && NO_NEST_BLOCKS.contains(name)) {
+                    List<Integer> st = blockStack.get(name);
+                    if (st != null && !st.isEmpty()) {
+                        int popped = st.remove(st.size() - 1);
+                        if (popped >= 0) out.append(MK).append('X').append(popped).append(MK_END);
+                    }
+                }
                 int hl = headLevel(name, at);
-                if (hl > 0 && !at.trim().endsWith("/")) {
+                if (hl > 0 && !selfClose) {
                     int e = indexOfClose(s, t[1], name);
                     if (e > t[1]) headRaw.add(new Object[] { hl, s.substring(t[1], Math.min(e, t[1] + 4000)) });
                 }
+                int blockId = -1;
                 String id = attr(at, "id");
                 if (id == null && "a".equals(name)) id = attr(at, "name");
                 if (id != null && id.length() > 0) {
@@ -728,22 +1007,18 @@ final class Epub {
                     // 以前 pandoc 一类的书（<a id="fnref1" class="footnote-ref">）回链也弹出一个注释框
                     boolean note = "aside".equals(name) || type.contains("note") && !type.contains("noteref") && !type.contains("back")
                         && !type.contains("-ref") && !("a".equals(name) && attr(at, "href") != null);
-                    boolean block = BLOCKS.contains(name);
                     boolean head = name.length() == 2 && name.charAt(0) == 'h' && name.charAt(1) >= '1' && name.charAt(1) <= '6';
                     idNames.add(id); idInfo.add(new int[] { note ? 1 : 0, block ? 1 : 0, head ? 1 : 0 });
                     out.append(MK).append('I').append(n).append(MK_END);
-                    if (block && !at.trim().endsWith("/")) {   // 找对应的闭合标签（同名的嵌套要数层数）
-                        int depth = 0;
-                        for (int j = i + 1; j < tags.size(); j++) {
-                            if (!name.equals(names.get(j))) continue;
-                            if (tags.get(j)[2] == 0) { if (!attrsL.get(j).trim().endsWith("/")) depth++; }
-                            else if (depth == 0) {
-                                List<Integer> l = closeAt.get(j);
-                                if (l == null) { l = new ArrayList<Integer>(); closeAt.put(j, l); }
-                                l.add(n);
-                                break;
-                            } else depth--;
-                        }
+                    if (block && !selfClose) blockId = n;
+                }
+                if (block && !selfClose) {
+                    List<Integer> st = blockStack.get(name);
+                    if (blockId >= 0) {
+                        if (st == null) { st = new ArrayList<Integer>(); blockStack.put(name, st); }
+                        if (st.size() < 256) st.add(blockId);
+                    } else if (st != null && !st.isEmpty() && st.size() < 256) {
+                        st.add(-1);
                     }
                 }
                 if (("img".equals(name) || "image".equals(name)) && at.indexOf('=') >= 0) {
@@ -763,10 +1038,15 @@ final class Epub {
                             }
                         }
                     }
+                    String src = picture(name, at);
+                    if (src != null && open < 0 && !ty.contains("note")) {
+                        out.append(MK).append('G').append(imgSrc.size()).append(MK_END);
+                        imgSrc.add(resolve(dir, pctDecode(src)));
+                    }
                 }
                 String href = "a".equals(name) ? attr(at, "href") : null;
                 if (href != null && href.length() > 0 && !P_SCHEME.matcher(href).matches()) {
-                    if (open >= 0) out.append(MK).append('E').append(MK_END);
+                    if (open >= 0) { out.append(MK).append('E').append(MK_END); open = -1; aDepth = 0; }
                     Link k = new Link();
                     int hash = href.indexOf('#');
                     String file = hash >= 0 ? href.substring(0, hash) : href, frag = hash >= 0 ? href.substring(hash + 1) : "";
@@ -780,6 +1060,9 @@ final class Epub {
                     open = links.size();
                     links.add(k);
                     out.append(MK).append('L').append(open).append(MK_END);
+                    if (selfClose) { out.append(MK).append('E').append(MK_END); open = -1; aDepth = 0; }
+                } else if ("a".equals(name) && open >= 0 && !selfClose) {
+                    aDepth++;
                 }
             }
             out.append(s, t[0], t[1]);
@@ -797,6 +1080,7 @@ final class Epub {
         java.util.Arrays.fill(linkStart, -1); java.util.Arrays.fill(linkEnd, -1);
         int cur = -1;
         boolean afterMark = false;
+        List<Img> imgs = new ArrayList<Img>();
         for (int i = 0; i < marked.length(); i++) {
             char ch = marked.charAt(i);
             if (ch == MK) {
@@ -810,6 +1094,14 @@ final class Epub {
                 else if (kind == 'X' && n >= 0 && n < idEnd.length) idEnd[n] = pos;
                 else if (kind == 'L' && n >= 0 && n < linkStart.length) { linkStart[n] = pos; cur = n; }
                 else if (kind == 'E' && cur >= 0) { linkEnd[cur] = pos; cur = -1; }
+                else if (kind == 'G' && n >= 0 && n < imgSrc.size()) {
+                    // 插图单独占一行：前后都是换行（翻页时整页显示这张图，前后的字照常排）
+                    int len = t.length();
+                    if (len > 0 && t.charAt(len - 1) == ' ') { t.setLength(len - 1); len--; }
+                    if (len > 0 && t.charAt(len - 1) != '\n') t.append('\n');
+                    imgs.add(new Img(t.length(), imgSrc.get(n)));
+                    t.append(IMG).append('\n');
+                }
                 i = e;
                 afterMark = true;
                 continue;
@@ -830,6 +1122,11 @@ final class Epub {
         while (n > 0 && Character.isWhitespace(t.charAt(n - 1))) n--;
         t.setLength(n);
         c.text = t.toString();
+        if (!imgs.isEmpty()) {
+            List<Img> keep = new ArrayList<Img>();
+            for (Img g : imgs) if (g.pos < n) keep.add(g);
+            c.imgs = keep;
+        }
         java.util.Map<String, int[]> ids = new java.util.HashMap<String, int[]>();
         for (int i = 0; i < idNames.size(); i++) {
             if (idStart[i] < 0 || ids.containsKey(idNames.get(i))) continue;
@@ -878,15 +1175,40 @@ final class Epub {
     static List<int[]> findHeads(String text, List<Object[]> headRaw) {
         List<int[]> hs = new ArrayList<int[]>();
         int from = 0;
+        int lastP = -1;
         for (Object[] r : headRaw) {
             String line = lineAt(stripHtml((String) r[1]), 0);
             if (line.endsWith("…")) line = line.substring(0, line.length() - 1);
             if (line.length() == 0) continue;
+            int lv = (Integer) r[0];
+            if (lastP >= 0 && text.startsWith(line, lastP)) {
+                int[] prev = hs.get(hs.size() - 1);
+                if (lv < prev[1]) prev[1] = lv;
+                continue;
+            }
             int p = text.indexOf(line, from);
             if (p < 0 && line.length() > 6) p = text.indexOf(line.substring(0, 6), from);
-            if (p < 0) { String first = line.split(" ")[0]; if (first.length() >= 2) p = text.indexOf(first, from); }
+            if (p < 0) {
+                String first = line.split(" ")[0];
+                if (first.length() >= 2) {
+                    int q = from;
+                    while (q >= 0 && q < text.length()) {
+                        int k = text.indexOf(first, q);
+                        if (k < 0) break;
+                        int ls = k > 0 ? text.lastIndexOf('\n', k - 1) + 1 : 0;
+                        boolean atLineStart = true;
+                        for (int j = ls; j < k; j++) {
+                            char ch = text.charAt(j);
+                            if (ch != ' ' && ch != '\u3000' && ch != '\t') { atLineStart = false; break; }
+                        }
+                        if (atLineStart) { p = k; break; }
+                        q = k + 1;
+                    }
+                }
+            }
             if (p < 0) continue;
-            hs.add(new int[] { p, (Integer) r[0] });
+            hs.add(new int[] { p, lv });
+            lastP = p;
             from = p + 1;
         }
         int n = text.length();
@@ -973,7 +1295,7 @@ final class Epub {
         int L = t.length();
         int st = Math.max(0, Math.min(L, info[0]));
         int en = info[1] > st ? Math.min(info[1], L) : -1;
-        if (en < 0) { en = t.indexOf("\n\n", st + 1); if (en < 0) en = L; }
+        if (en < 0) { en = t.indexOf('\n', st + 1); if (en < 0) en = L; }
         int b = st;
         while (b < en && (Character.isWhitespace(t.charAt(b)) || t.charAt(b) == '　' || t.charAt(b) == '·')) b++;
         // 下一条注释：这一条第一行之后、一行开头的锚点 / 链接 / 注释号（li 的开头是“\n· ”：从第一个字算起）
@@ -1028,12 +1350,15 @@ final class Epub {
     }
 
     static String stripHtml(String html) {
-        String s = P_COMMENT.matcher(html).replaceAll("");
+        String s = html;
+        s = P_COMMENT.matcher(s).replaceAll(" ");
         s = P_STRIP0.matcher(s).replaceAll(" ");
         s = P_STRIP1.matcher(s).replaceAll(" ");
         s = P_STRIP2.matcher(s).replaceAll(" ");
+        // HTML 源码里的原始换行/缩进不是断行，先折叠为空格，避免与 </p> 的换行叠加成 2-3 行空白
+        s = P_RAW_NL.matcher(s).replaceAll(" ");
         s = P_STRIP3.matcher(s).replaceAll("\n");
-        s = P_STRIP4.matcher(s).replaceAll("\n\n");
+        s = P_STRIP4.matcher(s).replaceAll("\n\n");   // 段落之间保留空行（注释正文按段分开）
         s = P_STRIP5.matcher(s).replaceAll("\n");
         s = P_STRIP6.matcher(s).replaceAll("\n\n");
         s = P_STRIP7.matcher(s).replaceAll("\n· ");
@@ -1041,36 +1366,38 @@ final class Epub {
         s = htmlToText(s);
         s = P_STRIP9.matcher(s).replaceAll(" ");
         s = P_STRIP10.matcher(s).replaceAll("\n");
+        s = P_TRAIL_WS.matcher(s).replaceAll("\n");
         s = P_STRIP11.matcher(s).replaceAll("\n\n");
         return s.trim();
     }
 
     static String htmlToText(String s) {
-        if (s.indexOf('&') < 0) return s;
-        // 先解码数字实体（用 Matcher.quoteReplacement 防 &#36;($) / &#92;(\) 崩溃），最后再解 &amp; 防止双重转义
-        Matcher m = P_NUMENT.matcher(s);
-        if (m.find()) {
-            StringBuffer sb = new StringBuffer(s.length());
-            do {
+        if (s == null || s.indexOf('&') < 0) return s == null ? "" : s;
+        s = s.replace("&nbsp;", " ").replace("&ensp;", " ").replace("&emsp;", "\u3000").replace("&thinsp;", " ")
+             .replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'")
+             .replace("&mdash;", "\u2014").replace("&ndash;", "\u2013").replace("&hellip;", "\u2026")
+             .replace("&ldquo;", "\u201C").replace("&rdquo;", "\u201D").replace("&lsquo;", "\u2018").replace("&rsquo;", "\u2019")
+             .replace("&middot;", "\u00B7").replace("&bull;", "\u2022").replace("&copy;", "\u00A9").replace("&reg;", "\u00AE").replace("&trade;", "\u2122")
+             .replace("&times;", "\u00D7").replace("&divide;", "\u00F7").replace("&plusmn;", "\u00B1").replace("&deg;", "\u00B0")
+             .replace("&laquo;", "\u00AB").replace("&raquo;", "\u00BB");
+        if (s.indexOf("&#") >= 0) {
+            Matcher m = P_NUMENT.matcher(s);
+            StringBuffer sb = new StringBuffer();
+            while (m.find()) {
                 try {
                     int cp = Integer.parseInt(m.group(2), m.group(1).length() > 0 ? 16 : 10);
-                    String rep = Character.isValidCodePoint(cp) ? new String(Character.toChars(cp)) : "";
-                    m.appendReplacement(sb, Matcher.quoteReplacement(rep));
+                    if (cp <= 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+                        m.appendReplacement(sb, "");
+                    } else {
+                        m.appendReplacement(sb, Matcher.quoteReplacement(new String(Character.toChars(cp))));
+                    }
                 } catch (Exception e) {
                     m.appendReplacement(sb, "");
                 }
-            } while (m.find());
+            }
             m.appendTail(sb);
             s = sb.toString();
         }
-        return s.replace("&nbsp;", " ").replace("&ensp;", " ").replace("&emsp;", "\u3000")
-             .replace("&lt;", "<").replace("&gt;", ">")
-             .replace("&quot;", "\"").replace("&apos;", "'")
-             .replace("&mdash;", "—").replace("&ndash;", "–").replace("&hellip;", "…")
-             .replace("&ldquo;", "“").replace("&rdquo;", "”").replace("&lsquo;", "‘").replace("&rsquo;", "’")
-             .replace("&bull;", "•").replace("&middot;", "·").replace("&laquo;", "«").replace("&raquo;", "»")
-             .replace("&copy;", "©").replace("&reg;", "®").replace("&trade;", "™")
-             .replace("&times;", "×").replace("&divide;", "÷").replace("&deg;", "°").replace("&plusmn;", "±")
-             .replace("&amp;", "&");
+        return s.replace("&amp;", "&");
     }
 }

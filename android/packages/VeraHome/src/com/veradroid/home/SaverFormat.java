@@ -124,6 +124,14 @@ final class SaverFormat {
         return (r * 299 + g * 587 + b * 114 + 500) / 1000;
     }
 
+    /** 缩略图采样的亮度（0–255）几乎全是黑的（98% 以上 ≤ 3）：解码出了问题的黑块，不当图用（空数组也算）。 */
+    static boolean blank(int[] lum) {
+        if (lum == null || lum.length == 0) return true;
+        int dark = 0;
+        for (int v : lum) if (v <= 3) dark++;
+        return dark * 100L >= 98L * lum.length;
+    }
+
     /**
      * 写 8 位灰度 PNG（颜色类型 0），alpha != null 时写灰度 + 透明（类型 4，宿主把它叠在正在读的那一页上）。
      * Android 的 Bitmap.compress 只会写 RGB(A)，fbink 解出来还要再转灰度；自己写的灰度 PNG 小一半以上。

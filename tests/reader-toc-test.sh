@@ -20,7 +20,7 @@ forbid "$S/ReaderActivity.java" 'p\.text = trimEnd' 'pages must not keep a secon
 if command -v python3 >/dev/null 2>&1 && command -v javac >/dev/null 2>&1 && javac -version >/dev/null 2>&1; then
     o=${TMPDIR:-/tmp}/vd-epub-jvm.$$; rm -rf $o; mkdir -p $o/epubs
     python3 tests/reader/gen_epubs.py $o/epubs 600 || fail=1
-    javac -encoding UTF-8 -nowarn -d $o $S/Epub.java $H/tests-jvm/com/veradroid/home/EpubTocTest.java 2>&1 | grep -v '^Note'
+    javac -encoding UTF-8 -nowarn -d $o $S/Epub.java $S/Mobi.java $H/tests-jvm/com/veradroid/home/EpubTocTest.java 2>&1 | grep -v '^Note'
     java -cp $o com.veradroid.home.EpubTocTest $o/epubs || fail=1
     rm -rf $o
 else

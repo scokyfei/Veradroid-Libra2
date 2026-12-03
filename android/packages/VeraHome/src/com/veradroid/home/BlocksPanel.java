@@ -265,11 +265,19 @@ final class BlocksPanel {
         appBar.setVisibility(View.GONE);
         body.addView(appBar, Blocks.gap(ctx, 12));
 
-        // 回到桌面 | 回到 Kobo：在任何应用里下拉面板都能一下回到 VeraDroid 桌面
+        // 回到桌面 | 息屏 | 回到 Kobo：在任何应用里下拉面板都能一下回到桌面、息屏或回 Kobo
         LinearLayout go = new LinearLayout(ctx);
         go.addView(Blocks.button(ctx, "回到桌面", false, new View.OnClickListener() {
             @Override public void onClick(View v) { goHome(); }
         }), Blocks.weight(1));
+        LinearLayout.LayoutParams sp = Blocks.weight(1);
+        sp.leftMargin = dp(8);
+        go.addView(Blocks.button(ctx, "息屏", false, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                finish();
+                handler.postDelayed(new Runnable() { @Override public void run() { HostLink.cmd("sleepnow"); } }, 150);
+            }
+        }), sp);
         LinearLayout.LayoutParams kp = Blocks.weight(1);
         kp.leftMargin = dp(8);
         go.addView(Blocks.button(ctx, "回到 Kobo", false, new View.OnClickListener() {

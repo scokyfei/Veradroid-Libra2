@@ -60,14 +60,13 @@ public class VeraImeService extends InputMethodService {
     private CandidateBar bar;
     private TextView composing, optionsKey;
     private final List<TextView> letterKeys = new ArrayList<TextView>();
-    private TextView shiftKey, modeKey, spaceKey;
+    private TextView shiftKey, modeKey, spaceKey, commaKey, periodKey;
     private int rowH = 140;
+    private int lastScreenW, lastScreenH;
 
-    private static final int SHIFT_OFF = 0, SHIFT_ONCE = 1, SHIFT_CAPS = 2;
-    private static final long SHIFT_DOUBLE_TAP_MS = 400;
-    private int shiftMode = SHIFT_OFF;
-    private long lastShiftTap;
-    private boolean chinese = true, numeric = false, symbols = false;
+    private boolean chinese = true, shift = false, caps = false, numeric = false, symbols = false, passwordField = false;
+    private long lastShiftTap = 0;
+    private boolean uriField = false, emailField = false;
     private boolean userChinese = true;   // 用户自己按“中/英”选的模式；密码 / 网址框临时切英文后要回到它
     /** Edit panel (copy / paste / cursor) shown instead of the letter keys; selecting = arrows extend the selection. */
     private boolean editMode = false, selecting = false;
@@ -105,6 +104,9 @@ public class VeraImeService extends InputMethodService {
     private long clearArmed;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
+    private float keySp = 24f;
+    private float smallKeySp = 16f;
+    private float editKeySp = 22f;
 
     @Override public void onCreate() {
         super.onCreate();
@@ -143,7 +145,7 @@ public class VeraImeService extends InputMethodService {
     }
 
     private TextView key(String label, float weight, View.OnClickListener l) {
-        TextView t = text(label, 24, false);
+        TextView t = text(label, keySp, false);
         t.setGravity(Gravity.CENTER);
         t.setBackground(keyBackground());
         t.setTextColor(new android.content.res.ColorStateList(
@@ -166,11 +168,23 @@ public class VeraImeService extends InputMethodService {
         root.setPadding(dp(6), dp(2), dp(6), dp(4));
 
         // Fixed height: the candidate bar must not make the keyboard jump under the finger when the first
-        // pinyin letter turns into candidates.  The whole IME occupies about 44% of the panel.
-        int total = (int) (getResources().getDisplayMetrics().heightPixels * 0.44f);
-        int topH = dp(26), candH = dp(44);
-        int kbH = Math.max(dp(280), total - topH - candH);
-        rowH = kbH / 4;
+        // pinyin letter turns into candidates. Adapt height cleanly to landscape panels so row 4 is never clipped.
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        lastScreenW = dm.widthPixels;
+        lastScreenH = dm.heightPixels;
+        boolean land = dm.widthPixels > dm.heightPixels;
+        int padY = root.getPaddingTop() + root.getPaddingBottom();
+        int topH = dp(land ? 24 : 26), candH = dp(land ? 40 : 44);
+        int targetTotal = (int) (dm.heightPixels * (land ? 0.50f : 0.44f));
+        int minKb = dp(land ? 180 : 280);
+        int maxKb = Math.max(dp(160), (int) (dm.heightPixels * (land ? 0.58f : 0.52f)) - topH - candH - padY);
+        int kbH = Math.min(maxKb, Math.max(minKb, targetTotal - topH - candH - padY));
+        rowH = Math.max(dp(38), kbH / 4);
+        kbH = rowH * 4;
+        keySp = rowH < dp(52) ? 18f : rowH < dp(62) ? 21f : 24f;
+        smallKeySp = rowH < dp(52) ? 13f : rowH < dp(62) ? 15f : 16f;
+        editKeySp = rowH < dp(52) ? 16f : rowH < dp(62) ? 19f : 22f;
+        int total = padY + topH + candH + kbH;
         root.setLayoutParams(new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, total));
 
         LinearLayout top = new LinearLayout(this);
@@ -205,9 +219,18 @@ public class VeraImeService extends InputMethodService {
         return root;
     }
 
+    @Override public void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (root == null) return;
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        if (dm.widthPixels == lastScreenW && dm.heightPixels == lastScreenH) return;
+        setInputView(onCreateInputView());
+    }
+
     @Override public void onStartInput(EditorInfo info, boolean restarting) {
         super.onStartInput(info, restarting);
-        shiftMode = SHIFT_OFF;
+        shift = false;
+        caps = false;
         lastShiftTap = 0;
         pinyin.setLength(0);
         picks.clear();
@@ -217,6 +240,11 @@ public class VeraImeService extends InputMethodService {
         // 变体是枚举值，不是位：以前按位与 PASSWORD(0x80)，网页输入框(0xa0)、搜索过滤框(0xb0)也被当成密码框切成英文，
         // 而且之后所有普通输入框都一直是英文。现在密码 / 网址 / 邮箱框临时用英文，别的框回到用户自己选的模式。
         chinese = userChinese;
+        passwordField = false;
+        uriField = false;
+        emailField = false;
+        numeric = false;
+        symbols = false;
         if (info != null) {
             int cls = info.inputType & InputType.TYPE_MASK_CLASS;
             int var = info.inputType & InputType.TYPE_MASK_VARIATION;
@@ -224,12 +252,13 @@ public class VeraImeService extends InputMethodService {
             boolean password = text && (var == InputType.TYPE_TEXT_VARIATION_PASSWORD
                 || var == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
                 || var == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD);
+            passwordField = password;
             if (password) chinese = false;
             numeric = cls == InputType.TYPE_CLASS_NUMBER;
-            symbols = text && (var == InputType.TYPE_TEXT_VARIATION_URI
-                || var == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
+            uriField = text && var == InputType.TYPE_TEXT_VARIATION_URI;
+            emailField = text && (var == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
                 || var == InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS);
-            if (symbols) { chinese = false; numeric = false; }
+            if (uriField || emailField) { chinese = false; numeric = false; symbols = false; }
         }
         if (root != null) {
             if (!page().equals(builtPage) || keyboard.getChildCount() == 0) buildKeyboard();
@@ -321,7 +350,6 @@ public class VeraImeService extends InputMethodService {
                 || (dict == null && decoder == null && user == null)) return;
         saveUser();
         // The disk queue will finish pending saves before the next engine load.
-        userRevision++;
         savingRevision = -1;
         pinyin.setLength(0);
         picks.clear();
@@ -426,21 +454,19 @@ public class VeraImeService extends InputMethodService {
     // File operations share one queue across service instances. Clear invalidates older snapshots.
     private static final ExecutorService USER_DISK = Executors.newSingleThreadExecutor();
     private static final AtomicInteger USER_GENERATION = new AtomicInteger();
-    private int userRevision;
     private int savingRevision = -1;
     private long lastSave;
 
     private void saveUser() {
-        if (user == null || !user.dirty || savingRevision == userRevision) return;
+        if (user == null || !user.dirty || savingRevision == user.rev) return;
         StringWriter snapshot = new StringWriter();
         try { user.save(snapshot); }
         catch (IOException e) { Log.w(TAG, "userdict: snapshot failed", e); return; }
-        queueUserWrite(snapshot.toString());
+        queueUserWrite(snapshot.toString(), user.rev);
     }
 
-    private void queueUserWrite(final String snapshot) {
+    private void queueUserWrite(final String snapshot, final int revision) {
         final int generation = USER_GENERATION.get();
-        final int revision = userRevision;
         savingRevision = revision;
         lastSave = SystemClock.uptimeMillis();
         final File file = userFile();
@@ -470,7 +496,7 @@ public class VeraImeService extends InputMethodService {
                 ui.post(new Runnable() {
                     @Override public void run() {
                         if (savingRevision == revision) savingRevision = -1;
-                        if (written && user != null && revision == userRevision
+                        if (written && user != null && revision == user.rev
                             && generation == USER_GENERATION.get()) user.dirty = false;
                     }
                 });
@@ -481,10 +507,9 @@ public class VeraImeService extends InputMethodService {
     private void clearUser() {
         ensureEngine();
         USER_GENERATION.incrementAndGet();
-        userRevision++;
         if (user != null) user.clear();
         clearContext();
-        queueUserWrite("");
+        queueUserWrite("", user != null ? user.rev : 0);
     }
 
     // ------------------------------------------------------------------ candidates
@@ -552,7 +577,6 @@ public class VeraImeService extends InputMethodService {
             commitRaw(c.text);
             if (learnOn && user != null) {
                 user.learnPair(prev, c.text);
-                userRevision++;
             }
             ctxId = c.lastId();
             ctxText = c.text;
@@ -586,22 +610,26 @@ public class VeraImeService extends InputMethodService {
         for (Pick p : picks) t.append(p.text);
         String text = t.toString();
         if (learnOn && user != null && decoder != null) {
-            // every phrase chosen gets cheaper; several choices make one new phrase of the user's own
-            StringBuilder key = new StringBuilder();
-            boolean whole = true;
-            for (Pick p : picks) {
-                int[] syl = decoder.syllables(p.cand);
-                if (syl == null) { whole = false; continue; }
-                for (int s : syl) key.append((char) s);
-                user.learn(syl, p.text);
+            user.beginBatch();
+            try {
+                // every phrase chosen gets cheaper; several choices make one new phrase of the user's own
+                StringBuilder key = new StringBuilder();
+                boolean whole = true;
+                for (Pick p : picks) {
+                    int[] syl = decoder.syllables(p.cand);
+                    if (syl == null) { whole = false; continue; }
+                    for (int s : syl) key.append((char) s);
+                    user.learn(syl, p.text);
+                }
+                if (whole && picks.size() > 1 && key.length() == text.length()) {
+                    int[] syl = new int[key.length()];
+                    for (int i = 0; i < syl.length; i++) syl[i] = key.charAt(i);
+                    user.learn(syl, text);
+                }
+                user.learnPair(ctxText, text);
+            } finally {
+                user.endBatch();
             }
-            if (whole && picks.size() > 1 && key.length() == text.length()) {
-                int[] syl = new int[key.length()];
-                for (int i = 0; i < syl.length; i++) syl[i] = key.charAt(i);
-                user.learn(syl, text);
-            }
-            user.learnPair(ctxText, text);
-            userRevision++;
         }
         int last = picks.isEmpty() ? -1 : picks.get(picks.size() - 1).cand.lastId();
         if (last < 0 && dict != null && decoder != null && !picks.isEmpty() && text.length() > 0) {
@@ -735,7 +763,7 @@ public class VeraImeService extends InputMethodService {
         builtPage = page();
         keyboard.removeAllViews();
         letterKeys.clear();
-        shiftKey = modeKey = spaceKey = null;
+        shiftKey = null; modeKey = null; spaceKey = null; commaKey = null; periodKey = null;
         selectKey = null;
 
         if (optionsMode) { buildOptions(); return; }
@@ -756,15 +784,15 @@ public class VeraImeService extends InputMethodService {
 
         LinearLayout row3 = row();
         shiftKey = key("Shift", 1.5f, new View.OnClickListener() {
-            @Override public void onClick(View v) { tapShift(); }
+            @Override public void onClick(View v) { onShiftClick(); }
         });
-        shiftKey.setTextSize(16);
+        shiftKey.setTextSize(smallKeySp);
         row3.addView(shiftKey);
         for (char c : "zxcvbnm".toCharArray()) addLetter(row3, c);
         TextView back = key("退格", 1.5f, new View.OnClickListener() {
             @Override public void onClick(View v) { backspace(); }
         });
-        back.setTextSize(16);
+        back.setTextSize(smallKeySp);
         row3.addView(back);
         keyboard.addView(row3, rowParams());
 
@@ -772,16 +800,22 @@ public class VeraImeService extends InputMethodService {
         modeKey = key("中", 1.4f, new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (chinese && composingNow()) finishAll();
-                chinese = !chinese; userChinese = chinese; pinyin.setLength(0); predictions = null; clearContext();
-                lastShiftTap = 0;
+                chinese = !chinese; userChinese = chinese; shift = false; caps = false; lastShiftTap = 0;
+                pinyin.setLength(0); predictions = null; clearContext();
                 updateKeyLabels(); updateCandidates();
             }
         });
         row4.addView(modeKey);
-        row4.addView(key("，", 1f, new View.OnClickListener() { @Override public void onClick(View v) { punct("，"); } }));
+        commaKey = key("，", 1f, new View.OnClickListener() {
+            @Override public void onClick(View v) { punct(leftPunct()); }
+        });
+        row4.addView(commaKey);
         spaceKey = key("空格", 2.6f, new View.OnClickListener() { @Override public void onClick(View v) { space(); } });
         row4.addView(spaceKey);
-        row4.addView(key("。", 1f, new View.OnClickListener() { @Override public void onClick(View v) { punct("。"); } }));
+        periodKey = key("。", 1f, new View.OnClickListener() {
+            @Override public void onClick(View v) { punct(rightPunct()); }
+        });
+        row4.addView(periodKey);
         TextView num = key("123", 1.2f, new View.OnClickListener() {
             @Override public void onClick(View v) { numeric = true; symbols = false; buildKeyboard(); }
         });
@@ -811,13 +845,13 @@ public class VeraImeService extends InputMethodService {
         TextView abc = key("ABC", 1.4f, new View.OnClickListener() {
             @Override public void onClick(View v) { numeric = false; buildKeyboard(); }
         });
-        abc.setTextSize(16);
+        abc.setTextSize(smallKeySp);
         r4.addView(abc);
         addDigit(r4, '0');
         TextView back = key("退格", 1.5f, new View.OnClickListener() {
             @Override public void onClick(View v) { backspace(); }
         });
-        back.setTextSize(16);
+        back.setTextSize(smallKeySp);
         r4.addView(back);
         r4.addView(key("符", 1.2f, new View.OnClickListener() {
             @Override public void onClick(View v) { symbols = true; numeric = false; buildKeyboard(); }
@@ -883,7 +917,7 @@ public class VeraImeService extends InputMethodService {
 
     private TextView editButton(LinearLayout row, String label, float weight, View.OnClickListener l) {
         TextView k = key(label, weight, l);
-        k.setTextSize(22);
+        k.setTextSize(editKeySp);
         row.addView(k);
         return k;
     }
@@ -1122,7 +1156,7 @@ public class VeraImeService extends InputMethodService {
                 if (ic != null) ic.commitText(s, 1);
             }
         });
-        b.setTextSize(24);
+        b.setTextSize(keySp);
         row.addView(b);
     }
 
@@ -1132,7 +1166,7 @@ public class VeraImeService extends InputMethodService {
                 InputConnection ic = ic(); if (ic != null) ic.commitText(String.valueOf(c), 1);
             }
         });
-        b.setTextSize(30);
+        b.setTextSize(rowH < dp(52) ? 22f : rowH < dp(62) ? 26f : 30f);
         row.addView(b);
     }
 
@@ -1153,33 +1187,57 @@ public class VeraImeService extends InputMethodService {
         row.addView(b);
     }
 
-    private void tapShift() {
+    private boolean useFullWidthPunct() {
+        return chinese && !passwordField;
+    }
+
+    private String leftPunct() {
+        if (useFullWidthPunct()) return "，";
+        if (uriField) return "/";
+        if (emailField) return "@";
+        return ",";
+    }
+
+    private String rightPunct() {
+        return useFullWidthPunct() ? "。" : ".";
+    }
+
+    private void onShiftClick() {
         long now = SystemClock.uptimeMillis();
-        if (shiftMode == SHIFT_OFF) {
-            shiftMode = SHIFT_ONCE;
-            lastShiftTap = now;
-        } else {
-            shiftMode = shiftMode == SHIFT_ONCE && lastShiftTap != 0 && now - lastShiftTap <= SHIFT_DOUBLE_TAP_MS
-                ? SHIFT_CAPS : SHIFT_OFF;
+        if (caps) {
+            caps = false;
+            shift = false;
             lastShiftTap = 0;
+        } else if (shift && now - lastShiftTap <= 400) {
+            caps = true;
+            shift = false;
+            lastShiftTap = 0;
+        } else if (shift) {
+            shift = false;
+            lastShiftTap = 0;
+        } else {
+            shift = true;
+            lastShiftTap = now;
         }
         updateKeyLabels();
     }
 
     private void updateKeyLabels() {
-        if (numeric) return;
+        if (numeric || symbols || editMode || optionsMode) return;
+        boolean upper = shift || caps;
         if (modeKey != null) modeKey.setText(chinese ? "中" : "EN");
+        if (commaKey != null) commaKey.setText(leftPunct());
         if (spaceKey != null) spaceKey.setText(chinese ? "空格" : "space");
-        boolean uppercase = shiftMode != SHIFT_OFF;
+        if (periodKey != null) periodKey.setText(rightPunct());
         if (shiftKey != null) {
-            shiftKey.setText(shiftMode == SHIFT_CAPS ? "Caps" : "Shift");
-            shiftKey.setSelected(uppercase);
+            shiftKey.setText(caps ? "CAPS" : (shift ? "SHIFT" : "Shift"));
+            shiftKey.setSelected(upper);
         }
         for (TextView b : letterKeys) {
             String s = String.valueOf(b.getText());
             if (s.length() == 1) {
                 char c = s.charAt(0);
-                b.setText(String.valueOf(uppercase ? Character.toUpperCase(c) : Character.toLowerCase(c)));
+                b.setText(String.valueOf(upper ? Character.toUpperCase(c) : Character.toLowerCase(c)));
             }
         }
     }
@@ -1203,14 +1261,14 @@ public class VeraImeService extends InputMethodService {
     }
 
     private void letter(char c) {
-        int shift = shiftMode;
-        if (shift == SHIFT_ONCE) {
-            shiftMode = SHIFT_OFF;
-            lastShiftTap = 0;
-            updateKeyLabels();
-        }
-        if (!chinese || shift == SHIFT_CAPS || (shift == SHIFT_ONCE && pinyin.length() == 0)) {
-            commit(String.valueOf(shift == SHIFT_OFF ? Character.toLowerCase(c) : Character.toUpperCase(c)));
+        if (!chinese || shift || caps) {
+            String s = String.valueOf((shift || caps) ? Character.toUpperCase(c) : Character.toLowerCase(c));
+            commit(s);
+            if (shift && !caps) {
+                shift = false;
+                lastShiftTap = 0;
+                updateKeyLabels();
+            }
         } else if (pinyin.length() < PinyinDecoder.MAX_LETTERS) {
             predictions = null;             // the context stays: what was committed last helps decoding
             justPicked = false;
