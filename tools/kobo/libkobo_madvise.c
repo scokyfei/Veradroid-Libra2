@@ -17,6 +17,7 @@
 extern long syscall(long, ...);
 extern int open(const char *, int, ...);
 extern int close(int);
+extern int mprotect(void *, size_t, int);
 extern long read(int, void *, size_t);
 extern long readlink(const char *, char *, size_t);
 extern int ioctl(int, unsigned long, ...);
@@ -59,6 +60,11 @@ extern int __system_property_read(const struct prop_info *, char *, char *);
 #define O_RDWR          2
 #define O_CLOEXEC       02000000
 
+/* Bionic's PROT_READ/PROT_WRITE; used to open RELRO vtables for patching. */
+#define KOBO_PROT_READ  1
+#define KOBO_PROT_WRITE 2
+#define KOBO_PAGE_SIZE  4096  /* Kobo Libra 2 (ARMv7) uses 4 KB pages. */
+
 #define MADV_NORMAL      0
 #define MADV_RANDOM      1
 #define MADV_SEQUENTIAL  2
@@ -84,6 +90,9 @@ static int madv_nosys;
 static int madv_fd = -1;
 static int madv_fd_pid;
 static int madv_lock;
+/* Set only after RGB_565 glyph vtables are patched and self-verified. Read by
+   load_weread_opt_jar() on host builds too, so keep it outside __ARM_NEON. */
+static volatile int neon_blit16_installed = 0;
 
 static int kobo_madvise(unsigned long cmd, struct kobo_madv_req *req)
 {
@@ -453,7 +462,7 @@ static int parse_uint(const char *s)
     return v;
 }
 
-static int read_mem_available_kb(void)
+static __attribute__((unused)) int read_mem_available_kb(void)
 {
     char buf[1024];
     int n = read_small_file("/proc/meminfo", buf, sizeof(buf));
@@ -567,7 +576,7 @@ static const char *defer_webview_pool(JNIEnvPtr e, jobj app)
     return "deferred";
 }
 
-static int read_self_rss_kb(void)
+static __attribute__((unused)) int read_self_rss_kb(void)
 {
     char buf[1024];
     int n = read_small_file("/proc/self/status", buf, sizeof(buf));
@@ -617,7 +626,7 @@ static void lower_seg_worker_priorities(void)
     closedir(d);
 }
 
-static void jni_trim_heap(JNIEnvPtr e)
+static __attribute__((unused)) void jni_trim_heap(JNIEnvPtr e)
 {
     jobj (*find_cls)(JNIEnvPtr, const char *) = (jobj (*)(JNIEnvPtr, const char *))((*e)[6]);
     jobj (*get_smid)(JNIEnvPtr, jobj, const char *, const char *) = (jobj (*)(JNIEnvPtr, jobj, const char *, const char *))((*e)[113]);
@@ -687,6 +696,19 @@ static const char *load_weread_opt_jar(JNIEnvPtr e, jobj app, const char *proc_n
     jobj opt_cls = call_obj(e, dcl, dcl_load, s_cls);
     jni_clear_exc(e);
     if (!opt_cls) return "cls_missing";
+
+    /* The Java reader RGB_565 gate is only armed after the NEON_BLIT16 self-test
+       has verified both 16-bit blitters bit-for-bit. */
+    if (__atomic_load_n(&neon_blit16_installed, __ATOMIC_ACQUIRE)) {
+        jobj (*get_sfid)(JNIEnvPtr, jobj, const char *, const char *) =
+            (jobj (*)(JNIEnvPtr, jobj, const char *, const char *))((*e)[144]);
+        void (*set_sbool)(JNIEnvPtr, jobj, jobj, uint8_t) =
+            (void (*)(JNIEnvPtr, jobj, jobj, uint8_t))((*e)[155]);
+        jobj f_ready = get_sfid(e, opt_cls, "neonBlit16Ready", "Z");
+        jni_clear_exc(e);
+        if (f_ready) set_sbool(e, opt_cls, f_ready, 1);
+        jni_clear_exc(e);
+    }
 
     jobj m_init = get_smid(e, opt_cls, "init", "(Landroid/app/Application;Ljava/lang/String;)V");
     jni_clear_exc(e);
@@ -951,6 +973,280 @@ static void install_neon_blit(void *skia, int (*say)(int, const char *, const ch
     if (say) say(4, "KoboWeRead", "NEON_BLIT %s alpha_lane=%d font_gamma=%d", ok == 1 ? "installed" : "mismatch", sk_alpha_lane, font_gamma_level);
 }
 
+/* ---- 16-bit RGB_565 glyph blitters (SkRGB16_Opaque_Blitter / SkRGB16_Blitter) ----
+ *
+ * SkBlitter_ChooseD565 routes all solid-color RGB_565 text to two vtables:
+ *   _ZTV22SkRGB16_Opaque_Blitter  (alpha == 0xFF, stock already NEON)
+ *   _ZTV15SkRGB16_Blitter         (0 < alpha < 0xFF, stock scalar)
+ * Both derive their per-device state from SkBitmapDevice:
+ *   +12 fPixels, +20 fRowBytes (bytes), +48 fExpandedRaw16, +52 fScale (1 + alpha).
+ * The 4-level KFB_FONT_GAMMA LUT is applied to A8 mask bytes before blending, so
+ * 16-bit text keeps both the stock NEON math and the font darkening. */
+struct kobo_sk_irect {
+    int32_t fLeft, fTop, fRight, fBottom;
+};
+
+struct kobo_sk_mask {
+    uint8_t *fImage;
+    struct kobo_sk_irect fBounds;
+    uint32_t fRowBytes;
+    int32_t fFormat;
+};
+
+typedef void (*kobo_rgb16_blit_mask_fn)(void *self, const struct kobo_sk_mask *mask,
+                                        const struct kobo_sk_irect *clip);
+static kobo_rgb16_blit_mask_fn orig_rgb16_opaque_blit_mask = NULL;
+static kobo_rgb16_blit_mask_fn orig_rgb16_blit_mask = NULL;
+
+/* SkExpand_rgb_16(): R/B stay in the low 16 bits, G moves to bits 21..26. */
+static inline uint32_t kobo_expand_rgb_16(uint32_t c)
+{
+    return ((c & 0x07E0u) << 16) | (c & 0xF81Fu);
+}
+
+static int kobo_rgb16_gamma_level(void)
+{
+    static unsigned int fg16_ticks = 0;
+    if ((++fg16_ticks & 4095u) == 0u) refresh_font_gamma();
+    return font_gamma_level;
+}
+
+static void neon_rgb16_opaque_core(uint16_t *dst, size_t dst_rb, const uint8_t *m, size_t m_rb,
+                                   uint32_t src_exp, int w, int h, const uint8_t *glut)
+{
+    const uint32x4_t v_mg = vdupq_n_u32(0x07E0u);
+    const uint32x4_t v_mrb = vdupq_n_u32(0xF81Fu);
+    const uint32x4_t v_src = vdupq_n_u32(src_exp);
+    for (; h > 0; h--, dst = (uint16_t *)((uint8_t *)dst + dst_rb), m += m_rb) {
+        int x = 0;
+        for (; x + 8 <= w; x += 8) {
+            uint8x8_t aa8;
+            if (glut) {
+                uint8_t mg[8];
+                for (int k = 0; k < 8; k++) mg[k] = glut[m[x + k]];
+                aa8 = vld1_u8(mg);
+            } else {
+                aa8 = vld1_u8(m + x);
+            }
+            uint16x8_t aa16 = vshrq_n_u16(vaddw_u8(vdupq_n_u16(1), aa8), 3);
+            uint32x4_t aa_lo = vmovl_u16(vget_low_u16(aa16));
+            uint32x4_t aa_hi = vmovl_u16(vget_high_u16(aa16));
+            uint16x8_t d16 = vld1q_u16(dst + x);
+            uint32x4_t d_lo = vmovl_u16(vget_low_u16(d16));
+            uint32x4_t d_hi = vmovl_u16(vget_high_u16(d16));
+            uint32x4_t dexp_lo = vorrq_u32(vshlq_n_u32(vandq_u32(d_lo, v_mg), 16), vandq_u32(d_lo, v_mrb));
+            uint32x4_t dexp_hi = vorrq_u32(vshlq_n_u32(vandq_u32(d_hi, v_mg), 16), vandq_u32(d_hi, v_mrb));
+            uint32x4_t prod_lo = vmlsq_u32(vmulq_u32(v_src, aa_lo), dexp_lo, aa_lo);
+            uint32x4_t prod_hi = vmlsq_u32(vmulq_u32(v_src, aa_hi), dexp_hi, aa_hi);
+            uint32x4_t res_lo = vsraq_n_u32(dexp_lo, prod_lo, 5);
+            uint32x4_t res_hi = vsraq_n_u32(dexp_hi, prod_hi, 5);
+            uint32x4_t out_lo = vbslq_u32(v_mg, vshrq_n_u32(res_lo, 16), res_lo);
+            uint32x4_t out_hi = vbslq_u32(v_mg, vshrq_n_u32(res_hi, 16), res_hi);
+            vst1q_u16(dst + x, vcombine_u16(vmovn_u32(out_lo), vmovn_u32(out_hi)));
+        }
+        for (; x < w; x++) {
+            uint32_t d = dst[x];
+            d = (d | (d << 16)) & 0x07E0F81Fu;
+            uint32_t aa = ((uint32_t)(glut ? glut[m[x]] : m[x]) + 1u) >> 3;
+            uint32_t res = d + (((src_exp - d) * aa) >> 5);
+            dst[x] = (uint16_t)((res & 0xF81Fu) | ((res >> 16) & 0x07E0u));
+        }
+    }
+}
+
+static void neon_rgb16_blend_core(uint16_t *dst, size_t dst_rb, const uint8_t *m, size_t m_rb,
+                                  uint32_t src_exp, uint32_t fscale, int w, int h, const uint8_t *glut)
+{
+    const uint32x4_t v_mg = vdupq_n_u32(0x07E0u);
+    const uint32x4_t v_mrb = vdupq_n_u32(0xF81Fu);
+    const uint32x4_t v_src = vdupq_n_u32(src_exp);
+    const uint32x4_t v_fscale = vdupq_n_u32(fscale);
+    const uint32x4_t v_32 = vdupq_n_u32(32u);
+    for (; h > 0; h--, dst = (uint16_t *)((uint8_t *)dst + dst_rb), m += m_rb) {
+        int x = 0;
+        for (; x + 8 <= w; x += 8) {
+            uint8x8_t aa8;
+            if (glut) {
+                uint8_t mg[8];
+                for (int k = 0; k < 8; k++) mg[k] = glut[m[x + k]];
+                aa8 = vld1_u8(mg);
+            } else {
+                aa8 = vld1_u8(m + x);
+            }
+            uint16x8_t a16 = vaddw_u8(vdupq_n_u16(1), aa8);
+            uint32x4_t sc_lo = vshrq_n_u32(vmulq_u32(v_fscale, vmovl_u16(vget_low_u16(a16))), 11);
+            uint32x4_t sc_hi = vshrq_n_u32(vmulq_u32(v_fscale, vmovl_u16(vget_high_u16(a16))), 11);
+            uint32x4_t inv_lo = vsubq_u32(v_32, sc_lo);
+            uint32x4_t inv_hi = vsubq_u32(v_32, sc_hi);
+            uint16x8_t d16 = vld1q_u16(dst + x);
+            uint32x4_t d_lo = vmovl_u16(vget_low_u16(d16));
+            uint32x4_t d_hi = vmovl_u16(vget_high_u16(d16));
+            uint32x4_t dexp_lo = vorrq_u32(vshlq_n_u32(vandq_u32(d_lo, v_mg), 16), vandq_u32(d_lo, v_mrb));
+            uint32x4_t dexp_hi = vorrq_u32(vshlq_n_u32(vandq_u32(d_hi, v_mg), 16), vandq_u32(d_hi, v_mrb));
+            uint32x4_t res_lo = vmlaq_u32(vmulq_u32(v_src, sc_lo), dexp_lo, inv_lo);
+            uint32x4_t res_hi = vmlaq_u32(vmulq_u32(v_src, sc_hi), dexp_hi, inv_hi);
+            uint32x4_t out_lo = vorrq_u32(vandq_u32(vshrq_n_u32(res_lo, 5), v_mrb),
+                                          vandq_u32(vshrq_n_u32(res_lo, 21), v_mg));
+            uint32x4_t out_hi = vorrq_u32(vandq_u32(vshrq_n_u32(res_hi, 5), v_mrb),
+                                          vandq_u32(vshrq_n_u32(res_hi, 21), v_mg));
+            vst1q_u16(dst + x, vcombine_u16(vmovn_u32(out_lo), vmovn_u32(out_hi)));
+        }
+        for (; x < w; x++) {
+            uint32_t d = dst[x];
+            d = (d | (d << 16)) & 0x07E0F81Fu;
+            uint32_t sc = (((uint32_t)(glut ? glut[m[x]] : m[x]) + 1u) * fscale) >> 11;
+            uint32_t res = src_exp * sc + d * (32u - sc);
+            dst[x] = (uint16_t)(((res >> 5) & 0xF81Fu) | ((res >> 21) & 0x07E0u));
+        }
+    }
+}
+
+static void neon_rgb16_opaque_blit_mask(void *self, const struct kobo_sk_mask *mask,
+                                        const struct kobo_sk_irect *clip)
+{
+    int glvl = kobo_rgb16_gamma_level();
+    if (!mask || !clip || mask->fFormat != 1 || !mask->fImage || glvl < 1 || glvl > 3) {
+        orig_rgb16_opaque_blit_mask(self, mask, clip);
+        return;
+    }
+    int w = clip->fRight - clip->fLeft;
+    int h = clip->fBottom - clip->fTop;
+    if (w <= 0 || h <= 0) return;
+    const uint8_t *pixels = *(const uint8_t *const *)((const char *)self + 12);
+    size_t dst_rb = *(const size_t *)((const char *)self + 20);
+    uint32_t src_exp = *(const uint32_t *)((const char *)self + 48);
+    uint16_t *dst = (uint16_t *)(pixels + (size_t)clip->fTop * dst_rb) + clip->fLeft;
+    const uint8_t *m = mask->fImage
+                     + (size_t)(clip->fTop - mask->fBounds.fTop) * mask->fRowBytes
+                     + (clip->fLeft - mask->fBounds.fLeft);
+    neon_rgb16_opaque_core(dst, dst_rb, m, mask->fRowBytes, src_exp, w, h,
+                           font_gamma_lut[glvl - 1]);
+}
+
+static void neon_rgb16_blit_mask(void *self, const struct kobo_sk_mask *mask,
+                                 const struct kobo_sk_irect *clip)
+{
+    int glvl = kobo_rgb16_gamma_level();
+    if (!mask || !clip || mask->fFormat != 1 || !mask->fImage) {
+        orig_rgb16_blit_mask(self, mask, clip);
+        return;
+    }
+    int w = clip->fRight - clip->fLeft;
+    int h = clip->fBottom - clip->fTop;
+    if (w <= 0 || h <= 0) return;
+    const uint8_t *pixels = *(const uint8_t *const *)((const char *)self + 12);
+    size_t dst_rb = *(const size_t *)((const char *)self + 20);
+    uint32_t src_exp = *(const uint32_t *)((const char *)self + 48);
+    uint32_t fscale = *(const uint32_t *)((const char *)self + 52);
+    uint16_t *dst = (uint16_t *)(pixels + (size_t)clip->fTop * dst_rb) + clip->fLeft;
+    const uint8_t *m = mask->fImage
+                     + (size_t)(clip->fTop - mask->fBounds.fTop) * mask->fRowBytes
+                     + (clip->fLeft - mask->fBounds.fLeft);
+    const uint8_t *glut = (glvl >= 1 && glvl <= 3) ? font_gamma_lut[glvl - 1] : NULL;
+    neon_rgb16_blend_core(dst, dst_rb, m, mask->fRowBytes, src_exp, fscale, w, h, glut);
+}
+
+static int neon_blit16_matches(void)
+{
+    static uint16_t a[4 * 40], b[4 * 40];  /* clip rows 1..3 + untouched row 0 */
+    static uint8_t m[5 * 41];
+    uint8_t fake[72] __attribute__((aligned(8)));
+    static const uint16_t colors[] = { 0x0000, 0x3186, 0x8AD5, 0x8410, 0xCE79, 0xFFFF };
+    static const uint32_t scales[] = { 1, 64, 128, 200, 255 };
+    struct kobo_sk_irect clip = { 3, 1, 40, 4 };
+    struct kobo_sk_mask mask;
+
+    for (unsigned i = 0; i < sizeof(fake); i++) fake[i] = 0;
+    mask.fImage = m;
+    mask.fBounds.fLeft = 1;
+    mask.fBounds.fTop = 0;
+    mask.fBounds.fRight = 42;
+    mask.fBounds.fBottom = 5;
+    mask.fRowBytes = 41;
+    mask.fFormat = 1;
+    *(uint8_t **)(fake + 12) = (uint8_t *)a;
+    *(size_t *)(fake + 20) = 40 * 2;
+
+    uint32_t seed = 24681357u;
+    for (unsigned i = 0; i < sizeof(m); i++) {
+        seed = seed * 1103515245u + 12345u;
+        m[i] = (uint8_t)(i % 5 == 0 ? 0 : i % 7 == 0 ? 255 : (seed >> 16));
+    }
+    for (unsigned c = 0; c < sizeof(colors) / sizeof(*colors); c++) {
+        uint32_t src_exp = kobo_expand_rgb_16(colors[c]);
+        for (unsigned i = 0; i < 4 * 40; i++) {
+            seed = seed * 1103515245u + 12345u;
+            a[i] = b[i] = (uint16_t)(seed >> 8);
+        }
+        *(uint32_t *)(fake + 48) = src_exp;
+        orig_rgb16_opaque_blit_mask(fake, &mask, &clip);
+        neon_rgb16_opaque_core(b + 40 + 3, 40 * 2, m + 41 + 2, 41, src_exp, 37, 3, NULL);
+        for (unsigned i = 0; i < 4 * 40; i++)
+            if (a[i] != b[i]) return -(int)(c + 1);
+
+        for (unsigned s = 0; s < sizeof(scales) / sizeof(*scales); s++) {
+            for (unsigned i = 0; i < 4 * 40; i++) {
+                seed = seed * 1103515245u + 12345u;
+                a[i] = b[i] = (uint16_t)(seed >> 8);
+            }
+            *(uint32_t *)(fake + 52) = scales[s];
+            orig_rgb16_blit_mask(fake, &mask, &clip);
+            neon_rgb16_blend_core(b + 40 + 3, 40 * 2, m + 41 + 2, 41, src_exp, scales[s], 37, 3, NULL);
+            for (unsigned i = 0; i < 4 * 40; i++)
+                if (a[i] != b[i]) return -(int)(100 + c * 10 + s);
+        }
+    }
+    return 1;
+}
+
+static void install_neon_blit16(void *skia, int (*say)(int, const char *, const char *, ...))
+{
+    if (__atomic_load_n(&neon_blit16_installed, __ATOMIC_ACQUIRE)) return;
+    void **vt_opaque = (void **)dlsym(skia, "_ZTV22SkRGB16_Opaque_Blitter");
+    void **vt_base = (void **)dlsym(skia, "_ZTV15SkRGB16_Blitter");
+    void *fn_opaque = dlsym(skia, "_ZN22SkRGB16_Opaque_Blitter8blitMaskERK6SkMaskRK7SkIRect");
+    void *fn_base = dlsym(skia, "_ZN15SkRGB16_Blitter8blitMaskERK6SkMaskRK7SkIRect");
+    if (!vt_opaque || !vt_base || !fn_opaque || !fn_base) {
+        if (say) say(4, "KoboWeRead", "NEON_BLIT16 missing_symbols");
+        return;
+    }
+    int op_slot = -1, bs_slot = -1;
+    for (int i = 2; i <= 17; i++) {
+        if (vt_opaque[i] == fn_opaque) op_slot = i;
+        if (vt_base[i] == fn_base) bs_slot = i;
+    }
+    if (op_slot < 0 || bs_slot < 0) {
+        if (say) say(4, "KoboWeRead", "NEON_BLIT16 slot_not_found opaque=%d blend=%d", op_slot, bs_slot);
+        return;
+    }
+    orig_rgb16_opaque_blit_mask = (kobo_rgb16_blit_mask_fn)fn_opaque;
+    orig_rgb16_blit_mask = (kobo_rgb16_blit_mask_fn)fn_base;
+    int ok = neon_blit16_matches();
+    if (ok != 1) {
+        if (say) say(4, "KoboWeRead", "NEON_BLIT16 mismatch rc=%d", ok);
+        return;
+    }
+
+    uintptr_t slot_a = (uintptr_t)&vt_opaque[op_slot];
+    uintptr_t slot_b = (uintptr_t)&vt_base[bs_slot];
+    uintptr_t lo = slot_a < slot_b ? slot_a : slot_b;
+    uintptr_t hi = (slot_a > slot_b ? slot_a : slot_b) + sizeof(void *);
+    uintptr_t p0 = lo & ~(uintptr_t)(KOBO_PAGE_SIZE - 1);
+    uintptr_t p1 = (hi + KOBO_PAGE_SIZE - 1) & ~(uintptr_t)(KOBO_PAGE_SIZE - 1);
+    if (mprotect((void *)p0, (size_t)(p1 - p0), KOBO_PROT_READ | KOBO_PROT_WRITE) != 0) {
+        if (say) say(4, "KoboWeRead", "NEON_BLIT16 mprotect_failed");
+        return;
+    }
+    __atomic_store_n(&vt_opaque[op_slot], (void *)neon_rgb16_opaque_blit_mask, __ATOMIC_RELEASE);
+    __atomic_store_n(&vt_base[bs_slot], (void *)neon_rgb16_blit_mask, __ATOMIC_RELEASE);
+    mprotect((void *)p0, (size_t)(p1 - p0), KOBO_PROT_READ);
+    refresh_font_gamma();
+    __atomic_store_n(&neon_blit16_installed, 1, __ATOMIC_RELEASE);
+    if (say) say(4, "KoboWeRead", "NEON_BLIT16 installed opaque_slot=%d blend_slot=%d font_gamma=%d",
+                 op_slot, bs_slot, font_gamma_level);
+}
+
+
 typedef void (*kobo_row_color_fn)(uint32_t *, const uint32_t *, int, uint32_t);
 static kobo_row_color_fn orig_row_color = NULL;
 
@@ -1144,6 +1440,7 @@ static void *other_app_skia_opt_thread(void *arg)
     if (skia) {
 #ifdef __ARM_NEON
         install_neon_blit(skia, say);
+        install_neon_blit16(skia, say);
         install_neon_color(skia, say);
 #endif
         if (boost_cache) {
@@ -1176,6 +1473,7 @@ static void *weread_opt_thread(void *unused)
     if (skia) {
 #ifdef __ARM_NEON
         install_neon_blit(skia, say);
+        install_neon_blit16(skia, say);
         install_neon_color(skia, say);
 #endif
         unsigned (*set_lim)(unsigned) = (unsigned (*)(unsigned))dlsym(skia, "_ZN10SkGraphics17SetFontCacheLimitEj");

@@ -20,6 +20,7 @@ import android.app.Application;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.database.DataSetObservable;
 import android.database.DataSetObserver;
 import android.os.Bundle;
@@ -75,6 +76,9 @@ import java.util.concurrent.FutureTask;
 public final class KoboWeReadOpt {
     private static final String TAG = "KoboWeRead";
     private static volatile boolean started;
+    /* Set by libkobo_madvise.so only after the NEON_BLIT16 self-test verified
+       both SkRGB16 blitters bit-for-bit. Gates 16-bit reader surfaces. */
+    public static volatile boolean neonBlit16Ready;
 
     public static void init(Application app, String procName) {
         if (started || app == null || procName == null) return;
@@ -627,20 +631,28 @@ public final class KoboWeReadOpt {
     }
 
     /* ========================================================================
-     * 0c. BookshelfRgb565 — the WeRead bookshelf only draws cover grids, so a
+     * 0c. BookshelfRgb565 — WeRead's bookshelf only draws cover grids, so a
      *     16-bit surface is visually lossless and halves its launch/bookshelf
-     *     buffer RAM (16.2 -> 8.1 MB). ReaderFragmentActivity is deliberately
-     *     excluded: NEON_BLIT and the 4-level KFB_FONT_GAMMA hook patch 32-bit
-     *     SkOpts::blit_mask_d32_a8, so the reader keeps RGBA_8888.
+     *     buffer RAM (16.2 -> 8.1 MB). ReaderFragmentActivity is switched to
+     *     RGB_565 ONLY when libkobo_madvise.so verified and installed
+     *     NEON_BLIT16 (neonBlit16Ready == true) and the
+     *     /data/local/tmp/kobo-reader-rgba8888 fallback marker is absent;
+     *     otherwise the reader stays RGBA_8888 (safe fallback).
+     *     /data/local/tmp/kobo-rgb565-disabled disables bookshelf 565 too.
      * ======================================================================== */
     static final class BookshelfRgb565 implements Application.ActivityLifecycleCallbacks {
         private static final String BOOKSHELF = "com.tencent.weread.WeReadFragmentActivity";
+        private static final String READER = "com.tencent.weread.ReaderFragmentActivity";
+        private static volatile boolean readerEnabled;
+        private static Field activityInfoField;
 
         static void start(Application app) {
+            readerEnabled = neonBlit16Ready
+                    && !new File("/data/local/tmp/kobo-reader-rgba8888").exists();
             if (new File("/data/local/tmp/kobo-rgb565-disabled").exists()) return;
             try {
                 app.registerActivityLifecycleCallbacks(new BookshelfRgb565());
-                Log.i(TAG, "BOOKSHELF_RGB565 ready");
+                Log.i(TAG, "BOOKSHELF_RGB565 ready reader=" + readerEnabled);
             } catch (Throwable err) {
                 Log.w(TAG, "BOOKSHELF_RGB565 start err=" + err);
             }
@@ -652,8 +664,31 @@ public final class KoboWeReadOpt {
             }
         }
 
+        /* ActivityThread.handleResumeActivity() runs AFTER onActivityResumed() and
+           copies ActivityInfo.FLAG_HARDWARE_ACCELERATED back into the window
+           LayoutParams right before wm.addView(decor, l). Clearing the
+           ActivityInfo bit is the only hook that survives that re-add. */
+        private static void clearActivityHwAccel(Activity a) {
+            try {
+                if (activityInfoField == null) {
+                    activityInfoField = findField(Activity.class, "mActivityInfo");
+                }
+                Object info = activityInfoField.get(a);
+                if (info instanceof ActivityInfo) {
+                    ((ActivityInfo) info).flags &= ~ActivityInfo.FLAG_HARDWARE_ACCELERATED;
+                }
+            } catch (Throwable ignored) {}
+        }
+
         private static void apply(Activity a) {
-            if (a == null || !BOOKSHELF.equals(a.getClass().getName())) return;
+            if (a == null) return;
+            String cn = a.getClass().getName();
+            if (!BOOKSHELF.equals(cn) && !(readerEnabled && READER.equals(cn))) return;
+            /* Must run even when the window already looks correct: the early
+               return below would otherwise skip clearing ActivityInfo on every
+               resume after the first, and handleResumeActivity() would put the
+               window flag back. */
+            clearActivityHwAccel(a);
             try {
                 Window w = a.getWindow();
                 if (w == null) return;
@@ -665,7 +700,7 @@ public final class KoboWeReadOpt {
                 }
                 w.clearFlags(WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED);
                 w.setFormat(PixelFormat.RGB_565);
-                Log.i(TAG, "BOOKSHELF_RGB565 applied");
+                Log.i(TAG, "BOOKSHELF_RGB565 applied act=" + a.getClass().getSimpleName());
             } catch (Throwable err) {
                 Log.w(TAG, "BOOKSHELF_RGB565 err=" + err);
             }
@@ -694,8 +729,21 @@ public final class KoboWeReadOpt {
         @Override public void onActivityStarted(Activity a) {
             apply(a);
         }
-        @Override public void onActivityResumed(Activity a) {
+        @Override public void onActivityResumed(final Activity a) {
             apply(a);
+            if (a == null) return;
+            String cn = a.getClass().getName();
+            if (!BOOKSHELF.equals(cn) && !(readerEnabled && READER.equals(cn))) return;
+            /* Belt-and-suspenders: handleResumeActivity() re-adds the HW-accel
+               window flag from ActivityInfo after this callback returns, so
+               re-apply once on the next main-loop turn, holding the Activity
+               weakly so a destroyed Activity is never leaked. */
+            Looper main = Looper.getMainLooper();
+            if (main == null) return;
+            final WeakReference<Activity> ref = new WeakReference<Activity>(a);
+            new Handler(main).post(new Runnable() {
+                @Override public void run() { apply(ref.get()); }
+            });
         }
         @Override public void onActivityPaused(Activity a) {}
         @Override public void onActivityStopped(Activity a) {}

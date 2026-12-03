@@ -948,7 +948,8 @@ if check_b3_saver_delete; then ok "Batch 3C: saver_delete fake-root deletes imag
 else fail "Batch 3C: saver_delete fake-root behaviour wrong"; fi
 
 # 17. Kobo Libra 2 memory suite: Linux 4.1 memfd COW shim, kobo_pagecache vfat drop,
-#     bookshelf RGB_565, background VMRuntime trim, and /tmp staging cleanup.
+#     bookshelf/reader RGB_565 (+ NEON_BLIT16), background VMRuntime trim, and /tmp
+#     staging cleanup.
 MADV=$TOP/tools/kobo/libkobo_madvise.c
 spaces_ok=1
 for s in "main space" "large object space" "zygote space" "non moving space" \
@@ -1002,18 +1003,73 @@ else
 fi
 
 WOPT=$TOP/tools/kobo/weread-opt/KoboWeReadOpt.java
+awk '/^static void \*weread_opt_thread/{copy = 1} copy { print; if ($0 == "}") exit }' \
+    "$MADV" > "$T/weread-opt-thread.txt"
+awk '/^static void \*other_app_skia_opt_thread/{copy = 1} copy { print; if ($0 == "}") exit }' \
+    "$MADV" > "$T/other-app-skia-thread.txt"
+if grep -q 'neon_blit16_matches' "$MADV" \
+    && grep -qF '_ZTV22SkRGB16_Opaque_Blitter' "$MADV" \
+    && grep -qF '_ZTV15SkRGB16_Blitter' "$MADV" \
+    && grep -qF '_ZN22SkRGB16_Opaque_Blitter8blitMaskERK6SkMaskRK7SkIRect' "$MADV" \
+    && grep -qF '_ZN15SkRGB16_Blitter8blitMaskERK6SkMaskRK7SkIRect' "$MADV" \
+    && grep -q 'mprotect' "$MADV" \
+    && grep -q 'neonBlit16Ready' "$MADV" \
+    && grep -q 'install_neon_blit16' "$T/weread-opt-thread.txt" \
+    && grep -q 'install_neon_blit16' "$T/other-app-skia-thread.txt"; then
+    ok "NEON_BLIT16 patches RGB16 opaque/translucent vtables via verified mprotect + gates Java reader"
+else
+    fail "NEON_BLIT16 vtable hooks / bit-exact self-test / both install sites / Java readiness flag missing"
+fi
+
 awk '/static final class BookshelfRgb565 implements/{copy = 1} copy { print; if ($0 == "    }") exit }' \
     "$WOPT" > "$T/bookshelf-rgb565.java"
+# ActivityInfo.FLAG_HARDWARE_ACCELERATED must be cleared inside apply() BEFORE the
+# window-attribute early return, because handleResumeActivity() re-adds the window
+# flag from ActivityInfo AFTER onActivityResumed() returns.
+info_order_ok=0
+if awk '
+    /private static void apply\(Activity a\)/ { in_apply = 1 }
+    in_apply && /clearActivityHwAccel\(a\);/ && !cleared { cleared = NR }
+    in_apply && /if \(lp != null/ && !early { early = NR }
+    END { exit !(cleared && early && cleared < early) }
+' "$T/bookshelf-rgb565.java"; then
+    info_order_ok=1
+fi
+# onActivityResumed() must re-apply once on the main looper via a weak Activity ref.
+resume_repost_ok=0
+if awk '
+    /onActivityResumed\(final Activity a\)/ { in_resume = 1 }
+    in_resume && /WeakReference<Activity>/ { weak = 1 }
+    in_resume && /new Handler\(main\)\.post\(/ { posted = 1 }
+    END { exit !(weak && posted) }
+' "$T/bookshelf-rgb565.java"; then
+    resume_repost_ok=1
+fi
 if grep -q 'WeReadFragmentActivity' "$T/bookshelf-rgb565.java" \
-    && grep -q 'PixelFormat.RGB_565' "$T/bookshelf-rgb565.java" \
+    && grep -q 'ReaderFragmentActivity' "$T/bookshelf-rgb565.java" \
+    && grep -q 'neonBlit16Ready' "$T/bookshelf-rgb565.java" \
+    && grep -q 'kobo-reader-rgba8888' "$T/bookshelf-rgb565.java" \
+    && grep -q 'kobo-rgb565-disabled' "$T/bookshelf-rgb565.java" \
     && grep -Fq 'w.clearFlags(WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED);' \
         "$T/bookshelf-rgb565.java" \
-    && ! grep -q 'ReaderFragmentActivity' "$T/bookshelf-rgb565.java" \
-    && grep -q 'BookshelfRgb565.start(app)' "$WOPT" \
-    && grep -q 'kobo-rgb565-disabled' "$WOPT"; then
-    ok "WeRead bookshelf clears FLAG_HARDWARE_ACCELERATED + uses RGB_565; ReaderFragmentActivity keeps RGBA_8888"
+    && grep -q 'FLAG_HARDWARE_ACCELERATED' "$T/bookshelf-rgb565.java" \
+    && grep -q 'PixelFormat.RGB_565' "$T/bookshelf-rgb565.java" \
+    && grep -Fq 'readerEnabled && READER.equals(cn)' "$T/bookshelf-rgb565.java" \
+    && grep -Fq 'private static void clearActivityHwAccel(Activity a)' \
+        "$T/bookshelf-rgb565.java" \
+    && grep -Fq 'findField(Activity.class, "mActivityInfo")' \
+        "$T/bookshelf-rgb565.java" \
+    && grep -Fq '((ActivityInfo) info).flags &= ~ActivityInfo.FLAG_HARDWARE_ACCELERATED;' \
+        "$T/bookshelf-rgb565.java" \
+    && grep -Fq 'WeakReference<Activity> ref = new WeakReference<Activity>(a);' \
+        "$T/bookshelf-rgb565.java" \
+    && grep -Fq 'new Handler(main).post(new Runnable()' "$T/bookshelf-rgb565.java" \
+    && [ "$info_order_ok" -eq 1 ] && [ "$resume_repost_ok" -eq 1 ] \
+    && grep -q '^import android.content.pm.ActivityInfo;' "$WOPT" \
+    && grep -q 'BookshelfRgb565.start(app)' "$WOPT"; then
+    ok "BookshelfRgb565 clears ActivityInfo HW-accel before early return + weak main-looper re-apply, RGB_565 via NEON_BLIT16"
 else
-    fail "BookshelfRgb565 FLAG_HARDWARE_ACCELERATED clear / registration / ReaderFragmentActivity exclusion missing"
+    fail "BookshelfRgb565 ActivityInfo/mActivityInfo clear ordering, resume re-apply, RGB_565 gate or fallback markers missing"
 fi
 
 HOME_JAVA=$TOP/android/packages/VeraHome/src/com/veradroid/home/HomeActivity.java
