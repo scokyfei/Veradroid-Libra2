@@ -762,7 +762,7 @@ static void *weread_seg_opt_thread(void *unused)
     int (*say)(int, const char *, const char *, ...) =
         log ? (int (*)(int, const char *, const char *, ...))dlsym(log, "__android_log_print") : NULL;
 
-    /* Apply the tight :seg ART heap (6m-12m, 0.72) + non-concurrent MS GC */
+    /* Apply the tight :seg ART heap (4m-8m, 0.78, 56m cap) with concurrent CMS GC */
     configure_weread_art_heap("seg", say);
 
     int (*get_vms)(JavaVMPtr *, int, int *) =
@@ -1396,7 +1396,7 @@ int fdatasync(int fd)
 
 /* Per-process ART property overrides (matching Koboweread jit-config.c).
    Main (com.tencent.weread.eink) keeps the verified 96m/10m-20m/0.62 profile with
-   8M JIT; the :seg worker gets a tighter 64m/6m-12m/0.72 profile and 2M JIT so a
+   8M JIT; the :seg worker gets a tighter 56m/4m-8m/0.78 profile and 2M JIT so a
    chapter-segmentation spike cannot push its RSS over the 512 MB device's limit.
    Other app processes keep standard Android CMS defaults and 64m memory class. */
 int __system_property_get(const char *name, char *value)
@@ -1406,10 +1406,10 @@ int __system_property_get(const char *name, char *value)
         if (is_weread_proc()) {
             int seg = is_weread_seg_proc();
             if (str_eq(name, "dalvik.vm.gctype")) setting = "CMS";
-            else if (str_eq(name, "dalvik.vm.heapminfree")) setting = seg ? "6m" : "10m";
-            else if (str_eq(name, "dalvik.vm.heapmaxfree")) setting = seg ? "12m" : "20m";
-            else if (str_eq(name, "dalvik.vm.heaptargetutilization")) setting = seg ? "0.72" : "0.62";
-            else if (str_eq(name, "dalvik.vm.heapgrowthlimit")) setting = seg ? "64m" : "96m";
+            else if (str_eq(name, "dalvik.vm.heapminfree")) setting = seg ? "4m" : "10m";
+            else if (str_eq(name, "dalvik.vm.heapmaxfree")) setting = seg ? "8m" : "20m";
+            else if (str_eq(name, "dalvik.vm.heaptargetutilization")) setting = seg ? "0.78" : "0.62";
+            else if (str_eq(name, "dalvik.vm.heapgrowthlimit")) setting = seg ? "56m" : "96m";
             else if (str_eq(name, "dalvik.vm.usejit")) setting = "true";
             else if (str_eq(name, "dalvik.vm.usejitprofiles")) setting = "true";
             else if (str_eq(name, "dalvik.vm.jitinitialsize")) setting = seg ? "128K" : "256K";
@@ -1445,25 +1445,25 @@ static void configure_weread_art_heap(const char *proc, int (*say)(int, const ch
     if (!heap) return;
     if (heap[0xec / 4] == (192u << 20) &&
         (heap[0xf0 / 4] == (96u << 20) || heap[0xf0 / 4] == (64u << 20) ||
-         heap[0xf0 / 4] == (128u << 20)) &&
+         heap[0xf0 / 4] == (128u << 20) || heap[0xf0 / 4] == (56u << 20)) &&
         (heap[0x58 / 4] == 1u || heap[0x58 / 4] == 2u) &&
         (heap[0x5c / 4] == 1u || heap[0x5c / 4] == 2u) &&
         heap[0x2d8 / 4] >= (512u << 10) && heap[0x2d8 / 4] <= (32u << 20)) {
         /* Keep Concurrent Mark-Sweep (CMS) active on Kobo Libra 2 single-core Cortex-A9!
            Main (~18-32 MB live) gets a 10m-20m / 0.62 free window (hard 96 MB growth cap) so
            neither initial chapter layout nor continuous reading hits 0%-free sticky GC storms.
-           :seg (~4 MB live, IK dictionary spikes) gets 6m-12m / 0.72, a hard 64 MB growth cap
+           :seg (~4 MB live, IK dictionary spikes) gets 4m-8m / 0.78, a hard 56 MB growth cap
            and a 2M JIT code cache (was 8M): enough headroom for one chapter, no room for the
            heap to balloon into LMK before SegDictRelease/MemoryTrim can return it. */
         int is_main = proc && str_eq(proc, "main");
-        uint32_t minfree = (is_main ? 10u : 6u) << 20;
-        uint32_t maxfree = (is_main ? 20u : 12u) << 20;
-        float util = is_main ? 0.62f : 0.72f;
+        uint32_t minfree = (is_main ? 10u : 4u) << 20;
+        uint32_t maxfree = (is_main ? 20u : 8u) << 20;
+        float util = is_main ? 0.62f : 0.78f;
         heap[0x2d8 / 4] = minfree;
         heap[0x2dc / 4] = maxfree;
         if (set_util) set_util(heap, util);
-        /* Only cap a :seg heap that Zygote forked above 64m; never raise a lower one. */
-        if (!is_main && heap[0xf0 / 4] > (64u << 20)) heap[0xf0 / 4] = 64u << 20;
+        /* Only cap a :seg heap that Zygote forked above 56m; never raise a lower one. */
+        if (!is_main && heap[0xf0 / 4] > (56u << 20)) heap[0xf0 / 4] = 56u << 20;
         if (say) say(4, "KoboWeRead", "ART_HEAP proc=%s gctype=CMS minfree=%um maxfree=%um util=%.2f growth=%um",
                      proc ? proc : "?", minfree >> 20, maxfree >> 20, (double)util, heap[0xf0 / 4] >> 20);
     } else if (say) {

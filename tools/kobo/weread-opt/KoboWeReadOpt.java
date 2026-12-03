@@ -105,6 +105,7 @@ public final class KoboWeReadOpt {
         } else if ("com.tencent.weread.eink:seg".equals(procName)) {
             Log.i(TAG, "OPT_INIT proc=seg");
             SegDictRelease.start(app);
+            RMonitorStopper.start(app);
             MemoryTrim.start(app, false);
         }
     }
@@ -585,6 +586,9 @@ public final class KoboWeReadOpt {
      *    WeRead main starts, so :seg forks and initializes while idle on the
      *    bookshelf instead of competing for the single CPU core during the
      *    first book open.
+     *    DEFAULT OFF: live A/B showed the prestarted :seg pins 39.6-44.5 MiB PSS
+     *    at oom_score_adj=500 and slows cold bookshelf / first-book focus. It is
+     *    now opt-in for benchmarking/rollback via kobo-segprestart-enabled.
      * ======================================================================== */
     static final class SegPrestart implements Runnable {
         private final Application app;
@@ -594,7 +598,11 @@ public final class KoboWeReadOpt {
         }
 
         static void start(Application app) {
-            if (new File("/data/local/tmp/kobo-segprestart-disabled").exists()) return;
+            if (!new File("/data/local/tmp/kobo-segprestart-enabled").exists()
+                    || new File("/data/local/tmp/kobo-segprestart-disabled").exists()) {
+                Log.i(TAG, "SEG_PRESTART skipped=default_off");
+                return;
+            }
             Thread t = new Thread(new SegPrestart(app), "kobo-seg-prestart");
             t.setDaemon(true);
             t.start();
@@ -1289,8 +1297,23 @@ public final class KoboWeReadOpt {
     /* ---------------------------------------------------------------------- */
     private static final class SegDictRelease implements Runnable {
         private static final String SERVICE = "com.tencent.weread.reader.segment.aidl.SegmentService";
-        private static final int IDLE_CHECKS_NEEDED = 2;      /* 2 x 5 s idle checks after SegmentService unbinds */
-        private enum DictionaryState { MISSING, BUSY, IDLE, RELEASED }
+        private static final long START_DELAY_MS = 5000;
+        /* Poll fast while the dictionary is loaded: 2 x 1.5 s idle checks after
+           SegmentService unbinds nulls the static reference before ART's 5 s
+           background HomogeneousSpaceCompact can copy the still-resident
+           dictionary (+20-29 MiB RSS spike on the single Cortex-A9 core). */
+        private static final long POLL_LOADED_MS = 1500;
+        private static final long POLL_IDLE_MS = 5000;
+        private static final int IDLE_CHECKS_NEEDED = 2;
+        private static final long POST_NULL_WAIT_MS = 3000;
+        private static final int POST_NULL_HEAP_KB = 12 * 1024;
+        private static final int POST_NULL_RSS_KB = 75 * 1024;
+        private static final long IDLE_EXIT_MS = 45000;       /* keep :seg warm across quick book switches */
+        private static final long IDLE_EXIT_QUIET_MS = 10000;
+        private static final int IDLE_EXIT_MIN_OOM_ADJ = 900;
+        private enum DictionaryState {
+            BUSY_NO_DICT, BUSY_WITH_DICT, IDLE_NO_DICT, IDLE_WITH_DICT, RELEASED, EXIT_READY
+        }
         private static volatile boolean segBusy;
         private final Application app;
         private final Handler main = new Handler(Looper.getMainLooper());
@@ -1316,6 +1339,20 @@ public final class KoboWeReadOpt {
         private static long heapKb() {
             Runtime rt = Runtime.getRuntime();
             return (rt.totalMemory() - rt.freeMemory()) >> 10;
+        }
+
+        /* Fail-safe: any read/parse error must never make the idle exit eligible. */
+        private static int readSelfOomScoreAdj() {
+            BufferedReader in = null;
+            try {
+                in = new BufferedReader(new FileReader("/proc/self/oom_score_adj"));
+                String line = in.readLine();
+                if (line != null) return Integer.parseInt(line.trim());
+            } catch (Throwable ignored) {
+            } finally {
+                try { if (in != null) in.close(); } catch (Throwable ignored) {}
+            }
+            return Integer.MIN_VALUE;
         }
 
         private Object currentService() throws Exception {
@@ -1349,57 +1386,103 @@ public final class KoboWeReadOpt {
             return s == null && !segBusy;
         }
 
-        private DictionaryState checkDictionary(final boolean mayRelease) throws Exception {
+        private DictionaryState checkDictionary(final boolean mayReleaseDict, final boolean mayIdleExit,
+                final long idleMs) throws Exception {
             // Serialize with service creation/destruction on ActivityThread. The
-            // dictionary is used from worker threads while the service is live.
+            // dictionary is used from worker threads while the service is live, so
+            // this is also what makes nulling Dictionary.singleton crash-safe.
             FutureTask<DictionaryState> check = new FutureTask<DictionaryState>(new Callable<DictionaryState>() {
                 @Override public DictionaryState call() throws Exception {
                     boolean serviceIdle = idle();
-                    if (singleton.get(null) == null) return DictionaryState.MISSING;
-                    if (!serviceIdle) return DictionaryState.BUSY;
-                    if (!mayRelease) return DictionaryState.IDLE;
-                    singleton.set(null, null);
-                    lastService = null;
-                    return DictionaryState.RELEASED;
+                    boolean hasDict = singleton.get(null) != null;
+                    if (!serviceIdle) {
+                        return hasDict ? DictionaryState.BUSY_WITH_DICT : DictionaryState.BUSY_NO_DICT;
+                    }
+                    if (hasDict) {
+                        if (!mayReleaseDict) return DictionaryState.IDLE_WITH_DICT;
+                        singleton.set(null, null);
+                        lastService = null;
+                        return DictionaryState.RELEASED;
+                    }
+                    if (mayIdleExit) {
+                        int oomAdj = readSelfOomScoreAdj();
+                        if (oomAdj >= IDLE_EXIT_MIN_OOM_ADJ) {
+                            /* Kill from ActivityThread's main Looper so handleCreateService/
+                               handleBindService cannot interleave before the process dies. */
+                            lastService = null;
+                            Log.i(TAG, "SEG_IDLE_EXIT idle_ms=" + idleMs
+                                    + " oom_adj=" + oomAdj + " rss_kb=" + readSelfRssKb());
+                            Process.killProcess(Process.myPid());
+                            return DictionaryState.EXIT_READY;
+                        }
+                    }
+                    return DictionaryState.IDLE_NO_DICT;
                 }
             });
-            return main.post(check) ? check.get() : DictionaryState.BUSY;
+            return main.post(check) ? check.get() : DictionaryState.BUSY_NO_DICT;
         }
 
         public void run() {
-            try { Thread.sleep(10000); } catch (InterruptedException stop) { return; }
+            try { Thread.sleep(START_DELAY_MS); } catch (InterruptedException stop) { return; }
             Log.i(TAG, "SEG_DICT ready");
             int failures = 0, idleChecks = 0;
             boolean wasLoaded = false;
+            long idleSinceMs = 0;
             while (failures < 5) {
                 try {
-                    Thread.sleep(5000);
+                    Thread.sleep(wasLoaded ? POLL_LOADED_MS : POLL_IDLE_MS);
                     if (singleton == null) {
                         ClassLoader cl = app.getClassLoader();
                         singleton = findField(Class.forName("moai.ik.dic.Dictionary", false, cl), "singleton");
                         Log.i(TAG, "SEG_DICT field_found");
                     }
-                    DictionaryState state = checkDictionary(idleChecks >= IDLE_CHECKS_NEEDED && !recentlyTouched(5000));
-                    boolean loaded = state == DictionaryState.BUSY || state == DictionaryState.IDLE;
+                    long now = SystemClock.uptimeMillis();
+                    long idleMs = idleSinceMs > 0 ? now - idleSinceMs : 0;
+                    boolean mayIdleExit = idleSinceMs > 0 && idleMs >= IDLE_EXIT_MS
+                            && !recentlyTouched(IDLE_EXIT_QUIET_MS)
+                            && !new File("/data/local/tmp/kobo-segexit-disabled").exists();
+                    DictionaryState state = checkDictionary(
+                            idleChecks + 1 >= IDLE_CHECKS_NEEDED, mayIdleExit, idleMs);
+                    boolean loaded = state == DictionaryState.BUSY_WITH_DICT
+                            || state == DictionaryState.IDLE_WITH_DICT;
                     if (loaded && !wasLoaded) {
                         Log.i(TAG, "SEG_DICT loaded heap_kb=" + heapKb() + " rss_kb=" + readSelfRssKb());
                     }
                     wasLoaded = loaded;
-                    idleChecks = state == DictionaryState.IDLE ? Math.min(idleChecks + 1, IDLE_CHECKS_NEEDED) : 0;
-                    if (state != DictionaryState.RELEASED) continue;
-                    long before = heapKb();
-                    int rss = readSelfRssKb();
-                    Class<?> vm = Class.forName("dalvik.system.VMRuntime");
-                    Object runtime = vm.getMethod("getRuntime").invoke(null);
-                    try {
-                        Process.setThreadPriority(0);
-                        vm.getMethod("concurrentGC").invoke(runtime);
-                        vm.getMethod("trimHeap").invoke(runtime);
-                    } finally {
-                        try { Process.setThreadPriority(12); } catch (Throwable ignored) {}
+                    if (state == DictionaryState.BUSY_NO_DICT || state == DictionaryState.BUSY_WITH_DICT) {
+                        idleChecks = 0;
+                        idleSinceMs = 0;
+                    } else {
+                        if (idleSinceMs == 0) idleSinceMs = SystemClock.uptimeMillis();
+                        idleChecks = state == DictionaryState.IDLE_WITH_DICT
+                                ? Math.min(idleChecks + 1, IDLE_CHECKS_NEEDED) : 0;
                     }
-                    Log.i(TAG, "SEG_DICT released heap_kb=" + before + "->" + heapKb()
-                            + " rss_kb=" + rss + "->" + readSelfRssKb());
+                    if (state == DictionaryState.RELEASED) {
+                        long before = heapKb();
+                        int rss = readSelfRssKb();
+                        Log.i(TAG, "SEG_DICT nulled heap_kb=" + before + " rss_kb=" + rss);
+                        /* Let ART's own 5 s background compaction sweep the dead
+                           dictionary for free instead of forcing a copy spike. */
+                        Thread.sleep(POST_NULL_WAIT_MS);
+                        if (!segBusy && !recentlyTouched(3000)
+                                && (heapKb() > POST_NULL_HEAP_KB || readSelfRssKb() > POST_NULL_RSS_KB)) {
+                            Class<?> vm = Class.forName("dalvik.system.VMRuntime");
+                            Object runtime = vm.getMethod("getRuntime").invoke(null);
+                            try {
+                                Process.setThreadPriority(0);
+                                vm.getMethod("concurrentGC").invoke(runtime);
+                                vm.getMethod("trimHeap").invoke(runtime);
+                            } finally {
+                                try { Process.setThreadPriority(12); } catch (Throwable ignored) {}
+                            }
+                            Log.i(TAG, "SEG_DICT released heap_kb=" + before + "->" + heapKb()
+                                    + " rss_kb=" + rss + "->" + readSelfRssKb());
+                        }
+                    } else if (state == DictionaryState.EXIT_READY) {
+                        /* The kill already happened inside checkDictionary() on the main
+                           Looper, serialized against ActivityThread service creation. */
+                        return;
+                    }
                 } catch (InterruptedException stop) {
                     break;
                 } catch (Throwable err) {
@@ -2038,7 +2121,7 @@ public final class KoboWeReadOpt {
            Do not churn GC while it is healthy: only trim under real pressure, or reclaim
            post-spike RSS after a quiet window (SegDictRelease.isBusy() keeps the dictionary safe). */
         private static final int SEG_HEAP_BELOW_KB = 90 * 1024;
-        private static final int SEG_RSS_HIGH_KB = 90 * 1024;
+        private static final int SEG_RSS_HIGH_KB = 85 * 1024;
         private static final int BOOK_CLOSE_RSS_KB = 155 * 1024;
         private static final long BOOK_CLOSE_DELAY_MS = 5000;
         private static final long BOOK_CLOSE_QUIET_MS = 3000;

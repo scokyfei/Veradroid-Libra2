@@ -175,8 +175,8 @@ check_heap_profile() (
         grep -Fxq "dalvik.vm.gctype=$DALVIK_GCTYPE" "$R/system/build.prop" &&
         [ "$SQUEEZE_MB" -eq 0 ] &&
         [ "$WEREAD_GCTYPE" = CMS ] &&
-        grep -Fq "\"dalvik.vm.heapminfree\")) setting = seg ? \"6m\" : \"$WEREAD_HEAP_MINFREE\";" "$TOP/tools/kobo/libkobo_madvise.c" &&
-        grep -Fq "\"dalvik.vm.heapmaxfree\")) setting = seg ? \"12m\" : \"$WEREAD_HEAP_MAXFREE\";" "$TOP/tools/kobo/libkobo_madvise.c" &&
+        grep -Fq "\"dalvik.vm.heapminfree\")) setting = seg ? \"4m\" : \"$WEREAD_HEAP_MINFREE\";" "$TOP/tools/kobo/libkobo_madvise.c" &&
+        grep -Fq "\"dalvik.vm.heapmaxfree\")) setting = seg ? \"8m\" : \"$WEREAD_HEAP_MAXFREE\";" "$TOP/tools/kobo/libkobo_madvise.c" &&
         grep -q 'configure_weread_art_heap' "$TOP/tools/kobo/libkobo_madvise.c" &&
         grep -q 'PAGE_QUIET_MS' "$TOP/tools/kobo/weread-opt/KoboWeReadOpt.java"
 )
@@ -1301,40 +1301,77 @@ P12_BUILD=$TOP/tools/kobo/build-kobo-bin.sh
 p11_ok=1
 grep -q '^static int is_weread_seg_proc(void)' "$P11_MADV" || p11_ok=0
 for needle in \
-    '"dalvik.vm.heapminfree")) setting = seg ? "6m" : "10m";' \
-    '"dalvik.vm.heapmaxfree")) setting = seg ? "12m" : "20m";' \
-    '"dalvik.vm.heaptargetutilization")) setting = seg ? "0.72" : "0.62";' \
-    '"dalvik.vm.heapgrowthlimit")) setting = seg ? "64m" : "96m";' \
+    '"dalvik.vm.heapminfree")) setting = seg ? "4m" : "10m";' \
+    '"dalvik.vm.heapmaxfree")) setting = seg ? "8m" : "20m";' \
+    '"dalvik.vm.heaptargetutilization")) setting = seg ? "0.78" : "0.62";' \
+    '"dalvik.vm.heapgrowthlimit")) setting = seg ? "56m" : "96m";' \
     '"dalvik.vm.jitinitialsize")) setting = seg ? "128K" : "256K";' \
     '"dalvik.vm.jitmaxsize")) setting = seg ? "2M" : "8M";' \
     'heap[0xec / 4] == (192u << 20)' \
+    'heap[0xf0 / 4] == (96u << 20)' \
     'heap[0xf0 / 4] == (64u << 20)' \
     'heap[0xf0 / 4] == (128u << 20)' \
+    'heap[0xf0 / 4] == (56u << 20)' \
+    'uint32_t minfree = (is_main ? 10u : 4u) << 20;' \
+    'uint32_t maxfree = (is_main ? 20u : 8u) << 20;' \
+    'float util = is_main ? 0.62f : 0.78f;' \
     'heap[0x2d8 / 4] = minfree;' \
     'heap[0x2dc / 4] = maxfree;' \
-    'float util = is_main ? 0.62f : 0.72f;' \
-    'if (!is_main && heap[0xf0 / 4] > (64u << 20)) heap[0xf0 / 4] = 64u << 20;' \
+    'if (!is_main && heap[0xf0 / 4] > (56u << 20)) heap[0xf0 / 4] = 56u << 20;' \
     'growth=%um' \
     'str_starts(comm, "Binder:")'; do
     grep -Fq "$needle" "$P11_MADV" || p11_ok=0
 done
 if [ "$p11_ok" -eq 1 ]; then
-    ok "P1-1 native: :seg 64m growth / 6m-12m / 0.72 / 2M JIT, main profile untouched, Binder/GC guard kept"
+    ok "P1-1 native: :seg 56m cap / 4m-8m / 0.78 / 2M JIT, main 96m/10m-20m/0.62 untouched, Binder/GC guard kept"
 else
     fail "P1-1 native: :seg ART property/heap override or thread guard regressed"
 fi
 
-if grep -Fq 'IDLE_CHECKS_NEEDED = 2' "$P11_JAVA" \
-    && grep -Fq 'idleChecks >= IDLE_CHECKS_NEEDED && !recentlyTouched(5000)' "$P11_JAVA" \
+seg_init="$T/p11-seg-init.java"
+awk '/OPT_INIT proc=seg/{f=1} f{print} f && $0 == "        }"{exit}' "$P11_JAVA" > "$seg_init"
+if grep -Fq 'SegDictRelease.start(app);' "$seg_init" \
+    && grep -Fq 'RMonitorStopper.start(app);' "$seg_init" \
+    && grep -Fq 'MemoryTrim.start(app, false);' "$seg_init"; then
+    ok "P1-1 Java: :seg init wires SegDictRelease + RMonitorStopper + MemoryTrim(seg)"
+else
+    fail "P1-1 Java: :seg init missing RMonitorStopper/SegDictRelease/MemoryTrim wiring"
+fi
+
+if grep -Fq 'kobo-segprestart-enabled' "$P11_JAVA" \
+    && grep -Fq 'kobo-segprestart-disabled' "$P11_JAVA" \
+    && grep -Fq 'SEG_PRESTART skipped=default_off' "$P11_JAVA" \
+    && grep -Fq 'app.startService(intent)' "$P11_JAVA"; then
+    ok "P1-1 Java: SegPrestart default-off (opt-in marker) with startService body kept"
+else
+    fail "P1-1 Java: SegPrestart default-off policy or opt-in body regressed"
+fi
+
+if grep -Fq 'START_DELAY_MS = 5000' "$P11_JAVA" \
+    && grep -Fq 'POLL_LOADED_MS = 1500' "$P11_JAVA" \
+    && grep -Fq 'POLL_IDLE_MS = 5000' "$P11_JAVA" \
+    && grep -Fq 'IDLE_CHECKS_NEEDED = 2' "$P11_JAVA" \
+    && grep -Fq 'idleChecks + 1 >= IDLE_CHECKS_NEEDED' "$P11_JAVA" \
     && grep -Fq 'return s == null && !segBusy;' "$P11_JAVA" \
-    && grep -Fq 'SEG_HEAP_BELOW_KB = 90 * 1024' "$P11_JAVA" \
-    && grep -Fq 'SEG_RSS_HIGH_KB = 90 * 1024' "$P11_JAVA" \
+    && grep -Fq 'SEG_DICT nulled' "$P11_JAVA" \
+    && grep -Fq 'IDLE_EXIT_MS = 45000' "$P11_JAVA" \
+    && grep -Fq 'IDLE_EXIT_MIN_OOM_ADJ = 900' "$P11_JAVA" \
+    && grep -Fq 'readSelfOomScoreAdj' "$P11_JAVA" \
+    && grep -Fq 'kobo-segexit-disabled' "$P11_JAVA" \
+    && grep -Fq 'Process.killProcess(Process.myPid())' "$P11_JAVA"; then
+    ok "P1-1 Java: SegDictRelease 2nd-poll fast null (s==null guard) + main-looper 45s/oom900 SEG_IDLE_EXIT"
+else
+    fail "P1-1 Java: SegDictRelease fast null, null safety or idle-exit guard regressed"
+fi
+
+if grep -Fq 'SEG_HEAP_BELOW_KB = 90 * 1024' "$P11_JAVA" \
+    && grep -Fq 'SEG_RSS_HIGH_KB = 85 * 1024' "$P11_JAVA" \
     && grep -Fq 'avail < SEG_HEAP_BELOW_KB' "$P11_JAVA" \
     && grep -Fq 'readSelfRssKb() > SEG_RSS_HIGH_KB && !recentlyTouched(10000)' "$P11_JAVA" \
     && grep -Fq 'emergency || !SegDictRelease.isBusy()' "$P11_JAVA"; then
-    ok "P1-1 Java: SegDictRelease 2-check/5s idle release (s==null guard) + :seg 90 MiB routine/RSS reclaim"
+    ok "P1-1 Java: :seg MemoryTrim 90 MiB heap / 85 MiB RSS thresholds + dict-busy guard"
 else
-    fail "P1-1 Java: SegDictRelease idle window, null safety or :seg MemoryTrim thresholds regressed"
+    fail "P1-1 Java: :seg MemoryTrim thresholds or SegDictRelease.isBusy guard regressed"
 fi
 
 if grep -q 'private static int readMemAvailableKb()' "$HOME_JAVA" \
