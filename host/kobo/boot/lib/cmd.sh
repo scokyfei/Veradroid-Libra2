@@ -503,6 +503,7 @@ cmd_listen() {
                 install_status "$ist" "$r"
                 t "install: done $iname -> $ist"
                 case "$r" in *Success*) type compile_watch >/dev/null 2>&1 && compile_watch ;; esac
+                case "$r" in *Success*) type appslim_all >/dev/null 2>&1 && ( appslim_lowprio; appslim_all install ) </dev/null >>"$LOG" 2>&1 3>&- & ;; esac
             ) </dev/null >>"$LOG" 2>&1 & ) ;;
         saver)   type saver_cmd >/dev/null 2>&1 && saver_cmd "$a" ;;
         storage)
@@ -513,6 +514,7 @@ cmd_listen() {
             esac ;;
         wa)      type wa_request >/dev/null 2>&1 && wa_request "$a" ;;
         compile) type compile_cmd >/dev/null 2>&1 && compile_cmd "$a" ;;
+        appslim) type appslim_cmd >/dev/null 2>&1 && ( appslim_lowprio; appslim_cmd "$a" ) </dev/null >>"$LOG" 2>&1 3>&- & ;;   # appslim <包> | all | restore
         wrmaint) ( ( wrmaint_cmd "$a" ) </dev/null >>"$LOG" 2>&1 & ) ;;
         optimize) ( ( opt_run ) </dev/null >>"$LOG" 2>&1 & ) ;;
         poke)    touch "$W/lastinput" "$X/lasttouch" 2>/dev/null || true; chmod 644 "$X/lasttouch" 2>/dev/null || true ;;

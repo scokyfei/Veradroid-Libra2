@@ -4,6 +4,7 @@
 settings_defaults() {
     ZRAM_MB=256
     SLIM=1
+    APP_SLIM=auto          # 应用瘦身（appslim.sh / appslim.conf）：auto = 按每个应用的选择；0/off = 全部恢复原样
     SYSTEM_APP=home
     ANDROID_DNS="223.5.5.5 223.6.6.6"
     KFB_CONTRAST=1.3
@@ -157,6 +158,7 @@ settings_parse_line() {
     case "$k" in *[!A-Z0-9_]*) return 1 ;; esac
     case "$k" in
         WEREAD_FONT_LOAD) case "$v" in off|background|full) ;; *) return 1 ;; esac ;;
+        APP_SLIM) case "$v" in auto|0|off|1|on) ;; *) return 1 ;; esac ;;
         SYSTEM_FONT|ANDROID_DNS)
             if [ "$2" = file ]; then
                 case "$v" in
@@ -179,7 +181,7 @@ settings_read() {
         settings_parse_line "$line" file || continue
         # Limit assignments to configuration variables (e.g. never PATH or SYS).
         case "$k" in
-        ANDROID_DNS|APP_COMPILE|BG_NICE|BOOST_KHZ|BOOST_MS|BOOT_TRACE|BT_BRIDGE|BT_PT_MAP|BT_PT_SWAP|\
+        ANDROID_DNS|APP_COMPILE|APP_SLIM|BG_NICE|BOOST_KHZ|BOOST_MS|BOOT_TRACE|BT_BRIDGE|BT_PT_MAP|BT_PT_SWAP|\
         CACHE_DEDUP_S|COMPILE_BATT_MIN|COMPILE_CHARGING_ONLY|COMPILE_RUNNING|CPU_CORE|CPU_CORES|\
         DALVIK_GCTYPE|DEX2OAT_THREADS|DEX2OAT_XMS|DEX2OAT_XMX|DNS_MODE|FAST_DRAG|FL_COLD|FL_MAX|\
         FL_TIMEOUT|FL_WARM|GESTURE_HINT|G_BACK_EXCLUDE|G_BL|G_BR|G_EB_HOLD|G_EB_HOLD_MS|G_EB_L|G_EB_M|\

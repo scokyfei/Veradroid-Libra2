@@ -13,7 +13,7 @@
 # 命令（cmd.sh）：
 #   fg <pkg>|home              前台变了
 #   appset <pkg>|<spec>        存用户的设置（spec 空 = 删掉这一行，回到内置推荐 / 全局；"-" = 全跟随）；"appset *|" 全部清掉
-APPPROF_RE='^(KFB_(CONTRAST|DITHER|FLASH|INVERT|LIGHTF|DARKEN|MODE|SETTLE|HOLD|SMOOTH|PACE|CLEAN|REAGL_MIN|SETTLE2|SCROLLDU|IMG|SCROLLDELAY|SCROLLSTYLE|GCN|NEWWIN|MONO|MAXDEFER|FLIPINPUT|ECLIPSE|DARKCRUSH|HEAVY_FLASH|IMG_DITHER|ANIM_MODE|ANIM_DIR|ANIM_STEPS|ANIM_MIN)=[0-9.]{1,6}|KFB_SCROLLWFM=(a2|du))$'
+APPPROF_RE='^(KFB_(CONTRAST|DITHER|FLASH|INVERT|LIGHTF|DARKEN|MODE|SETTLE|HOLD|SMOOTH|PACE|CLEAN|REAGL_MIN|SETTLE2|SCROLLDU|IMG|SCROLLDELAY|SCROLLSTYLE|GCN|NEWWIN|MONO|MAXDEFER|FLIPINPUT|ECLIPSE|DARKCRUSH|HEAVY_FLASH|IMG_DITHER|ANIM_MODE|ANIM_DIR|ANIM_STEPS|ANIM_MIN)=[0-9.]{1,6}|KFB_SCROLLWFM=(a2|du))$|^SLIM=[01]$'
 
 appprof_valid_pkg() { case "$1" in ''|*[!A-Za-z0-9._]*) return 1 ;; esac; [ ${#1} -le 200 ]; }
 
@@ -85,7 +85,7 @@ appprof_fg() {
     appprof_density_fg "$ap_pkg"
     appprof_ack "$ap_pkg"
     ap_spec=; [ "$ap_pkg" = home ] || ap_spec=$(appprof_spec "$ap_pkg")
-    ap_new=$(appprof_lines "$ap_spec")
+    ap_new=$(appprof_lines "$ap_spec" | grep -v '^SLIM=')
     # 用户在全局里明确选了“不全刷”（settings.conf 里 KFB_FLASH=0）：内置推荐不能替他打开按页数全刷（0.96 用户反馈“更新后会黑屏全刷”）。
     # 用户自己给这个应用存的设置（u / ub）照旧生效。
     if [ -n "$ap_new" ] && grep -qx 'KFB_FLASH=0' "$SYS/settings.conf" 2>/dev/null && [ "$(appprof_src "$ap_pkg")" = b ]; then
@@ -139,6 +139,9 @@ appprof_send() {
     else printf '%s\n' "$ap_msg" > $X/epd.fifo; fi
 }
 
+# 合并表里这个包的 SLIM=（后台瘦身的选择；没有 = 空）
+appprof_slimval() { awk -v p="$1" '$1 == p { print $3 }' $X/appprof 2>/dev/null | tr ';' '\n' | grep '^SLIM='; }
+
 appprof_set() {
     ap_p=${1%%|*}; ap_s=${1#*|}; [ "$ap_s" = "$1" ] && ap_s=
     touch $SYS/settings.apps
@@ -153,7 +156,14 @@ appprof_set() {
         fi
     fi
     mv -f $SYS/settings.apps.tmp $SYS/settings.apps
+    ap_slim0=; [ "$ap_p" != '*' ] && ap_slim0=$(appprof_slimval "$ap_p")
     appprof_publish
+    # 后台瘦身的选择变了（appslim.sh）：后台按新的选择停用 / 恢复这个应用的组件（"*" = 全部清掉，按默认重做一遍）
+    if type appslim_apply >/dev/null 2>&1; then
+        if [ "$ap_p" = '*' ]; then ( appslim_lowprio; appslim_all setting ) </dev/null >>"$LOG" 2>&1 3>&- &
+        elif [ "$ap_slim0" != "$(appprof_slimval "$ap_p")" ]; then ( appslim_lowprio; appslim_apply "$ap_p" setting ) </dev/null >>"$LOG" 2>&1 3>&- &
+        fi
+    fi
     # 正在前台的就是它：马上换上（不用等下次切换）
     ap_cur=$(cat $W/appprof.pkg 2>/dev/null); rm -f $W/appprof.pkg
     [ -n "$ap_cur" ] && appprof_fg "$ap_cur"

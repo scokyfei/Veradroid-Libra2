@@ -398,6 +398,8 @@ RDME
     # 12 / 24 小时制跟 Kindle（tz.sh；值没变就不写）
     type time_format_apply >/dev/null 2>&1 && time_format_apply
     type tz_sync_live >/dev/null 2>&1 && tz_sync_live       # 开机前按偏移猜的时区，后台已经查到准确名字时换掉
+    # 后台瘦身（appslim.sh）：Android 已起来、$W/booted 已写下（appslim_tick 只在那之后工作）。低优先级、不挡开机。
+    type appslim_all >/dev/null 2>&1 && ( appslim_lowprio; appslim_all boot ) </dev/null >>"$LOG" 2>&1 &
 }
 
 # Warm Linux page cache for WeRead's compact odex and core native libs after boot

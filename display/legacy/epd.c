@@ -597,6 +597,28 @@ static int kobo_is_overlay_dismiss(int x0, int y0, int x1, int y1)
     return (cur_bg * 100 >= n * 88) && ((prev_nonbg - cur_nonbg) * 100 >= n * 2);
 }
 #endif
+
+/* A 16-gray clean-up is configured or due: CLEAN, a burst of DU frames, Kobo collision repair, or the
+   fastest/A2 mode (ui_mode == 2), where every frame is DU and small text/widget updates would otherwise stay
+   noisy until the next full refresh. */
+static inline int clean_active(void)
+{
+    return clean_ms > 0 || burst_dirty || ui_mode == 2
+#ifdef FBINK_FOR_KOBO
+           || coll_dirty
+#endif
+        ;
+}
+static inline int clean_delay_ms(void)
+{
+    if (clean_ms > 0) return clean_ms;
+    if (burst_dirty && burst_du_ms > 0) return burst_du_ms;
+#ifdef FBINK_FOR_KOBO
+    if (coll_dirty) return coll_clean_ms;
+#endif
+    return ui_mode == 2 ? 1200 : burst_du_ms;
+}
+
 static int refresh_cfa(int x, int y, int w, int h, const FBInkConfig *c);
 
 static int maybe_animate(FBInkConfig *c, int w, int h, int flash)
@@ -1467,7 +1489,7 @@ static int img_box(const uint8_t *buf, int w, int h, int *bx0, int *by0, int *bx
 /* remember a refresh of the panel rectangle (x, y, w, h) from buf for the quality pass; full = it was a full-quality update */
 static void qp_note(const uint8_t *buf, int x, int y, int w, int h, int full, int lowq, long long t)
 {
-    if (qpass_ms <= 0 || g_cleaning) return;
+    if (qpass_ms <= 0 || g_cleaning || ui_mode == 2) return;
     if (full) {      /* a REAGL / GC16 FULL that covers the remembered picture leaves nothing to do */
         if (qp_valid && x <= qp_x0 && y <= qp_y0 && x + w >= qp_x1 && y + h >= qp_y1) { qp_valid = 0; qp_n = 0; qp_lowq = 0; }
         return;
@@ -2932,19 +2954,8 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
         else {
 #endif
         if (held_page >= 0) deadline = held_until;
-        else if ((clean_ms > 0 || burst_dirty
-#ifdef FBINK_FOR_KOBO
-                  || coll_dirty
-#endif
-                  ) && cl_valid) {
-            int cw = clean_ms > 0 ? clean_ms : (burst_dirty && burst_du_ms > 0 ? burst_du_ms :
-#ifdef FBINK_FOR_KOBO
-                                                coll_clean_ms
-#else
-                                                burst_du_ms
-#endif
-                                                );
-            long long d = (cl_last > last_frame_ms ? cl_last : last_frame_ms) + cw;
+        else if (clean_active() && cl_valid && !scroll_dirty && !scroll_active(nowt)) {
+            long long d = (cl_last > last_frame_ms ? cl_last : last_frame_ms) + clean_delay_ms();
             deadline = d > nowt ? d : nowt + (busy_any(nowt) ? 1000 : 0);      /* due but the panel is busy: the pipe wakes us */
         }
         if (held_page < 0 && scroll_dirty && cl_valid && !scroll_active(nowt)) {   /* touch scroll cleanup */
@@ -2957,11 +2968,7 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
             long long d = (scroll_last > scroll_t_off ? scroll_last : scroll_t_off) + SCROLL_FLING_GAP;
             if (d > nowt && (deadline < 0 || d < deadline)) deadline = d;
         }
-        if (held_page < 0 && qp_due() && !scroll_dirty && !((clean_ms > 0 || burst_dirty
-#ifdef FBINK_FOR_KOBO
-                   || coll_dirty
-#endif
-                   ) && cl_valid)) {      /* quality pass (a pending scroll/clean pass covers it) */
+        if (held_page < 0 && qp_due() && !scroll_dirty && !(clean_active() && cl_valid)) {      /* quality pass (a pending scroll/clean pass covers it) */
             long long d = (qp_last > last_frame_ms ? qp_last : last_frame_ms) + qpass_ms;
             if (d < qp_at()) d = qp_at();
             if (d < nowt) d = busy_any(nowt) ? nowt + 1000 : nowt;
@@ -3080,45 +3087,42 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                 if (qp_valid && (big || (qp_x0 >= x0 && qp_y0 >= y0 && qp_x1 <= x1 && qp_y1 <= y1))) { qp_valid = 0; qp_n = 0; qp_lowq = 0; qp_done = nowt; }
             } else if (scroll_frames && !scroll_on && !scroll_dirty && !scroll_active(nowt)) {
                 scroll_frames = 0; scroll_pwr(0);
-            } else if (qp_due() && !scroll_dirty && nowt >= qp_at() && nowt - last_frame_ms >= qpass_ms && !busy_any(nowt) && !((clean_ms > 0 || burst_dirty
-#ifdef FBINK_FOR_KOBO
-                       || coll_dirty
-#endif
-                       ) && cl_valid)) {
+            } else if (qp_due() && !scroll_dirty && nowt >= qp_at() && nowt - last_frame_ms >= qpass_ms && !busy_any(nowt) &&
+                       !(clean_active() && cl_valid)) {
                 qp_run(nowt);
-            } else if ((clean_ms > 0 || burst_dirty
-#ifdef FBINK_FOR_KOBO
-                       || coll_dirty
-#endif
-                       ) && cl_valid && !busy_any(nowt) &&
-                       nowt - cl_last >= (clean_ms > 0 ? clean_ms : (burst_dirty && burst_du_ms > 0 ? burst_du_ms :
-#ifdef FBINK_FOR_KOBO
-                                          coll_clean_ms
-#else
-                                          burst_du_ms
-#endif
-                                          )) &&
-                       nowt - last_frame_ms >= (clean_ms > 0 ? clean_ms : (burst_dirty && burst_du_ms > 0 ? burst_du_ms :
-#ifdef FBINK_FOR_KOBO
-                                                coll_clean_ms
-#else
-                                                burst_du_ms
-#endif
-                                                ))) {
+            } else if (clean_active() && cl_valid && !scroll_dirty && !scroll_active(nowt) &&
+                       !busy_any(nowt) && nowt - cl_last >= clean_delay_ms() &&
+                       nowt - last_frame_ms >= clean_delay_ms()) {
                 /* the picture has been still for a while: one 16-gray pass over what was drawn 1-bit (or collided on Kobo) */
                 int x0 = cl_x0, y0 = cl_y0, x1 = cl_x1, y1 = cl_y1;
 #ifdef FBINK_FOR_KOBO
                 int was_coll = coll_dirty && !burst_dirty && clean_ms <= 0;
+#endif
+                long cl_area = (long)(x1 - x0) * (y1 - y0);
+                long min_clean_area;
+#ifdef FBINK_FOR_KOBO
+                if (was_coll) min_clean_area = 0;   /* never drop a Kobo collision repair of a small text region */
+                else
+#endif
+                if (ui_mode == 2 && clean_ms == 0 && !burst_dirty) min_clean_area = (long)W * H * 15 / 100;
+                else min_clean_area = (long)W * H * 4 / 100;
+#ifdef FBINK_FOR_KOBO
                 coll_dirty = 0;
                 if (was_coll) n_coll_clean++;
 #endif
                 cl_valid = 0; burst_dirty = 0;
+                if (cl_area < min_clean_area) continue;
+                if (g_tlog) fprintf(stderr, "[%lld] epd: 16-gray pass %dx%d+%d+%d (mode=%d)\n", nowt, x1 - x0, y1 - y0, x0, y0, ui_mode);
                 /* a picture inside it that is due for the quality pass: the same refresh, sent FULL (one refresh, not two) */
-                int big = (long)(x1 - x0) * (y1 - y0) > (long)W * H * 6 / 10;
+                int big = cl_area > (long)W * H * 6 / 10;
                 int qin = qp_due() && qp_x0 >= x0 && qp_y0 >= y0 && qp_x1 <= x1 && qp_y1 <= y1;
+                /* prev_y8 is updated by every successful push_region_from() (DU/A2 included; the strip wipe records
+                   its own strips), so it is exactly what is on the panel. A newer frame that is still held back must
+                   not be drawn by the clean pass. Non-Y8 pages keep cur_y8 as before. */
+                const uint8_t *csrc = (last_fmt == VD_Y8_FMT_Y8 && prev_valid) ? prev_y8 : cur_y8;
                 g_cleaning = 1;
-                if (big) push_region(0, 0, W, H, M_REAGL);
-                else push_region(x0, y0, x1, y1, qin ? M_QPASS : M_CLEAN);
+                if (big) push_region_from(csrc, 0, 0, W, H, M_REAGL);
+                else push_region_from(csrc, x0, y0, x1, y1, qin ? M_QPASS : M_CLEAN);
                 g_cleaning = 0;
                 if (big || qin) { qp_valid = 0; qp_n = 0; qp_lowq = 0; qp_done = nowt; }
             }
@@ -3323,7 +3327,7 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
             else if (!strncmp(line, "PACE", 4)) { int v; if (sscanf(line + 4, "%d", &v) == 1) pace = v != 0 && waiter_on; }
             else if (!strncmp(line, "CLEAN", 5)) {
                 int v;
-                if (sscanf(line + 5, "%d", &v) == 1 && v >= 0 && v <= 5000) { clean_ms = waiter_on ? v : 0; if (!clean_ms && !burst_dirty) cl_valid = 0; }
+                if (sscanf(line + 5, "%d", &v) == 1 && v >= 0 && v <= 5000) { clean_ms = waiter_on ? v : 0; if (!clean_active()) cl_valid = 0; }
             }
             else if (!strncmp(line, "HOLD", 4)) {   /* HOLD <ms>: how long a small change waits for a following frame (0 = off) */
                 int v;

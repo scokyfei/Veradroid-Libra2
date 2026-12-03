@@ -660,5 +660,195 @@ check_compile_guards() (
 check_compile_guards && ok "compile.sh fake-root fixture: stale bypasses the filter, crash guard holds, lock grace then reclaim" ||
     fail "compile.sh fake-root fixture: crash guard or compile.lock grace/reclaim wrong"
 
+# 15. Batch 2: fast-mode (ui_mode=2) idle 16-gray auto-clean, per-app appslim, expanded appprofiles.
+EPD=$TOP/display/legacy/epd.c
+AS_CONF=$TOP/host/kobo/boot/appslim.conf
+AS=$TOP/host/kobo/boot/lib/appslim.sh
+SET=$TOP/host/kobo/boot/lib/settings.sh
+APPF=$TOP/host/kobo/boot/lib/appprof.sh
+VERADR=$TOP/host/kobo/boot/veradroid.sh
+WD=$TOP/host/kobo/boot/lib/watchdog.sh
+ADA=$TOP/android/packages/VeraHome/src/com/veradroid/home/AppDisplayActivity.java
+PROFILES=$TOP/host/kobo/boot/appprofiles.conf
+
+if grep -q '^static inline int clean_active(void)' "$EPD" \
+    && grep -q '^static inline int clean_delay_ms(void)' "$EPD" \
+    && grep -qF 'return clean_ms > 0 || burst_dirty || ui_mode == 2' "$EPD" \
+    && grep -qF 'return ui_mode == 2 ? 1200 : burst_du_ms;' "$EPD" \
+    && grep -qF 'ui_mode == 2 && clean_ms == 0 && !burst_dirty' "$EPD" \
+    && grep -qF 'min_clean_area = (long)W * H * 15 / 100' "$EPD" \
+    && grep -qF 'if (was_coll) min_clean_area = 0;' "$EPD" \
+    && grep -qF 'clean_active() && cl_valid && !scroll_dirty && !scroll_active(nowt)' "$EPD" \
+    && grep -qF '!(clean_active() && cl_valid)' "$EPD" \
+    && grep -qF 'if (!clean_active()) cl_valid = 0;' "$EPD" \
+    && grep -qF 'qpass_ms <= 0 || g_cleaning || ui_mode == 2' "$EPD" \
+    && grep -qF 'epd: 16-gray pass %dx%d+%d+%d (mode=%d)' "$EPD" \
+    && grep -qF 'const uint8_t *csrc = (last_fmt == VD_Y8_FMT_Y8 && prev_valid) ? prev_y8 : cur_y8;' "$EPD" \
+    && grep -qF 'push_region_from(csrc, x0, y0, x1, y1, qin ? M_QPASS : M_CLEAN)' "$EPD" \
+    && grep -q 'WFM_GLKW16' "$EPD" \
+    && grep -q 'int was_coll = coll_dirty && !burst_dirty && clean_ms <= 0;' "$EPD"; then
+    ok "epd.c: fast-mode clean_active/clean_delay_ms, 1200ms+15% threshold, scroll guards, Kobo coll repair, csrc prev_y8"
+else
+    fail "epd.c: Batch-2 fast-mode idle 16-gray auto-clean incomplete or Kobo behavior regressed"
+fi
+if awk '/^static inline int clean_delay_ms/,/^}/' "$EPD" | grep -q 'return ui_mode == 2 ? 1200 : burst_du_ms;' \
+    && awk '/} else if \(clean_active\(\) && cl_valid/,/continue;/' "$EPD" | grep -q 'if (cl_area < min_clean_area) continue;' \
+    && awk '/int was_coll = coll_dirty/,/cl_valid = 0; burst_dirty = 0;/' "$EPD" | grep -q 'min_clean_area'; then
+    ok "epd.c: clean delay/threshold ordering keeps was_coll + burst_dirty semantics before clearing flags"
+else
+    fail "epd.c: clean delay/threshold ordering wrong"
+fi
+
+if [ -f "$AS_CONF" ] && [ -f "$AS" ] \
+    && ! awk '/^[ \t]*(#|$)/ {next} {print $1}' "$AS_CONF" | grep -qx 'com.tencent.weread.eink' \
+    && [ "$(awk '/^[ \t]*(#|$)/ {next} {print $1}' "$AS_CONF" | sort -u | wc -l | tr -d ' ')" = 12 ] \
+    && [ "$(awk '/^[ \t]*(#|$)/ {next} {print $3}' "$AS_CONF" | grep -v '^@default=' | grep -c .)" -ge 290 ] \
+    && ! grep -q 'appslim_bloat_plugins' "$AS" \
+    && ! grep -q 'chmod 000' "$AS" \
+    && grep -q '^APPSLIM_GET=87' "$AS" \
+    && grep -q '^APPSLIM_SET=86' "$AS" \
+    && grep -q 'setComponentEnabledSetting' "$AS" \
+    && awk '/^appslim_all\(\)/,/^}/' "$AS" | grep -q 'appslim_knobs' \
+    && awk '/^appslim_cmd\(\)/,/^}/' "$AS" | grep -qF 'APPSLIM_FORCE_OFF=1; appslim_apply "$ar_p" restore; APPSLIM_FORCE_OFF=0' \
+    && grep -q '^appslim_lowprio()' "$AS" \
+    && awk '/^appslim_lowprio\(\)/,/^}/' "$AS" | grep -qF '/proc/self/stat' \
+    && awk '/^appslim_lowprio\(\)/,/^}/' "$AS" | grep -qF 'renice -n 19 -p' \
+    && ! grep -rqE 'nice .*appslim_' "$TOP/host/kobo/boot" \
+    && awk '/^appslim_tick\(\)/,/^}/' "$AS" | grep -qF 'appslim_lowprio; appslim_all update 0'; then
+    ok "appslim: Kobo-safe conf (12 pkgs, no WeRead) + reversible PM-only slimming, knobs refreshed by appslim_all"
+else
+    fail "appslim: conf/shape unsafe or WeRead/bloat-removal present"
+fi
+if grep -q 'appslim slim' "$VERADR" \
+    && grep -q '^    APP_SLIM=auto' "$SET" \
+    && grep -q 'APP_SLIM) case "$v" in auto|0|off|1|on)' "$SET" \
+    && grep -q 'ANDROID_DNS|APP_COMPILE|APP_SLIM|BG_NICE' "$SET" \
+    && grep -q 'SLIM=\[01\]' "$APPF" \
+    && grep -qF 'ap_new=$(appprof_lines "$ap_spec" | grep -v' "$APPF" \
+    && grep -qF 'appslim_lowprio; appslim_apply "$ap_p" setting ) </dev/null >>"$LOG" 2>&1 3>&- &' "$APPF" \
+    && grep -qF 'appslim_lowprio; appslim_all setting ) </dev/null >>"$LOG" 2>&1 3>&- &' "$APPF" \
+    && grep -qF 'appslim_lowprio; appslim_all boot' "$AFTER" \
+    && grep -qF 'appslim_lowprio; appslim_all install ) </dev/null >>"$LOG" 2>&1 3>&- &' "$CMD" \
+    && grep -qF 'appslim_lowprio; appslim_cmd "$a" ) </dev/null >>"$LOG" 2>&1 3>&- &' "$CMD" \
+    && grep -q 'appslim_tick' "$WD" \
+    && grep -q 'appslim.lock' "$STOP" \
+    && grep -q 'appslim.sig' "$STOP" \
+    && grep -q 'appslim.mtime' "$STOP" \
+    && ! grep -qF 'rm -rf "$SYS/appslim"' "$STOP"; then
+    ok "appslim hooks wired: veradroid/settings/appprof/afterboot/cmd/watchdog/stop (records preserved)"
+else
+    fail "appslim host wiring incomplete"
+fi
+if grep -q 'KNOBS_PKG = HostLink.KFB + "appknobs.pkg"' "$ADA" \
+    && grep -q 'static List<String> pkgLines' "$ADA" \
+    && grep -q 'pkgLines(readLines(KNOBS_PKG), pkg)' "$ADA" \
+    && grep -q '"SLIM".equals(x.key)' "$ADA"; then
+    ok "VeraHome: reads appknobs.pkg and shows per-app SLIM in the background knob group"
+else
+    fail "VeraHome: appknobs.pkg / SLIM placement missing"
+fi
+
+# Fake-root behavioural check for appslim rows/defaults/want/knobs and appprof_fg SLIM stripping.
+check_appslim_behaviour() (
+    set +eu
+    VD=$TOP/host/kobo; SYS=$T/as-sys; X=$T/as-x; W=$T/as-w
+    rm -rf "$SYS" "$X" "$W"
+    mkdir -p "$SYS/data/system" "$X" "$W" || exit 1
+    cat > "$SYS/data/system/packages.xml" <<'XML'
+<packages>
+<package name="com.dragon.read" codePath="/data/app/com.dragon.read-1" version="74532" />
+<package name="com.jjwxc.reader" codePath="/data/app/com.jjxw.reader-1" version="520" />
+</packages>
+XML
+    . "$AS" || exit 1
+    lowmem_ram() { return 0; }
+    t() { :; }
+    # rows: real package/component, version range outside -> nothing
+    [ -n "$(appslim_rows com.dragon.read 74532 | head -n 1)" ] || exit 1
+    [ -z "$(appslim_rows com.jjwxc.reader 999)" ] || exit 1
+    # default: on / off, and lowmem=on for a <700 MB device
+    [ "$(appslim_default com.dragon.read 74532)" = on ] || exit 1
+    [ "$(appslim_default com.douban.book.reader 516)" = off ] || exit 1
+    printf 'com.test.lowmem * @default=lowmem\ncom.test.lowmem * com.test.KeepAliveService\n' > "$T/as-low.conf" || exit 1
+    APPSLIM_CONF=$T/as-low.conf
+    [ "$(appslim_default com.test.lowmem 1)" = on ] || exit 1
+    lowmem_ram() { return 1; }
+    [ "$(appslim_default com.test.lowmem 1)" = off ] || exit 1
+    lowmem_ram() { return 0; }
+    APPSLIM_CONF=$VD/boot/appslim.conf
+    # want: APP_SLIM=0 / per-app SLIM=0 and SLIM=1
+    [ "$(appslim_want com.dragon.read 74532)" = on ] || exit 1
+    printf 'com.dragon.read b SLIM=0;KFB_FLASH=6\ncom.jjwxc.reader b SLIM=1\n' > "$X/appprof" || exit 1
+    [ "$(appslim_want com.dragon.read 74532)" = off ] || exit 1
+    [ "$(appslim_want com.jjwxc.reader 520)" = on ] || exit 1
+    APP_SLIM=0; [ "$(appslim_want com.jjwxc.reader 520)" = off ] || exit 1; APP_SLIM=auto
+    # knobs output only for installed packages
+    appslim_knobs || exit 1
+    grep -q '^com.dragon.read SLIM|' "$X/appknobs.pkg" || exit 1
+    grep -q '^com.jjwxc.reader SLIM|' "$X/appknobs.pkg" || exit 1
+    # appslim_all still refreshes appknobs.pkg when none of the listed packages is installed
+    printf '<packages/>\n' > "$SYS/data/system/packages.xml" || exit 1
+    rm -f "$X/appknobs.pkg"
+    appslim_all boot 0 >/dev/null 2>&1 || exit 1
+    [ -f "$X/appknobs.pkg" ] && [ ! -s "$X/appknobs.pkg" ] || exit 1
+    # appprof_fg must not write SLIM= into settings.app / trigger EPD redraws
+    . "$APPF" || exit 1
+    appprof_density_fg() { :; }
+    appprof_ack() { :; }
+    settings_load() { :; }
+    printf 'com.test.app u SLIM=1;KFB_FLASH=6;KFB_SCROLLDU=300\n' > "$X/appprof" || exit 1
+    appprof_fg com.test.app >/dev/null 2>&1 || exit 1
+    [ "$(cat "$SYS/settings.app")" = "KFB_FLASH=6
+KFB_SCROLLDU=300" ] || exit 1
+    ! grep -q '^SLIM=' "$SYS/settings.app" || exit 1
+    exit 0
+)
+check_appslim_behaviour && ok "appslim fake-root: rows/default(lowmem)/want(APP_SLIM+SLIM)/knobs + appprof_fg strips SLIM" ||
+    fail "appslim fake-root behaviour wrong"
+
+if [ -f "$PROFILES" ] \
+    && [ "$(awk '/^[ \t]*(#|$)/ {next} {print $1}' "$PROFILES" | wc -l | tr -d ' ')" -ge 175 ] \
+    && [ -z "$(awk '/^[ \t]*(#|$)/ {next} {print $1}' "$PROFILES" | sort | uniq -d)" ] \
+    && ! grep -q 'OEC_' "$PROFILES" \
+    && grep -q '^com.tencent.weread.eink KFB_MODE=1;KFB_FLASH=10;KFB_SETTLE=30;KFB_HOLD=40' "$PROFILES" \
+    && grep -q '^com.gongzicp.loves ' "$PROFILES" \
+    && grep -q '^com.jd.app.reader.pro ' "$PROFILES" \
+    && grep -q '^com.jjwxc.reader KFB_SMOOTH=2;KFB_FLASH=12;KFB_REAGL_MIN=55;KFB_HOLD=90' "$PROFILES" \
+    && grep -q '^com.dragon.read KFB_SMOOTH=2;KFB_FLASH=12' "$PROFILES" \
+    && grep -q '^net.cpwxw.cpfiction ' "$PROFILES" \
+    && grep -q '^com.jingdong.app.reader\* ' "$PROFILES" \
+    && grep -q '^app.reeden.eink ' "$PROFILES" \
+    && grep -q '^com.artifex.mupdf.viewer.app ' "$PROFILES" \
+    && ! grep -qE ';;|;[[:space:]]*(#|$)|=[[:space:]]*;' "$PROFILES"; then
+    ok "appprofiles.conf: >=175 unique entries, no OEC_*, Kobo keys only, WeRead + jjwxc/dragon upgrades + new apps"
+else
+    fail "appprofiles.conf: count/duplicates/OEC_/specs/upgrades/new entries wrong"
+fi
+check_profile_keys() (
+    set +eu
+    . "$APPF" || exit 1
+    bad=0
+    while IFS= read -r line; do
+        case "$line" in ''|'#'*) continue ;; esac
+        spec=$(printf '%s\n' "$line" | sed 's/[[:space:]]*#.*//' | awk '{print $2}')
+        [ -n "$spec" ] || { bad=1; continue; }
+        oldifs=$IFS; IFS=';'
+        for tok in $spec; do
+            [ -n "$tok" ] || { bad=1; continue; }
+            case "$tok" in
+                DENSITY=*) case "${tok#DENSITY=}" in auto1080|[0-9]*) ;; *) bad=1 ;; esac ;;
+                *) printf '%s\n' "$tok" | grep -qxE "$APPPROF_RE" || bad=1 ;;
+            esac
+        done
+        IFS=$oldifs
+    done < "$PROFILES"
+    [ "$bad" -eq 0 ]
+)
+if check_profile_keys; then
+    ok "appprofiles.conf: every key matches APPPROF_RE / DENSITY=, no empty tokens"
+else
+    fail "appprofiles.conf: unsupported key or empty token"
+fi
+
 [ "$FAIL" -eq 0 ] || exit 1
 echo "ALL KOBO LIBRA 2 STATIC CHECKS PASSED"

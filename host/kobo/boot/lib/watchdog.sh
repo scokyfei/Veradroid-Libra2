@@ -374,6 +374,7 @@ watchdog() {
             if [ $((_wt % 2)) -eq 0 ]; then
                 type dedup_tick >/dev/null 2>&1 && dedup_tick
                 [ -f "$W/booted" ] && type compile_watch >/dev/null 2>&1 && compile_watch
+                [ -f "$W/booted" ] && type appslim_tick >/dev/null 2>&1 && appslim_tick
             fi
             if [ -f "$W/booted" ] && type bgnice_tick >/dev/null 2>&1; then
                 cur_bg_fg=
