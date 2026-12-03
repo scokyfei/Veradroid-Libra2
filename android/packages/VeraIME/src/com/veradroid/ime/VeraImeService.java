@@ -55,6 +55,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public class VeraImeService extends InputMethodService {
     private static final String TAG = "VeraIME";
+    private static volatile long lastTrimHeapMs;
 
     private LinearLayout root, keyboard;
     private CandidateBar bar;
@@ -362,6 +363,28 @@ public class VeraImeService extends InputMethodService {
         user = null;
         engineLoadAttempted = false;
         Log.i(TAG, "trimmed pinyin engine (level=" + level + ")");
+        scheduleTrimHeap();
+    }
+
+    /** The pinyin engine is gone; return its now-empty heap pages to the kernel once the keyboard is hidden. */
+    private void scheduleTrimHeap() {
+        long now = SystemClock.uptimeMillis();
+        if (now - lastTrimHeapMs < 30000L) return;
+        lastTrimHeapMs = now;
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    if (isInputViewShown()) return;
+                    Class<?> vmRuntime = Class.forName("dalvik.system.VMRuntime");
+                    Object rt = vmRuntime.getMethod("getRuntime").invoke(null);
+                    try { vmRuntime.getMethod("concurrentGC").invoke(rt); } catch (Throwable ignored) { }
+                    vmRuntime.getMethod("trimHeap").invoke(rt);
+                } catch (Throwable ignored) { }
+            }
+        }, "veraime-trim");
+        t.setDaemon(true);
+        t.setPriority(Thread.MIN_PRIORITY);
+        t.start();
     }
 
     /** The cursor moved somewhere we did not put it: the last commit is no context any more, 联想 goes away. */

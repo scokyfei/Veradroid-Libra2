@@ -1299,3 +1299,115 @@ static void maybe_init_weread_opt(void)
         }
     }
 }
+
+/*
+ * Linux 4.1 memfd COW fix. ART maps its ashmem-dalvik-* memfds with MAP_PRIVATE.
+ * On 4.1 do_cow_fault() allocates BOTH a zeroed Shmem page and an Anon page (2x
+ * RAM), and madvise(MADV_DONTNEED) releases only the Anon page; the Shmem page
+ * stays charged until munmap (forever for zygote-inherited dalvik-main space).
+ * An empty anonymous Dalvik space can be mapped MAP_PRIVATE|MAP_ANONYMOUS
+ * instead: its contents are identical zero pages, only one Anon page is charged,
+ * and MADV_DONTNEED actually returns it to the kernel. Read-only file-backed,
+ * executable (JIT/oat), shared, and already-anonymous mappings are untouched.
+ */
+#ifdef __arm__
+#define ARM_NR_MMAP2    192L
+#define ARM_NR_FSTAT64  197L
+#define PROT_EXEC       0x4
+#define MAP_SHARED      0x01
+#define MAP_PRIVATE     0x02
+#define MAP_ANONYMOUS   0x20
+#define KOBO_MAP_FAILED ((void *)-1)
+
+static int kobo_prefix(const char *s, const char *pfx)
+{
+    while (*pfx) {
+        if (*s++ != *pfx++) return 0;
+    }
+    return 1;
+}
+
+static int is_safe_dalvik_anon_memfd(int fd)
+{
+    static const char *const spaces[] = {
+        "main space",
+        "large object space",
+        "zygote space",
+        "non moving space",
+        "LinearAlloc",
+        "allocspace ",
+        "card table",
+        "large marked objects",
+        "rosalloc ",
+        "indirect ref table",
+        "mod union bitmap",
+        "live stack",
+        "allocation stack",
+        "mark stack",
+        "free list large object space",
+    };
+    char path[32], link[256];
+    int k = 0;
+    const char *pre = "/proc/self/fd/";
+    while (*pre) path[k++] = *pre++;
+    char dig[16];
+    int dn = 0, v = fd;
+    if (v == 0) dig[dn++] = '0';
+    else while (v > 0 && dn < 12) { dig[dn++] = (char)('0' + (v % 10)); v /= 10; }
+    while (dn > 0) path[k++] = dig[--dn];
+    path[k] = 0;
+
+    long n = readlink(path, link, sizeof(link) - 1);
+    if (n <= 0 || n >= (long)sizeof(link) - 1) return 0;
+    link[n] = 0;
+    if (n < 21 || !kobo_prefix(link, "/memfd:ashmem-dalvik-")) return 0;
+    const char *suf = link + 21;
+    int safe = 0;
+    for (size_t i = 0; i < sizeof(spaces) / sizeof(spaces[0]); i++) {
+        if (kobo_prefix(suf, spaces[i])) { safe = 1; break; }
+    }
+    if (!safe) return 0;
+
+    uint64_t st_buf[16];  /* struct stat64: st_blocks is the 9th u64 (byte offset 64) */
+    if (syscall(ARM_NR_FSTAT64, fd, st_buf) != 0) return 0;
+    return st_buf[8] == 0;
+}
+
+void *mmap(void *addr, size_t length, int prot, int flags, int fd, long offset)
+{
+    if ((offset & 4095L) != 0) {
+        *__errno() = ERR_EINVAL;
+        return KOBO_MAP_FAILED;
+    }
+    int saved_errno = *__errno();
+    if ((flags & MAP_PRIVATE) != 0 && (flags & (MAP_SHARED | MAP_ANONYMOUS)) == 0 &&
+        (prot & PROT_EXEC) == 0 && fd >= 0 && offset == 0 && length >= 4096 &&
+        is_safe_dalvik_anon_memfd(fd)) {
+        flags |= MAP_ANONYMOUS;
+        fd = -1;
+        offset = 0;
+    }
+    *__errno() = saved_errno;
+    return (void *)syscall(ARM_NR_MMAP2, addr, length, prot, flags, fd,
+                           (unsigned long)offset >> 12);
+}
+
+void *mmap64(void *addr, size_t length, int prot, int flags, int fd, int64_t offset)
+{
+    if (offset < 0 || (offset & 4095LL) != 0) {
+        *__errno() = ERR_EINVAL;
+        return KOBO_MAP_FAILED;
+    }
+    int saved_errno = *__errno();
+    if ((flags & MAP_PRIVATE) != 0 && (flags & (MAP_SHARED | MAP_ANONYMOUS)) == 0 &&
+        (prot & PROT_EXEC) == 0 && fd >= 0 && offset == 0 && length >= 4096 &&
+        is_safe_dalvik_anon_memfd(fd)) {
+        flags |= MAP_ANONYMOUS;
+        fd = -1;
+        offset = 0;
+    }
+    *__errno() = saved_errno;
+    return (void *)syscall(ARM_NR_MMAP2, addr, length, prot, flags, fd,
+                           (unsigned long)((uint64_t)offset >> 12));
+}
+#endif

@@ -35,7 +35,10 @@ import android.util.SparseArray;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
+import android.view.Window;
+import android.view.WindowManager;
 import android.content.res.AssetManager;
+import android.graphics.PixelFormat;
 import android.graphics.Typeface;
 import android.util.LruCache;
 import android.widget.TextView;
@@ -89,6 +92,7 @@ public final class KoboWeReadOpt {
             RMonitorStopper.start(app);
             SegPrestart.start(app);
             OpenBoost.start(app);
+            BookshelfRgb565.start(app);
             ComposeChainFix.start(app);
         } else if ("com.tencent.weread.eink:seg".equals(procName)) {
             Log.i(TAG, "OPT_INIT proc=seg");
@@ -616,6 +620,83 @@ public final class KoboWeReadOpt {
         }
         @Override public void onActivityStarted(Activity a) {}
         @Override public void onActivityResumed(Activity a) {}
+        @Override public void onActivityPaused(Activity a) {}
+        @Override public void onActivityStopped(Activity a) {}
+        @Override public void onActivitySaveInstanceState(Activity a, Bundle b) {}
+        @Override public void onActivityDestroyed(Activity a) {}
+    }
+
+    /* ========================================================================
+     * 0c. BookshelfRgb565 — the WeRead bookshelf only draws cover grids, so a
+     *     16-bit surface is visually lossless and halves its launch/bookshelf
+     *     buffer RAM (16.2 -> 8.1 MB). ReaderFragmentActivity is deliberately
+     *     excluded: NEON_BLIT and the 4-level KFB_FONT_GAMMA hook patch 32-bit
+     *     SkOpts::blit_mask_d32_a8, so the reader keeps RGBA_8888.
+     * ======================================================================== */
+    static final class BookshelfRgb565 implements Application.ActivityLifecycleCallbacks {
+        private static final String BOOKSHELF = "com.tencent.weread.WeReadFragmentActivity";
+
+        static void start(Application app) {
+            if (new File("/data/local/tmp/kobo-rgb565-disabled").exists()) return;
+            try {
+                app.registerActivityLifecycleCallbacks(new BookshelfRgb565());
+                Log.i(TAG, "BOOKSHELF_RGB565 ready");
+            } catch (Throwable err) {
+                Log.w(TAG, "BOOKSHELF_RGB565 start err=" + err);
+            }
+            Looper main = Looper.getMainLooper();
+            if (main != null) {
+                new Handler(main).post(new Runnable() {
+                    @Override public void run() { applyExisting(); }
+                });
+            }
+        }
+
+        private static void apply(Activity a) {
+            if (a == null || !BOOKSHELF.equals(a.getClass().getName())) return;
+            try {
+                Window w = a.getWindow();
+                if (w == null) return;
+                WindowManager.LayoutParams lp = w.getAttributes();
+                if (lp != null
+                        && (lp.flags & WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED) == 0
+                        && lp.format == PixelFormat.RGB_565) {
+                    return;
+                }
+                w.clearFlags(WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED);
+                w.setFormat(PixelFormat.RGB_565);
+                Log.i(TAG, "BOOKSHELF_RGB565 applied");
+            } catch (Throwable err) {
+                Log.w(TAG, "BOOKSHELF_RGB565 err=" + err);
+            }
+        }
+
+        private static void applyExisting() {
+            try {
+                Object at = Class.forName("android.app.ActivityThread")
+                        .getMethod("currentActivityThread").invoke(null);
+                if (at == null) return;
+                Object activities = findField(at.getClass(), "mActivities").get(at);
+                if (!(activities instanceof Map)) return;
+                for (Object rec : ((Map<?, ?>) activities).values().toArray()) {
+                    if (rec == null) continue;
+                    Object act = findField(rec.getClass(), "activity").get(rec);
+                    if (act instanceof Activity) apply((Activity) act);
+                }
+            } catch (Throwable err) {
+                Log.w(TAG, "BOOKSHELF_RGB565 scan err=" + err);
+            }
+        }
+
+        @Override public void onActivityCreated(Activity a, Bundle b) {
+            apply(a);
+        }
+        @Override public void onActivityStarted(Activity a) {
+            apply(a);
+        }
+        @Override public void onActivityResumed(Activity a) {
+            apply(a);
+        }
         @Override public void onActivityPaused(Activity a) {}
         @Override public void onActivityStopped(Activity a) {}
         @Override public void onActivitySaveInstanceState(Activity a, Bundle b) {}

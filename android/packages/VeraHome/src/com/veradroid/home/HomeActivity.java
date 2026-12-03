@@ -23,6 +23,7 @@ import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.view.Gravity;
 import android.view.View;
@@ -68,6 +69,29 @@ public class HomeActivity extends Activity {
         "G_EDGE_THIRDS", "G_EB_L", "G_EB_M", "G_EB_R", "G_EB_HOLD", "G_EB_HOLD_MS", "WEREAD_FONT_LOAD" };
 
     private final Handler handler = new Handler();
+    private static volatile long lastTrimHeapMs;
+    /** 重清理后桌面已在后台：先丢引用，再把空出来的堆页还给内核。 */
+    private final Runnable trimHeapLater = new Runnable() {
+        @Override public void run() {
+            if (resumed || started || isDestroyed() || standalone) return;
+            long now = SystemClock.uptimeMillis();
+            if (now - lastTrimHeapMs < 30000L) return;
+            lastTrimHeapMs = now;
+            Thread t = new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        Class<?> vmRuntime = Class.forName("dalvik.system.VMRuntime");
+                        Object rt = vmRuntime.getMethod("getRuntime").invoke(null);
+                        try { vmRuntime.getMethod("concurrentGC").invoke(rt); } catch (Throwable ignored) { }
+                        vmRuntime.getMethod("trimHeap").invoke(rt);
+                    } catch (Throwable ignored) { }
+                }
+            }, "verahome-trim");
+            t.setDaemon(true);
+            t.setPriority(Thread.MIN_PRIORITY);
+            t.start();
+        }
+    };
     private final List<ResolveInfo> apps = new ArrayList<ResolveInfo>();
     private final Map<String, Long> installed = new HashMap<String, Long>();
     private final Map<String, Long> iconUpdates = new HashMap<String, Long>();
@@ -374,6 +398,10 @@ public class HomeActivity extends Activity {
     }
 
     private void purgeHidden(boolean heavy) {
+        if (heavy) {
+            handler.removeCallbacks(trimHeapLater);
+            handler.postDelayed(trimHeapLater, 1500);
+        }
         if (heavy) ReaderActivity.trimInactiveBackgrounds();
         int requested = heavy ? 2 : 1;
         if (hiddenPurge >= requested) return;
@@ -493,6 +521,7 @@ public class HomeActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        handler.removeCallbacks(trimHeapLater);
         handler.removeCallbacks(checkStoppedForeground);
         BlocksCards.cancelCapture(thumbnailGeneration);
         if (blocks != null) blocks.trimPages(false, true, true);
@@ -530,6 +559,7 @@ public class HomeActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        handler.removeCallbacks(trimHeapLater);
         boolean restoring = hiddenPurge != 0;
         hiddenPurge = 0;
         sameProcessHandoff = false;
@@ -1007,6 +1037,7 @@ public class HomeActivity extends Activity {
 
     @Override protected void onStart() {
         super.onStart();
+        handler.removeCallbacks(trimHeapLater);
         started = true;
         handler.removeCallbacks(checkStoppedForeground);
         if (blocks != null) BlocksCards.startListening(this);

@@ -947,5 +947,106 @@ check_b3_saver_delete() (
 if check_b3_saver_delete; then ok "Batch 3C: saver_delete fake-root deletes image+cache, rejects ../ and symlinks"
 else fail "Batch 3C: saver_delete fake-root behaviour wrong"; fi
 
+# 17. Kobo Libra 2 memory suite: Linux 4.1 memfd COW shim, kobo_pagecache vfat drop,
+#     bookshelf RGB_565, background VMRuntime trim, and /tmp staging cleanup.
+MADV=$TOP/tools/kobo/libkobo_madvise.c
+spaces_ok=1
+for s in "main space" "large object space" "zygote space" "non moving space" \
+         "LinearAlloc" "allocspace " "card table" "large marked objects" "rosalloc " \
+         "indirect ref table" "mod union bitmap" "live stack" "allocation stack" \
+         "mark stack" "free list large object space"; do
+    grep -qF "\"$s\"" "$MADV" || spaces_ok=0
+done
+if grep -q 'is_safe_dalvik_anon_memfd' "$MADV" \
+    && grep -q '#define ARM_NR_MMAP2' "$MADV" \
+    && grep -q '#define ARM_NR_FSTAT64' "$MADV" \
+    && grep -q '^void \*mmap(' "$MADV" \
+    && grep -q '^void \*mmap64(' "$MADV" \
+    && grep -q 'syscall(ARM_NR_MMAP2' "$MADV" \
+    && grep -q 'syscall(ARM_NR_FSTAT64' "$MADV" \
+    && grep -q 'uint64_t st_buf\[16\]' "$MADV" \
+    && grep -q 'st_buf\[8\] == 0' "$MADV" \
+    && [ "$spaces_ok" -eq 1 ] \
+    && ! grep -q 'classes\.dex' "$MADV" \
+    && ! grep -q 'jit-code-cache' "$MADV"; then
+    ok "Linux 4.1 memfd COW shim maps only empty Dalvik anon spaces; reader/JIT mappings untouched"
+else
+    fail "memfd COW shim missing strict Dalvik allowlist or mmap2/fstat64 wiring"
+fi
+
+KMOD=$TOP/host/kobo/boot/lib/kmod.sh
+km_line=$(grep -n 'kobo_madvise.ko' "$KMOD" | head -1 | cut -d: -f1)
+pc_line=$(grep -n 'kobo_pagecache.ko' "$KMOD" | head -1 | cut -d: -f1)
+if grep -q 'kmod_load_one kobo_pagecache "$d/kobo_pagecache.ko"' "$KMOD" \
+    && grep -q 'mknod /dev/kobo_pagecache c 10' "$KMOD" \
+    && grep -q 'chmod 600 /dev/kobo_pagecache' "$KMOD" \
+    && grep -Fq 'cache dedup: skipped (kernel lacks posix_fadvise and /dev/kobo_pagecache)' \
+        "$TOP/host/kobo/boot/lib/memory.sh" \
+    && [ -n "$km_line" ] && [ -n "$pc_line" ] && [ "$pc_line" -gt "$km_line" ] \
+    && ! grep -q 'kobo_pagecache' "$TOP/host/kobo/boot/lib/container.sh"; then
+    ok "kmod.sh loads kobo_pagecache after kobo_madvise, creates root-only /dev/kobo_pagecache (chmod 600, host-only)"
+else
+    fail "kobo_pagecache module load / mknod / chmod 600 wiring missing"
+fi
+
+VDIO=$TOP/tools/src/vdloopdio.c
+if grep -q '#define KOBO_PAGECACHE_DROP 0x40046b50UL' "$VDIO" \
+    && grep -q 'posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED)' "$VDIO" \
+    && grep -q 'e == ENOSYS' "$VDIO" \
+    && grep -q '/dev/kobo_pagecache' "$VDIO" \
+    && grep -q 'ioctl(kfd, KOBO_PAGECACHE_DROP, (unsigned long)fd)' "$VDIO" \
+    && grep -q 'O_CLOEXEC' "$VDIO"; then
+    ok "vdloopdio --drop falls back to KOBO_PAGECACHE_DROP ioctl on ENOSYS"
+else
+    fail "vdloopdio kobo_pagecache ENOSYS fallback missing"
+fi
+
+WOPT=$TOP/tools/kobo/weread-opt/KoboWeReadOpt.java
+awk '/static final class BookshelfRgb565 implements/{copy = 1} copy { print; if ($0 == "    }") exit }' \
+    "$WOPT" > "$T/bookshelf-rgb565.java"
+if grep -q 'WeReadFragmentActivity' "$T/bookshelf-rgb565.java" \
+    && grep -q 'PixelFormat.RGB_565' "$T/bookshelf-rgb565.java" \
+    && grep -Fq 'w.clearFlags(WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED);' \
+        "$T/bookshelf-rgb565.java" \
+    && ! grep -q 'ReaderFragmentActivity' "$T/bookshelf-rgb565.java" \
+    && grep -q 'BookshelfRgb565.start(app)' "$WOPT" \
+    && grep -q 'kobo-rgb565-disabled' "$WOPT"; then
+    ok "WeRead bookshelf clears FLAG_HARDWARE_ACCELERATED + uses RGB_565; ReaderFragmentActivity keeps RGBA_8888"
+else
+    fail "BookshelfRgb565 FLAG_HARDWARE_ACCELERATED clear / registration / ReaderFragmentActivity exclusion missing"
+fi
+
+HOME_JAVA=$TOP/android/packages/VeraHome/src/com/veradroid/home/HomeActivity.java
+IME_JAVA=$TOP/android/packages/VeraIME/src/com/veradroid/ime/VeraImeService.java
+if grep -q 'lastTrimHeapMs' "$HOME_JAVA" \
+    && grep -q 'postDelayed(trimHeapLater, 1500)' "$HOME_JAVA" \
+    && grep -q 'removeCallbacks(trimHeapLater)' "$HOME_JAVA" \
+    && grep -q '"verahome-trim"' "$HOME_JAVA" \
+    && grep -q 'VMRuntime' "$HOME_JAVA" \
+    && grep -q 'concurrentGC' "$HOME_JAVA" \
+    && grep -q 'trimHeap' "$HOME_JAVA" \
+    && grep -q 'Thread.MIN_PRIORITY' "$HOME_JAVA" \
+    && grep -q 'scheduleTrimHeap' "$IME_JAVA" \
+    && grep -q '"veraime-trim"' "$IME_JAVA" \
+    && grep -q 'isInputViewShown()' "$IME_JAVA" \
+    && grep -q 'VMRuntime' "$IME_JAVA" \
+    && grep -q 'concurrentGC' "$IME_JAVA" \
+    && grep -q 'trimHeap' "$IME_JAVA" \
+    && grep -q 'Thread.MIN_PRIORITY' "$IME_JAVA"; then
+    ok "VeraHome/VeraIME background trim runs daemon VMRuntime concurrentGC + trimHeap (30s throttled)"
+else
+    fail "VeraHome/VeraIME background VMRuntime trim missing"
+fi
+
+CT=$TOP/host/kobo/boot/lib/container.sh
+ps_line=$(grep -n '^    preloaded_slim_mount$' "$CT" | head -1 | cut -d: -f1)
+rm_line=$(grep -n 'rm -rf "$W/alarmfix" "$W/onepage" "$W/rgb565" "$W/noaudio"' "$CT" | head -1 | cut -d: -f1)
+if grep -Fq 'rm -rf "$W/alarmfix" "$W/onepage" "$W/rgb565" "$W/noaudio"' "$CT" \
+    && [ -n "$ps_line" ] && [ -n "$rm_line" ] && [ "$rm_line" -gt "$ps_line" ]; then
+    ok "container.sh removes /tmp .so staging copies after bind mounts"
+else
+    fail "container.sh /tmp staging cleanup missing or placed before mount"
+fi
+
 [ "$FAIL" -eq 0 ] || exit 1
 echo "ALL KOBO LIBRA 2 STATIC CHECKS PASSED"

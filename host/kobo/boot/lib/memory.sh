@@ -250,7 +250,7 @@ dedup_start() {
         t "cache dedup: active inside watchdog (interval ${CACHE_DEDUP_S:-60}s)"
     else
         touch "$W/dedup.off"
-        t "cache dedup: skipped (kernel lacks posix_fadvise)"
+        t "cache dedup: skipped (kernel lacks posix_fadvise and /dev/kobo_pagecache)"
     fi
 }
 

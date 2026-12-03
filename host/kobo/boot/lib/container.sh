@@ -805,6 +805,8 @@ run_in_ns() {
     noaudio_mount
     nocap_mount
     preloaded_slim_mount
+    # Patched libs are bind-mounted from $R/dev/vdlib; drop the duplicate host /tmp staging copies.
+    rm -rf "$W/alarmfix" "$W/onepage" "$W/rgb565" "$W/noaudio" 2>/dev/null || true
 
     # Switch WeRead WRBook & WRReader SQLite DBs to WAL mode and run periodic offline checkpoint
     # using Android's built-in /system/xbin/sqlite3 (no KOReader dependency).
