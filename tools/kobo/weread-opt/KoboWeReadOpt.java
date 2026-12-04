@@ -420,7 +420,7 @@ public final class KoboWeReadOpt {
         private static String[] fontRoots(Application app) {
             String files = app.getFilesDir().getAbsolutePath();
             if (!files.endsWith("/")) files += "/";
-            return new String[] { files, "/data/media/0/Fonts/", "/data/local/tmp/kobo-fonts/" };
+            return new String[] { files, "/data/media/0/Fonts/", "/data/media/0/KoboFonts/", "/data/local/tmp/kobo-fonts/" };
         }
 
         private static String canonicalPrefix(File dir) {

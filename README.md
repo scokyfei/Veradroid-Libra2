@@ -28,6 +28,7 @@ Android 运行在独立的 `ext4` 系统镜像（`veradroid-sys.img`）与挂载
 ## 核心特性
 
 - **双入口无缝切换**：同时提供 **NickelMenu** 入口（内置独立 `fbink` / `fbdepth`，无需 KOReader）与 **KOReader 插件** 入口；进入时自动暂停 Nickel / KOReader，退出时自动恢复原界面与帧缓冲色深。
+- **Kobo 自定义字体导入**：自动把 Kobo 根目录 `/mnt/onboard/fonts` 绑定到 Android 字体列表（标注「（Kobo）」、只读保护），可直接设为系统字体或阅读字体；不会覆盖 Android 端 `/data/media/0/Fonts` 可写字体目录。
 - **深度墨水屏显示优化 (`veradroid-epd`)**：
   - 原生 `1264×1680`（300 ppi）局部刷新、REAGL / GL16 / A2 滚动波形、Eclipse 夜间波形（`GLKW16`/`GCK16`）与暗底压黑；
   - **4 档实时 E-Ink 文字笔锋加黑**（Skia NEON 字形层加速 + Gamma 增强）与 **32×32 插图智能抖动**（文字锐利、插图柔和）；
@@ -83,7 +84,7 @@ Android 运行在独立的 `ext4` 系统镜像（`veradroid-sys.img`）与挂载
 
 - **方式 A（推荐，自动校验与失败回滚）**：
   1. 将 `Veradroid-Libra2-<版本>-upgrade.zip` 直接复制到 Kobo 的 `.adds/Veradroid-Libra2/update/` 目录。
-  2. 弹出 USB 后，点击 NickelMenu「`Veradroid-Libra2 检查更新`」或 KOReader「`应用离线升级包`」，或直接启动 `Veradroid-Libra2` 即可自动完成升级。
+  2. 弹出 USB 后，在 Android 桌面「设置 → 系统与维护 → 离线系统升级」中一键检测并升级；或直接启动 `Veradroid-Libra2`（启动时自动应用 `update/` 中的升级包）。
 - **方式 B（USB 覆盖解压）**：
   - 将 `-upgrade.zip` 中的 `.adds` 目录直接解压覆盖到 Kobo 根目录即可（升级包不含 `veradroid-sys.img` 与 `settings.conf`，不会清除任何个人数据）。
 
@@ -99,6 +100,8 @@ Android 运行在独立的 `ext4` 系统镜像（`veradroid-sys.img`）与挂载
 - **实体翻页键**：上键下一页、下键上一页；默认长按上键全刷消残影、长按下键返回（均可在设置中自定义）。
 - **无级调光 / 色温**：在屏幕左右边缘上下滑动即可平滑调节前光亮度与色温。
 - **电源键**：短按休眠进入深度待机，再按唤醒。
+- **Kobo 自定义字体**：将 `.ttf` / `.otf` 放入 Kobo 根目录 `fonts/`（`/mnt/onboard/fonts`），在 Android 字体商店「本机字体」或字体选择中会以「（Kobo）」标注并只读显示；可直接设为系统字体 / 阅读字体，Android 端无法删除。
+- **卸载 Veradroid-Libra2**：NickelMenu →「`Veradroid-Libra2 卸载`」（60 秒内再次点击确认），或 KOReader → 工具 → `Veradroid-Libra2` →「`卸载 Veradroid-Libra2 (Android)`」。仅删除 Android 系统目录与启动入口，Kobo 书籍、自定义字体与 KOReader 保留。
 
 ---
 

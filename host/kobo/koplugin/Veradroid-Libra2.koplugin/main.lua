@@ -4,6 +4,7 @@ local Device = require("device")
 if not Device:isKobo() then return { disabled = true } end
 
 local InfoMessage = require("ui/widget/infomessage")
+local ConfirmBox = require("ui/widget/confirmbox")
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local _ = require("gettext")
@@ -16,7 +17,7 @@ local VeradroidLibra2 = WidgetContainer:extend {
 local VD = "/mnt/onboard/.adds/Veradroid-Libra2"
 local BOOT = VD .. "/boot/veradroid.sh"
 local STOP = VD .. "/boot/stop.sh"
-local UPDATER = VD .. "/boot/lib/localupdate.sh"
+local UNINSTALL = VD .. "/boot/uninstall.sh"
 
 local function isRunning()
     local rc = os.execute("/bin/sh " .. BOOT .. " status >/dev/null 2>&1")
@@ -64,9 +65,9 @@ function VeradroidLibra2:addToMainMenu(menu_items)
                 end,
             },
             {
-                text = _("应用离线升级包"),
+                text = _("卸载 Veradroid-Libra2 (Android)"),
                 callback = function()
-                    self:applyUpdate()
+                    self:confirmUninstall()
                 end,
             },
             {
@@ -105,22 +106,27 @@ function VeradroidLibra2:startVeraDroid()
     os.execute("setsid /bin/sh " .. BOOT .. " home </dev/null >/dev/null 2>&1 &")
 end
 
-function VeradroidLibra2:applyUpdate()
-    if not fileExists(UPDATER) then
+function VeradroidLibra2:confirmUninstall()
+    if not fileExists(UNINSTALL) then
         UIManager:show(InfoMessage:new {
-            text = "未找到离线升级脚本：\n" .. UPDATER,
+            text = "未找到卸载脚本：\n" .. UNINSTALL,
         })
         return
     end
-    local p = io.popen("/bin/sh " .. UPDATER .. " install 2>&1")
-    local out = p and p:read("*a") or ""
-    if p then p:close() end
-    out = out:gsub("^%s+", ""):gsub("%s+$", "")
-    if out == "" then
-        out = "未在 update/ 目录发现可用的升级包。\n请将 Veradroid-Libra2-*.zip 放入：\n" .. VD .. "/update/"
-    end
-    UIManager:show(InfoMessage:new {
-        text = out,
+    UIManager:show(ConfirmBox:new {
+        text = _("确定卸载 Veradroid-Libra2 (Android)？\n\n将删除 Android 系统镜像、已安装应用与启动入口。Kobo 书籍、/mnt/onboard/fonts 自定义字体与 KOReader 本身不受影响。"),
+        ok_text = _("确认删除"),
+        cancel_text = _("取消"),
+        ok_callback = function()
+            local p = io.popen("/bin/sh " .. UNINSTALL .. " --yes 2>&1")
+            local out = p and p:read("*a") or ""
+            if p then p:close() end
+            out = out:gsub("^%s+", ""):gsub("%s+$", "")
+            if out == "" then out = "卸载脚本没有输出。" end
+            UIManager:show(InfoMessage:new {
+                text = out,
+            })
+        end,
     })
 end
 

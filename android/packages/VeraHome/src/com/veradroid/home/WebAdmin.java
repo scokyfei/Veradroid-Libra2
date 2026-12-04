@@ -461,7 +461,8 @@ final class WebAdmin {
     }
 
     /**
-     * Folders whose content the page must not change. KindleFonts is the Kobo's own system font folder. In the Kobo
+     * Folders whose content the page must not change. KindleFonts is the Kobo's own system font folder; KoboFonts
+     * is the read-only bind mount of /mnt/onboard/fonts. In the Kobo
      * library a folder holding a scriptlet (.sh) is read-only: scriptlets run as root and may use the files next to
      * them (the SSH diagnostics package runs the dropbear beside it) -- except the library root itself, where the books
      * are (our own scriptlets there use nothing from that folder).
@@ -470,6 +471,7 @@ final class WebAdmin {
         String rel = relOf(which, dir);
         if (!"kindle".equals(which)) {
             if (rel.equals("KindleFonts") || rel.startsWith("KindleFonts/")) return "Kobo 自带字体，只读";
+            if (rel.equals("KoboFonts") || rel.startsWith("KoboFonts/")) return "Kobo 自定义字体，只读";
             if (rel.equals("KindleLibrary") || rel.startsWith("KindleLibrary/") || rel.equals("KoboBooks") || rel.startsWith("KoboBooks/")) return "Kobo 书库请在“Kobo 书库”里管理";
             return null;
         }
@@ -512,7 +514,7 @@ final class WebAdmin {
             JSONObject e = Transfer.obj("name", n, "dir", dir, "size", dir || link ? -1 : f.length(), "time", f.lastModified());
             if (link) e.put("link", true);
             if (ro != null || link || isProtected(n) || (dir && readOnlyWhy(which, f) != null)) e.put("locked", true);
-            if (!"kindle".equals(which) && d.equals(rootDir(which)) && (n.equals("KindleLibrary") || n.equals("KindleFonts") || n.equals("KoboBooks"))) e.put("locked", true);
+            if (!"kindle".equals(which) && d.equals(rootDir(which)) && (n.equals("KindleLibrary") || n.equals("KindleFonts") || n.equals("KoboFonts") || n.equals("KoboBooks"))) e.put("locked", true);
             a.put(e);
         }
         JSONObject o = Transfer.obj("ok", true, "root", "kindle".equals(which) ? "kindle" : "sdcard", "path", relOf(which, d), "items", a, "free", d.getUsableSpace());
@@ -591,7 +593,7 @@ final class WebAdmin {
         File f = resolve(which, (path == null ? "" : path) + "/" + name);
         if (f == null || !f.exists() || isLink(f)) return Transfer.obj("ok", false, "msg", "文件不存在");
         if (f.isDirectory() && (readOnlyWhy(which, f) != null || containsLocked(f, 0, new int[] { 50000 }))) return Transfer.obj("ok", false, "msg", "这个文件夹里有 Kobo 脚本，不能改名");
-        if (!"kindle".equals(which) && d.equals(rootDir(which)) && (name.equals("KindleLibrary") || name.equals("KindleFonts") || name.equals("KoboBooks") || name.equals("Fonts"))) return Transfer.obj("ok", false, "msg", "这个文件夹不能改名");
+        if (!"kindle".equals(which) && d.equals(rootDir(which)) && (name.equals("KindleLibrary") || name.equals("KindleFonts") || name.equals("KoboFonts") || name.equals("KoboBooks") || name.equals("Fonts"))) return Transfer.obj("ok", false, "msg", "这个文件夹不能改名");
         String n = checkName(to);
         if (n == null) return Transfer.obj("ok", false, "msg", "新名字不能用（不能以点开头、不能含 / \\ : * ? \" < > |，也不能是脚本）");
         File g = new File(d, n);
@@ -623,7 +625,7 @@ final class WebAdmin {
         for (int i = 0; i < names.length(); i++) {
             String n = names.optString(i);
             if (n.length() == 0 || n.indexOf('/') >= 0 || n.startsWith(".") || isProtected(n)) { failed.put(n + "（受保护）"); continue; }
-            if (!"kindle".equals(which) && d.equals(rootDir(which)) && (n.equals("KindleLibrary") || n.equals("KindleFonts") || n.equals("KoboBooks") || n.equals("Fonts"))) { failed.put(n + "（受保护）"); continue; }
+            if (!"kindle".equals(which) && d.equals(rootDir(which)) && (n.equals("KindleLibrary") || n.equals("KindleFonts") || n.equals("KoboFonts") || n.equals("KoboBooks") || n.equals("Fonts"))) { failed.put(n + "（受保护）"); continue; }
             File f = new File(d, n);
             if (isLink(f)) { if (f.delete()) done++; else failed.put(n); continue; }   // 只删链接本身
             File rf = resolve(which, (path == null ? "" : path) + "/" + n);

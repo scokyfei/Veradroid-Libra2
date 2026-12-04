@@ -230,6 +230,7 @@ sysfont_host() {
     case "$sf_n" in ''|.*|*..*) return 1 ;; esac
     case "${1%/*}" in
         /data/media/0/Fonts|/sdcard/Fonts|/storage/emulated/0/Fonts) echo "$VD/fonts/$sf_n" ;;
+        /data/media/0/KoboFonts|/sdcard/KoboFonts|/storage/emulated/0/KoboFonts) echo "/mnt/onboard/fonts/$sf_n" ;;
         /data/media/0/KindleFonts|/sdcard/KindleFonts|/storage/emulated/0/KindleFonts) echo "/usr/local/Trolltech/QtEmbedded-4.6.2-arm/lib/fonts/$sf_n" ;;
         /system/fonts) echo "$R/system/fonts/$sf_n" ;;
         *) return 1 ;;
@@ -789,13 +790,20 @@ run_in_ns() {
         [ -d /usr/local/Trolltech/QtEmbedded-4.6.2-arm/lib/fonts ]; then
         mount --bind /usr/local/Trolltech/QtEmbedded-4.6.2-arm/lib/fonts "$R/data/media/0/KindleFonts" 2>/dev/null || true
     fi
-    if safe_path_no_symlink "$R/data" media/0/Fonts && mkdir -p "$R/data/media/0/Fonts"; then
-        if [ -d "$VD/fonts" ]; then
-            mount --bind "$VD/fonts" "$R/data/media/0/Fonts" 2>/dev/null || true
-        elif [ -d /mnt/onboard/fonts ]; then
-            mount --bind /mnt/onboard/fonts "$R/data/media/0/Fonts" 2>/dev/null || true
-        fi
+    # $VD/fonts is VeraDroid's writable font folder (font store + web uploads).
+    # Create it on old installs so it never falls back to the Kobo vfat folder.
+    if safe_path_no_symlink "$R/data" media/0/Fonts && mkdir -p "$VD/fonts" &&
+        mkdir -p "$R/data/media/0/Fonts"; then
+        mount --bind "$VD/fonts" "$R/data/media/0/Fonts" 2>/dev/null || true
         chmod 777 "$R/data/media/0/Fonts" 2>/dev/null || true
+    fi
+    # Kobo custom fonts (/mnt/onboard/fonts) get their own bind mount.
+    # CRITICAL: never remount this read-only. BusyBox mount drops MS_BIND on remount
+    # and turns the whole /mnt/onboard vfat superblock read-only. The UI/WebAdmin
+    # enforce read-only instead, just like KindleFonts.
+    if [ -d /mnt/onboard/fonts ] && safe_path_no_symlink "$R/data" media/0/KoboFonts &&
+        mkdir -p "$R/data/media/0/KoboFonts"; then
+        mount --bind /mnt/onboard/fonts "$R/data/media/0/KoboFonts" 2>/dev/null || true
     fi
 
     sysfont_mount

@@ -34,12 +34,14 @@ import java.util.List;
  */
 public class FontStoreActivity extends Activity {
     static final String DIR = "/data/media/0/Fonts";
+    static final String KOBO_DIR = "/data/media/0/KoboFonts";
     private static final String SAMPLE = "阅读是一座随身携带的避难所。\n天地玄黄 宇宙洪荒 日月盈昃\nThe quick brown fox 0123456789";
 
     static final class Item {
         int id; long size;
         String name = "", family = "", style = "", ext = "", file = "", sha = "", license = "", description = "", uploader = "", download = "", preview = "";
         boolean cjk, store;      // store = 来自商店（本机字体那一栏里，自己导入的没有这些信息）
+        boolean readOnly;        // Kobo 自定义字体（/mnt/onboard/fonts 的绑定挂载，只读）
         File local;              // 已经在本机的文件
     }
 
@@ -168,10 +170,17 @@ public class FontStoreActivity extends Activity {
 
     private static List<File> localFiles() {
         List<File> out = new ArrayList<File>();
-        File[] fs = new File(DIR).listFiles();
-        if (fs != null) for (File f : fs) if (f.isFile() && isFont(f.getName()) && f.length() >= 1024) out.add(f);
+        // Kobo 自带字体不在 Android 的 Fonts 目录里：/mnt/onboard/fonts 由宿主挂到
+        // KoboFonts（只读）。先收 DIR，再收 KoboFonts，最后统一排序。
+        addLocalFiles(out, DIR);
+        if (HostLink.isKobo()) addLocalFiles(out, KOBO_DIR);
         java.util.Collections.sort(out);
         return out;
+    }
+
+    private static void addLocalFiles(List<File> out, String dir) {
+        File[] fs = new File(dir).listFiles();
+        if (fs != null) for (File f : fs) if (f.isFile() && isFont(f.getName()) && f.length() >= 1024) out.add(f);
     }
 
     /** .store.json：文件名 -> {name, id, sha, uploader, license}。读不出来就是空的。 */
@@ -264,7 +273,10 @@ public class FontStoreActivity extends Activity {
         for (File f : localFiles()) {
             Item it = new Item();
             it.local = f; it.file = f.getName(); it.size = f.length();
-            JSONObject o = names.optJSONObject(f.getName());
+            String parent = f.getParent();
+            it.readOnly = KOBO_DIR.equals(parent) || (parent != null && parent.startsWith(KOBO_DIR + "/"));
+            // Kobo 自定义字体没有商店元数据，也永远不会被写进 .store.json。
+            JSONObject o = it.readOnly ? null : names.optJSONObject(f.getName());
             if (o != null) {
                 it.store = true; it.id = o.optInt("id"); it.name = o.optString("name"); it.sha = o.optString("sha");
                 it.uploader = o.optString("uploader"); it.license = o.optString("license"); it.style = o.optString("style"); it.cjk = o.optBoolean("cjk");
@@ -330,7 +342,8 @@ public class FontStoreActivity extends Activity {
             meta.setSingleLine(true);
             meta.setEllipsize(android.text.TextUtils.TruncateAt.END);
             col.addView(meta);
-            TextView by = Ui.text(this, it.store ? "用户上传 · " + it.uploader + " · 已审核" : "自己导入的字体 · " + it.file, 12, false);
+            TextView by = Ui.text(this, it.readOnly ? "Kobo 自定义字体 · " + it.file
+                : (it.store ? "用户上传 · " + it.uploader + " · 已审核" : "自己导入的字体 · " + it.file), 12, false);
             by.setSingleLine(true);
             by.setEllipsize(android.text.TextUtils.TruncateAt.END);
             col.addView(by);
@@ -412,6 +425,7 @@ public class FontStoreActivity extends Activity {
         if (it.family.length() > 0 || it.style.length() > 0) sb.append(it.family).append(it.style.length() > 0 ? " · " + it.style : "").append("\n");
         sb.append(StoreNet.mb(it.size));
         if (it.store) sb.append(it.cjk ? " · 含中文" : " · 不含中文（中文还用原来的字体）").append("\n用户上传 · ").append(it.uploader).append(" · 已审核");
+        else if (it.readOnly) sb.append("\nKobo 自定义字体（只读，").append(it.file).append("）");
         else sb.append("\n自己导入的字体（").append(it.file).append("）");
         if (it.license.length() > 0) sb.append("\n来源 / 许可：").append(it.license);
         if (it.description.length() > 0) sb.append("\n").append(it.description);
@@ -426,7 +440,11 @@ public class FontStoreActivity extends Activity {
         if (it.local == null) {
             d.positive("下载", new Runnable() { @Override public void run() { download(it); } });
         } else {
-            d.items(new String[] { "设为系统字体", "设为阅读字体", "删除这个字体" }, new VeraDialog.OnPick() {
+            // Kobo 自定义字体是 /mnt/onboard/fonts 的只读绑定挂载：只能选用，不能删除。
+            String[] actions = it.readOnly
+                ? new String[] { "设为系统字体", "设为阅读字体" }
+                : new String[] { "设为系统字体", "设为阅读字体", "删除这个字体" };
+            d.items(actions, new VeraDialog.OnPick() {
                 @Override public void onPick(int which) {
                     if (which == 0) useSystem(it);
                     else if (which == 1) useReader(it);
@@ -453,6 +471,7 @@ public class FontStoreActivity extends Activity {
     }
 
     private void delete(Item it) {
+        if (it == null || it.readOnly || it.local == null) return;
         String p = it.local.getAbsolutePath();
         SharedPreferences home = Store.prefs(this, "home");
         boolean wasSystem = p.equals(home.getString("system_font_path", null));

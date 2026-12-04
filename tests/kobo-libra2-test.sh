@@ -1631,5 +1631,188 @@ else
     fail "vinput multi-keydev structure, Hall cover handling or hall_down gating removal missing"
 fi
 
+# 6. Kobo custom fonts: /mnt/onboard/fonts bind mount, sysfont mapping, and
+#    read-only handling in Books/FontStore/WebAdmin/WeRead.
+check_kobofonts() (
+    C=$TOP/host/kobo/boot/lib/container.sh
+    B=$TOP/android/packages/VeraHome/src/com/veradroid/home/Books.java
+    F=$TOP/android/packages/VeraHome/src/com/veradroid/home/FontStoreActivity.java
+    WA=$TOP/android/packages/VeraHome/src/com/veradroid/home/WebAdmin.java
+    WR=$TOP/tools/kobo/weread-opt/KoboWeReadOpt.java
+    grep -Fq '/data/media/0/KoboFonts|/sdcard/KoboFonts|/storage/emulated/0/KoboFonts) echo "/mnt/onboard/fonts/$sf_n" ;;' "$C" || exit 1
+    grep -Fq 'mkdir -p "$VD/fonts"' "$C" || exit 1
+    grep -Fq 'mount --bind "$VD/fonts" "$R/data/media/0/Fonts"' "$C" || exit 1
+    grep -Fq '[ -d /mnt/onboard/fonts ] && safe_path_no_symlink "$R/data" media/0/KoboFonts' "$C" || exit 1
+    grep -Fq 'mount --bind /mnt/onboard/fonts "$R/data/media/0/KoboFonts"' "$C" || exit 1
+    # The old fallback exposed /mnt/onboard/fonts as the writable Fonts folder.
+    if grep -Fq 'elif [ -d /mnt/onboard/fonts ]' "$C"; then exit 1; fi
+    # BusyBox remount,ro drops MS_BIND and read-onlys the whole vfat superblock.
+    if grep -Eq 'remount,ro.*KoboFonts|KoboFonts.*remount,ro' "$C"; then exit 1; fi
+    kb=$(sed -n '/mount --bind \/mnt\/onboard\/fonts "\$R\/data\/media\/0\/KoboFonts"/,/^[[:space:]]*fi$/p' "$C")
+    [ -n "$kb" ] || exit 1
+    if printf '%s\n' "$kb" | grep -q 'remount,ro'; then exit 1; fi
+    grep -Fq 'new String[] { "/data/media/0/Fonts", "/data/media/0/KoboFonts" }' "$B" || exit 1
+    grep -Fq '!label.endsWith("（Kobo）")' "$B" || exit 1
+    grep -Fq 'static final String KOBO_DIR = "/data/media/0/KoboFonts";' "$F" || exit 1
+    grep -Fq 'boolean readOnly;' "$F" || exit 1
+    grep -Fq 'it.readOnly = KOBO_DIR.equals(parent)' "$F" || exit 1
+    grep -Fq 'Kobo 自定义字体 · ' "$F" || exit 1
+    grep -Fq 'Kobo 自定义字体（只读，' "$F" || exit 1
+    grep -Fq 'if (it == null || it.readOnly || it.local == null) return;' "$F" || exit 1
+    grep -Fq 'new String[] { "设为系统字体", "设为阅读字体" }' "$F" || exit 1
+    grep -Fq 'rel.equals("KoboFonts") || rel.startsWith("KoboFonts/")' "$WA" || exit 1
+    grep -Fq 'n.equals("KoboFonts")' "$WA" || exit 1
+    grep -Fq 'return new String[] { files, "/data/media/0/Fonts/", "/data/media/0/KoboFonts/", "/data/local/tmp/kobo-fonts/" };' "$WR" || exit 1
+    exit 0
+)
+if check_kobofonts; then
+    ok "Kobo custom fonts: vfat bind mount (no remount,ro), sysfont mapping, Books （Kobo） labels, FontStore read-only/no-delete, WebAdmin lock, WeRead font root"
+else
+    fail "Kobo custom fonts wiring missing (bind mount/sysfont mapping/read-only guard)"
+fi
+
+# 7. NickelMenu + KOReader now expose uninstall and no longer expose update actions.
+check_uninstall_menus() (
+    N=$TOP/host/kobo/nm/Veradroid-Libra2
+    P=$TOP/host/kobo/koplugin/Veradroid-Libra2.koplugin/main.lua
+    if grep -q '检查更新\|localupdate.sh' "$N"; then exit 1; fi
+    grep -Fq 'menu_item:main:Veradroid-Libra2 卸载:cmd_output:9000:/bin/sh /mnt/onboard/.adds/Veradroid-Libra2/boot/uninstall.sh --nm' "$N" || exit 1
+    if grep -q '应用离线升级包\|localupdate.sh' "$P"; then exit 1; fi
+    grep -Fq 'local ConfirmBox = require("ui/widget/confirmbox")' "$P" || exit 1
+    grep -Fq 'local UNINSTALL = VD .. "/boot/uninstall.sh"' "$P" || exit 1
+    grep -Fq 'confirmUninstall' "$P" || exit 1
+    grep -Fq 'io.popen("/bin/sh " .. UNINSTALL .. " --yes 2>&1")' "$P" || exit 1
+    grep -Fq 'text = _("卸载 Veradroid-Libra2 (Android)")' "$P" || exit 1
+    if grep -q 'applyUpdate\|UPDATER' "$P"; then exit 1; fi
+    exit 0
+)
+if check_uninstall_menus; then
+    ok "NickelMenu + KOReader uninstall entries present; legacy update menu items removed"
+else
+    fail "uninstall menu entries missing or legacy offline-update menu items still present"
+fi
+
+# 8. uninstall.sh behavioural tests (hermetic, UNINSTALL_NO_STAGE=1, temp dirs).
+check_uninstall_two_tap() (
+    set +e
+    R=$T/uninstall-nm
+    rm -rf "$R"
+    mkdir -p "$R/vd/boot" "$R/nm" "$R/ko/Veradroid-Libra2.koplugin" \
+             "$R/ko/Veradroid-Libra2.koplugin.old" "$R/ko/Other.koplugin" "$R/books" "$R/fonts"
+    printf '#!/bin/sh\n' > "$R/vd/boot/veradroid.sh"
+    printf '#!/bin/sh\nexit 0\n' > "$R/vd/boot/stop.sh"
+    printf 'Veradroid-Libra2 nm\n' > "$R/nm/Veradroid-Libra2"
+    printf 'menu_item:main:Other:cmd_spawn:/bin/true\n' > "$R/nm/Other"
+    printf 'Veradroid-Libra2 plugin\n' > "$R/ko/Veradroid-Libra2.koplugin/main.lua"
+    printf 'name = "Veradroid-Libra2"\n' > "$R/ko/Veradroid-Libra2.koplugin/_meta.lua"
+    printf 'Veradroid-Libra2 old\n' > "$R/ko/Veradroid-Libra2.koplugin.old/main.lua"
+    printf 'other plugin\n' > "$R/ko/Other.koplugin/main.lua"
+    printf 'Veradroid-Libra2 readme\n' > "$R/README-INSTALL.txt"
+    printf 'book\n' > "$R/books/book.epub"
+    printf 'font\n' > "$R/fonts/custom.ttf"
+    printf 'unrelated\n' > "$R/README-other.txt"
+
+    UNINSTALL_NO_STAGE=1 VD=$R/vd W=$R/w NM_FILE=$R/nm/Veradroid-Libra2 \
+        KO_PLUGIN_DIR=$R/ko/Veradroid-Libra2.koplugin README_FILE=$R/README-INSTALL.txt \
+        CONFIRM_FILE=$R/confirm MOUNTS_FILE=$R/mounts \
+        sh "$TOP/host/kobo/boot/uninstall.sh" --nm > "$R/out1" 2>&1
+    [ $? -eq 0 ] || exit 1
+    [ -f "$R/confirm" ] || exit 1
+    [ -f "$R/vd/boot/veradroid.sh" ] || exit 1
+    [ -f "$R/nm/Veradroid-Libra2" ] || exit 1
+
+    : > "$R/mounts"
+    UNINSTALL_NO_STAGE=1 VD=$R/vd W=$R/w NM_FILE=$R/nm/Veradroid-Libra2 \
+        KO_PLUGIN_DIR=$R/ko/Veradroid-Libra2.koplugin README_FILE=$R/README-INSTALL.txt \
+        CONFIRM_FILE=$R/confirm MOUNTS_FILE=$R/mounts \
+        sh "$TOP/host/kobo/boot/uninstall.sh" --nm > "$R/out2" 2>&1
+    [ $? -eq 0 ] || exit 1
+    [ ! -e "$R/vd" ] || exit 1
+    [ ! -e "$R/nm/Veradroid-Libra2" ] || exit 1
+    [ ! -e "$R/ko/Veradroid-Libra2.koplugin" ] || exit 1
+    [ ! -e "$R/ko/Veradroid-Libra2.koplugin.old" ] || exit 1
+    [ ! -e "$R/README-INSTALL.txt" ] || exit 1
+    [ ! -e "$R/confirm" ] || exit 1
+    [ ! -e "$R/w" ] || exit 1
+    [ -f "$R/nm/Other" ] || exit 1
+    [ -f "$R/ko/Other.koplugin/main.lua" ] || exit 1
+    [ -f "$R/books/book.epub" ] || exit 1
+    [ -f "$R/fonts/custom.ttf" ] || exit 1
+    [ -f "$R/README-other.txt" ] || exit 1
+    grep -q '已卸载' "$R/out2" || exit 1
+    exit 0
+)
+if check_uninstall_two_tap; then
+    ok "uninstall.sh --nm: first tap only arms the 60 s token; second tap deletes owned paths and preserves books/fonts/other entries"
+else
+    fail "uninstall.sh --nm two-tap flow or scoped deletion failed"
+fi
+
+check_uninstall_mount_barrier() (
+    set +e
+    R=$T/uninstall-mount
+    rm -rf "$R"
+    mkdir -p "$R/vd/boot" "$R/vd/sys"
+    printf '#!/bin/sh\n' > "$R/vd/boot/veradroid.sh"
+    printf '#!/bin/sh\nexit 0\n' > "$R/vd/boot/stop.sh"
+    printf 'keep\n' > "$R/vd/sys/marker"
+    printf '/dev/loop0 %s/sys ext4 rw,relatime 0 0\n' "$R/vd" > "$R/mounts"
+    UNINSTALL_NO_STAGE=1 VD=$R/vd W=$R/w NM_FILE=$R/nm/Veradroid-Libra2 \
+        KO_PLUGIN_DIR=$R/ko/Veradroid-Libra2.koplugin README_FILE=$R/README-INSTALL.txt \
+        CONFIRM_FILE=$R/confirm MOUNTS_FILE=$R/mounts \
+        sh "$TOP/host/kobo/boot/uninstall.sh" --yes > "$R/out" 2>&1
+    [ $? -eq 1 ] || exit 1
+    [ -d "$R/vd" ] || exit 1
+    [ -f "$R/vd/boot/veradroid.sh" ] || exit 1
+    [ -f "$R/vd/sys/marker" ] || exit 1
+    [ -d "$R/w" ] || exit 1
+    [ ! -e "$R/w/localupdate.lock" ] || exit 1
+    grep -q '卸载中止' "$R/out" || exit 1
+    exit 0
+)
+if check_uninstall_mount_barrier; then
+    ok "uninstall.sh mount barrier aborts with exit 1 and leaves \$VD untouched when Android mounts remain"
+else
+    fail "uninstall.sh deleted files despite an active mount under \$VD"
+fi
+
+check_uninstall_expired_confirm() (
+    set +e
+    R=$T/uninstall-expired
+    rm -rf "$R"
+    mkdir -p "$R/vd/boot" "$R/nm"
+    printf '#!/bin/sh\n' > "$R/vd/boot/veradroid.sh"
+    printf 'Veradroid-Libra2 nm\n' > "$R/nm/Veradroid-Libra2"
+    now=$(date +%s)
+    printf '%s\n' $((now - 120)) > "$R/confirm"
+    UNINSTALL_NO_STAGE=1 VD=$R/vd W=$R/w NM_FILE=$R/nm/Veradroid-Libra2 \
+        KO_PLUGIN_DIR=$R/ko/Veradroid-Libra2.koplugin README_FILE=$R/README-INSTALL.txt \
+        CONFIRM_FILE=$R/confirm MOUNTS_FILE=$R/mounts \
+        sh "$TOP/host/kobo/boot/uninstall.sh" --nm > "$R/out" 2>&1
+    [ $? -eq 0 ] || exit 1
+    [ -f "$R/vd/boot/veradroid.sh" ] || exit 1
+    [ -f "$R/nm/Veradroid-Libra2" ] || exit 1
+    nts=$(cat "$R/confirm" 2>/dev/null)
+    case "$nts" in ''|*[!0-9]*) exit 1 ;; esac
+    age=$(( $(date +%s) - nts ))
+    [ "$age" -ge 0 ] && [ "$age" -le 5 ] || exit 1
+    exit 0
+)
+if check_uninstall_expired_confirm; then
+    ok "uninstall.sh --nm re-arms an expired (>60 s) confirmation token instead of deleting"
+else
+    fail "uninstall.sh expired confirmation token handling failed"
+fi
+
+# 9. Development version bump (release scripts strip -.* -> 1.3.0).
+if [ "$(cat "$TOP/host/kobo/VERSION")" = "1.3.0-dev-kobo-libra2" ] &&
+    [ "$(sed 's/-.*//' "$TOP/host/kobo/VERSION")" = "1.3.0" ] &&
+    grep -Fq 'android:versionCode="121"' "$TOP/android/packages/VeraHome/AndroidManifest.xml" &&
+    grep -Fq 'android:versionName="1.3.0-dev"' "$TOP/android/packages/VeraHome/AndroidManifest.xml"; then
+    ok "development version bumped to 1.3.0-dev (manifest versionCode 121)"
+else
+    fail "development version bump missing (host/kobo/VERSION or VeraHome AndroidManifest.xml)"
+fi
+
 [ "$FAIL" -eq 0 ] || exit 1
 echo "ALL KOBO LIBRA 2 STATIC CHECKS PASSED"

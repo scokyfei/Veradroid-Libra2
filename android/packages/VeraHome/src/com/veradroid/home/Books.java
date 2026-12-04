@@ -237,7 +237,8 @@ final class Books {
         out.add(new Font("系统默认", null));
         addFont(out, "/system/fonts/DroidSansFallback.ttf", "系统黑体");
         addFont(out, "/system/fonts/DroidSansMono.ttf", "等宽");
-        String[] dirs = HostLink.isKobo() ? new String[] { "/data/media/0/Fonts" }
+        String[] dirs = HostLink.isKobo()
+            ? new String[] { "/data/media/0/Fonts", "/data/media/0/KoboFonts" }
             : new String[] { "/data/media/0/KindleFonts", "/data/media/0/Fonts" };
         for (String dir : dirs) {
             File[] fs = new File(dir).listFiles();
@@ -251,6 +252,8 @@ final class Books {
                 // 字体商店下载的：用商店里的名字（文件名是给宿主用的字母数字）
                 String shop = dir.endsWith("/Fonts") ? FontStoreActivity.displayName(f.getName()) : null;
                 String label = shop != null ? shop : label(f.getName());
+                // Kobo 自定义字体（/mnt/onboard/fonts）：与 Fonts 里同名文件区分开。
+                if (dir.endsWith("/KoboFonts") && !label.endsWith("（Kobo）")) label += "（Kobo）";
                 boolean dup = false;
                 for (Font o : out) if (o.name.equals(label)) { dup = true; break; }
                 if (!dup) out.add(new Font(label, f.getAbsolutePath()));

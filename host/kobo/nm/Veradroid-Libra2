@@ -2,4 +2,4 @@
 # Placed at /mnt/onboard/.adds/nm/Veradroid-Libra2 — works standalone without KOReader.
 menu_item:main:Veradroid-Libra2 (Android):cmd_spawn:/bin/sh /mnt/onboard/.adds/Veradroid-Libra2/boot/veradroid.sh home
 menu_item:main:Veradroid-Libra2 停止:cmd_spawn:/bin/sh /mnt/onboard/.adds/Veradroid-Libra2/boot/stop.sh
-menu_item:main:Veradroid-Libra2 检查更新:cmd_output:500:/bin/sh /mnt/onboard/.adds/Veradroid-Libra2/boot/lib/localupdate.sh install
+menu_item:main:Veradroid-Libra2 卸载:cmd_output:9000:/bin/sh /mnt/onboard/.adds/Veradroid-Libra2/boot/uninstall.sh --nm

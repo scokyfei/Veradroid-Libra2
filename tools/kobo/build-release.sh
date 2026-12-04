@@ -147,8 +147,9 @@ Veradroid-Libra2 — 离线升级目录
 
 将增量升级包（Veradroid-Libra2-<版本>-upgrade.zip）放入本目录，
 然后通过以下任一方式即可自动完成升级（保留全部已安装应用、书籍与设置）：
-  1. 在 NickelMenu 中点击「Veradroid-Libra2 检查更新」或直接启动 Veradroid-Libra2；
-  2. 在 KOReader 中点击「工具 → Veradroid-Libra2 → 应用离线升级包」或直接启动 Veradroid-Libra2。
+  1. 在 Android 桌面「设置 → 系统与维护 → 离线系统升级」中一键检测并升级；
+  2. 或直接启动 Veradroid-Libra2（启动时自动应用本目录中的升级包）。
+卸载入口：NickelMenu「Veradroid-Libra2 卸载」，或 KOReader「工具 → Veradroid-Libra2 → 卸载 Veradroid-Libra2 (Android)」。
 EOF
 
     # Permissions
@@ -190,8 +191,8 @@ ${PKG_NAME} (Kobo Libra 2 / N418)  v${VER} (${pkg_type})
 方式 A（推荐，无需覆盖目录）：
   将 ${PKG_NAME}-${VER}-upgrade.zip 通过 USB MTP 或网页传书放入：
     .adds/${PKG_NAME}/update/  或  VeraDroid/Download/
-  在桌面「我的 → 系统与维护 → 离线系统升级」即可一键检测并重启升级；
-  也可退出后在 NickelMenu「${PKG_NAME} 检查更新」/ KOReader「应用离线升级包」中触发（自动校验 SHA-256，失败自动回滚）。
+  在桌面「设置 → 系统与维护 → 离线系统升级」即可一键检测并重启升级；
+  也可直接启动 ${PKG_NAME}（启动时自动应用 update/ 中的升级包；自动校验 SHA-256，失败自动回滚）。
 
 方式 B（USB 直接覆盖）：
   将升级包内的「.adds」目录直接解压覆盖到 Kobo 根目录即可。
@@ -210,6 +211,11 @@ ${PKG_NAME} (Kobo Libra 2 / N418)  v${VER} (${pkg_type})
 - 返回 Kobo / KOReader：长按屏幕左下角 2 秒，或在下拉面板点击「返回 Kobo」。
 - 实体翻页键：上键下一页、下键上一页；长按上键全刷去残影、长按下键返回。
 - 电源键：短按休眠进入深度待机（省电），再按唤醒。
+- Kobo 自定义字体：把 .ttf / .otf 放入 Kobo 根目录的 fonts 文件夹（/mnt/onboard/fonts），
+  Android 字体列表会以「（Kobo）」标注并只读显示，可一键设为系统字体或阅读字体。
+- 卸载：NickelMenu「${PKG_NAME} 卸载」或 KOReader「工具 → ${PKG_NAME} → 卸载 Veradroid-Libra2 (Android)」，
+  按提示确认（NickelMenu 需在 60 秒内再点一次）。只删除 Android 系统目录与启动入口，
+  Kobo 书籍、自定义字体与 KOReader 均保留。
 EOF
 }
 
