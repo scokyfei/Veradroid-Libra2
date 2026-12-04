@@ -20,11 +20,14 @@ kobo_firmware() {
 
 # Battery capacity (0..100) and power state.
 # Fast-path uses shell builtin read (zero forks) for mc13892_bat on Kobo Libra 2.
+KOBO_SYS_CLASS=${KOBO_SYS_CLASS:-/sys/class}
+KOBO_PS_DIR=${KOBO_PS_DIR:-$KOBO_SYS_CLASS/power_supply}
+
 kobo_battery() {
-    if [ -r /sys/class/power_supply/mc13892_bat/capacity ] && read -r _kb_v < /sys/class/power_supply/mc13892_bat/capacity 2>/dev/null; then
+    if [ -r "$KOBO_PS_DIR/mc13892_bat/capacity" ] && read -r _kb_v < "$KOBO_PS_DIR/mc13892_bat/capacity" 2>/dev/null; then
         case "$_kb_v" in ''|*[!0-9]*) ;; *) echo "$_kb_v"; return 0 ;; esac
     fi
-    for p in /sys/class/power_supply/battery/capacity /sys/class/power_supply/*/capacity; do
+    for p in "$KOBO_PS_DIR/battery/capacity" "$KOBO_PS_DIR"/*/capacity; do
         [ -r "$p" ] && read -r _kb_v < "$p" 2>/dev/null || continue
         case "$_kb_v" in ''|*[!0-9]*) ;; *) echo "$_kb_v"; return 0 ;; esac
     done
@@ -32,9 +35,19 @@ kobo_battery() {
 }
 
 kobo_ext_power() {
-    local supply online
-    for supply in /sys/class/power_supply/acpwr/online /sys/class/power_supply/usbpwr/online; do
-        [ -r "$supply" ] && { read -r online < "$supply"; } 2>/dev/null || continue
+    local supply online type
+    for supply in "$KOBO_PS_DIR/acpwr/online" "$KOBO_PS_DIR/usbpwr/online"; do
+        [ -r "$supply" ] || continue
+        read -r online < "$supply" 2>/dev/null || continue
+        case "$online" in ''|*[!0-9]*) continue ;; esac
+        [ "$online" -gt 0 ] && return 0
+    done
+    # Generic Mains/USB supplies (bd71827_ac, bd71828_ac, ...).
+    for supply in "$KOBO_PS_DIR"/*/online; do
+        [ -r "$supply" ] || continue
+        type=$(cat "${supply%/online}/type" 2>/dev/null)
+        case "$type" in Mains|USB) ;; *) continue ;; esac
+        read -r online < "$supply" 2>/dev/null || continue
         case "$online" in ''|*[!0-9]*) continue ;; esac
         [ "$online" -gt 0 ] && return 0
     done
@@ -43,24 +56,44 @@ kobo_ext_power() {
 
 kobo_charge_status() {
     local status
-    { IFS= read -r status < /sys/class/power_supply/mc13892_bat/status; } 2>/dev/null || return 1
-    case "$status" in Charging|Full) return 0 ;; esac
+    if [ -r "$KOBO_PS_DIR/mc13892_bat/status" ]; then
+        read -r status < "$KOBO_PS_DIR/mc13892_bat/status" 2>/dev/null || return 1
+        case "$status" in Charging|Full) return 0 ;; esac
+        return 1
+    fi
+    # Generic battery supplies (bd71827_bat, bd71828_bat, battery, ...).
+    for _ps in "$KOBO_PS_DIR"/*/status; do
+        [ -r "$_ps" ] || continue
+        [ "$(cat "${_ps%/status}/type" 2>/dev/null)" = Battery ] || continue
+        read -r status < "$_ps" 2>/dev/null || continue
+        case "$status" in Charging|Full) return 0 ;; esac
+    done
     return 1
 }
 
 kobo_is_charging() {
-    if [ -e /sys/class/power_supply/mc13892_bat/status ]; then
+    if [ -e "$KOBO_PS_DIR/mc13892_bat/status" ]; then
         kobo_charge_status
-    else
-        kobo_ext_power
+        return
     fi
+    for _ps in "$KOBO_PS_DIR"/*/type; do
+        [ -r "$_ps" ] || continue
+        [ "$(cat "$_ps" 2>/dev/null)" = Battery ] || continue
+        [ -r "${_ps%/type}/status" ] && { kobo_charge_status; return; }
+    done
+    kobo_ext_power
 }
 
 # Frontlight brightness: 0..100 via /sys/class/backlight/mxc_msp430.0/brightness
-KOBO_BL_BRIGHT=/sys/class/backlight/mxc_msp430.0/brightness
+KOBO_BL_BRIGHT=${KOBO_BL_BRIGHT:-$KOBO_SYS_CLASS/backlight/mxc_msp430.0/brightness}
 KOBO_BL_MAX=100
-# ComfortLight PRO color mixer: 0..10, inverted (10 = coolest / 0 warmth, 0 = warmest / 24 warmth)
-KOBO_BL_COLOR=/sys/class/backlight/lm3630a_led/color
+# ComfortLight PRO color mixer: 0..10, inverted (10 = coolest / 0 warmth, 0 = warmest / 24 warmth).
+# Libra 2 rev B exposes the same scale through the AW99703 LED class node.
+KOBO_BL_COLOR=
+for _blc in "$KOBO_SYS_CLASS/backlight/lm3630a_led/color" "$KOBO_SYS_CLASS/leds/aw99703-bl_FL1/color"; do
+    [ -e "$_blc" ] && { KOBO_BL_COLOR=$_blc; break; }
+done
+[ -n "$KOBO_BL_COLOR" ] || KOBO_BL_COLOR=$KOBO_SYS_CLASS/backlight/lm3630a_led/color
 KOBO_BL_COLOR_MAX=10
 
 kobo_has_light() { [ -w "$KOBO_BL_BRIGHT" ]; }

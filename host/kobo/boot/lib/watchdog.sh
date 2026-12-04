@@ -146,17 +146,32 @@ diag_export() {
     cat /proc/modules > "$_stage/modules.txt" 2>/dev/null || true
     cat /sys/block/zram0/mm_stat > "$_stage/zram.txt" 2>/dev/null || true
     cat /proc/net/rtl8723ds/wlan0/ps_info > "$_stage/wifi-ps.txt" 2>/dev/null || true
+    cat /proc/bus/input/devices > "$_stage/input-devices.txt" 2>/dev/null || true
+    cat /proc/interrupts > "$_stage/interrupts.txt" 2>/dev/null || true
+    ls -la /sys/class/power_supply /sys/class/backlight /sys/class/leds /sys/class/rtc > "$_stage/sysfs-hw.txt" 2>/dev/null || true
     df -h > "$_stage/df.txt" 2>/dev/null || true
     ps > "$_stage/ps.txt" 2>/dev/null || true
     hciconfig -a > "$_stage/hciconfig.txt" 2>/dev/null || true
 
     _cpid=$(cat "$W/pid" 2>/dev/null)
     if [ -n "$_cpid" ] && kill -0 "$_cpid" 2>/dev/null && [ ! -f "$W/frozen" ]; then
-        vd_timeout 8 adb_sh 'export PATH=/system/bin:/system/xbin; logcat -d -t 500 -v threadtime' > "$_stage/android-logcat.txt" 2>&1 || true
-        vd_timeout 6 adb_sh 'export PATH=/system/bin:/system/xbin; logcat -b crash -d -v threadtime' > "$_stage/android-crash.txt" 2>&1 || true
-        vd_timeout 8 adb_sh 'export PATH=/system/bin:/system/xbin; dumpsys media.audio_flinger' > "$_stage/android-audio.txt" 2>&1 || true
-        vd_timeout 8 adb_sh 'export PATH=/system/bin:/system/xbin; dumpsys meminfo' > "$_stage/android-meminfo.txt" 2>&1 || true
-        vd_timeout 6 adb_sh 'export PATH=/system/bin:/system/xbin; getprop' > "$_stage/android-getprop.txt" 2>&1 || true
+        # adb_sh is a shell function and cannot be executed by vd_timeout; ashell.sh is the
+        # executable equivalent (it enters the live container and sets the Android env).
+        type vd_timeout_init >/dev/null 2>&1 && vd_timeout_init
+        if [ -f "$VD/boot/ashell.sh" ]; then
+            vd_timeout 8 sh "$VD/boot/ashell.sh" 'logcat -d -t 500 -v threadtime' > "$_stage/android-logcat.txt" 2>&1 || true
+            vd_timeout 6 sh "$VD/boot/ashell.sh" 'logcat -b crash -d -v threadtime' > "$_stage/android-crash.txt" 2>&1 || true
+            vd_timeout 8 sh "$VD/boot/ashell.sh" 'dumpsys media.audio_flinger' > "$_stage/android-audio.txt" 2>&1 || true
+            vd_timeout 8 sh "$VD/boot/ashell.sh" 'dumpsys meminfo' > "$_stage/android-meminfo.txt" 2>&1 || true
+            vd_timeout 6 sh "$VD/boot/ashell.sh" 'getprop' > "$_stage/android-getprop.txt" 2>&1 || true
+        elif type adb_sh >/dev/null 2>&1; then
+            # Old bundles without ashell.sh: call the function directly (no timeout).
+            adb_sh 'export PATH=/system/bin:/system/xbin; logcat -d -t 500 -v threadtime' > "$_stage/android-logcat.txt" 2>&1 || true
+            adb_sh 'export PATH=/system/bin:/system/xbin; logcat -b crash -d -v threadtime' > "$_stage/android-crash.txt" 2>&1 || true
+            adb_sh 'export PATH=/system/bin:/system/xbin; dumpsys media.audio_flinger' > "$_stage/android-audio.txt" 2>&1 || true
+            adb_sh 'export PATH=/system/bin:/system/xbin; dumpsys meminfo' > "$_stage/android-meminfo.txt" 2>&1 || true
+            adb_sh 'export PATH=/system/bin:/system/xbin; getprop' > "$_stage/android-getprop.txt" 2>&1 || true
+        fi
     fi
 
     if tar -czf "$_out.tmp" -C /tmp "$_name" 2>/dev/null && mv -f "$_out.tmp" "$_out" 2>/dev/null; then

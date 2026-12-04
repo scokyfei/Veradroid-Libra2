@@ -1442,5 +1442,176 @@ else
     fail "P2-1 behavioural: heap_fix did not write the NetlinkListener tag"
 fi
 
+# --- Kobo Libra 2 rev B (BD71828 PMIC + AW99703 frontlight) regressions ---
+
+# 1. Generic key-device discovery: gpio-keys + BD71828 pwrkey, never the touch
+#    panel, accelerometer, USB/BT keyboards or our own uinput device.
+check_input_keydevs() (
+    SYS=$T/input-sys
+    rm -rf "$SYS"
+    mk_input() { # $1=index $2=name $3=bustype $4=event-node $5=key-bitmap
+        d="$SYS/input$1"
+        mkdir -p "$d/id" "$d/capabilities" || exit 1
+        printf '%s\n' "$2" > "$d/name" || exit 1
+        printf '%s\n' "$3" > "$d/id/bustype" || exit 1
+        : > "$d/$4" || exit 1
+        printf '%s\n' "$5" > "$d/capabilities/key" || exit 1
+    }
+    mk_input 0 "Elan Touchscreen" 0018 event0 "400 0 0 0 0 0 0 0 0 0 0"
+    mk_input 1 "kx122-accel" 0018 event1 "0"
+    mk_input 2 "P15USB30216C" 0018 event2 "0"
+    mk_input 3 "gpio-keys" 0019 event3 "6 0 0 0 0 8000000 0"
+    mk_input 4 "bd71828-pwrkey" 0019 event4 "100000 0 0 0"
+    mk_input 5 "Bluetooth Keyboard" 0005 event5 "100000 0 0 0"
+    mk_input 6 "veradroid-keys" 0006 event6 "100000 0 0 0"
+    . "$TOP/host/kobo/boot/lib/input.sh" || exit 1
+    set -- $(INPUT_SYS="$SYS" input_keydevs /dev/input/event0)
+    [ "$#" -eq 2 ] && [ "$1" = /dev/input/event3 ] && [ "$2" = /dev/input/event4 ] || exit 1
+    # Capability-bit path for non-gpio-keys names (KEY_F1 59, PageUp/PageDown 193/194);
+    # a USB keyboard with KEY_POWER stays excluded even without the touch exclusion.
+    mk_input 7 "kobo-hall" 0019 event7 "8000000 0"
+    mk_input 8 "kobo-pager" 0019 event8 "6 0 0 0 0 0 0"
+    mk_input 9 "USB Keyboard" 0003 event9 "100000 0 0 0"
+    set -- $(INPUT_SYS="$SYS" input_keydevs /dev/input/event0)
+    [ "$#" -eq 4 ] && [ "$1" = /dev/input/event3 ] && [ "$2" = /dev/input/event4 ] \
+        && [ "$3" = /dev/input/event7 ] && [ "$4" = /dev/input/event8 ]
+)
+if check_input_keydevs; then
+    ok "rev B input_keydevs: gpio-keys + bd71828-pwrkey selected, touch/BT/virtual excluded, capability bits honoured"
+else
+    fail "rev B input_keydevs did not select exactly event3+event4 (or capability bits regressed)"
+fi
+
+# 2. Generic wake IRQ matching (BD71828 pwrkey counted, parent PMIC/RTC not) and
+#    RTC wakeup toggling across every rtcN in a mocked sysfs.
+check_wake_irq_and_rtc() (
+    IRQ=$T/wake-interrupts
+    cat > "$IRQ" <<'EOF'
+           CPU0       CPU1
+ 32:         10         20  gpio-keys  1  Power
+ 33:          5          6  gpio-keys  2  Hall
+ 34:          7          8  gpio-keys  3  PageUp
+ 35:          9         10  gpio-keys  4  PageDown
+ 36:         11         12  bd71828-pwrkey
+ 37:        100        200  bd71828
+ 38:         13         14  ricoh619
+ 39:          1          2  bd71828-rtc
+ 40:          3          4  BD71828-PWRKEY
+ 41:          2          3  gpio-keys  hall
+EOF
+    . "$TOP/host/kobo/boot/lib/sleep.sh" || exit 1
+    [ "$(WAKE_INTERRUPTS="$IRQ" kobo_wake_irq_sum)" = 47 ] || exit 1
+
+    RTC=$T/rtc-sys
+    rm -rf "$RTC"
+    for n in 0 1; do
+        mkdir -p "$RTC/rtc$n/device/power" || exit 1
+        printf '999\n' > "$RTC/rtc$n/wakealarm" || exit 1
+        printf 'old\n' > "$RTC/rtc$n/device/power/wakeup" || exit 1
+    done
+    RTC_SYS="$RTC" kobo_rtc_wakeup_set disabled || exit 1
+    for n in 0 1; do
+        [ "$(cat "$RTC/rtc$n/wakealarm")" = 0 ] || exit 1
+        [ "$(cat "$RTC/rtc$n/device/power/wakeup")" = disabled ] || exit 1
+    done
+    RTC_SYS="$RTC" kobo_rtc_wakeup_set enabled || exit 1
+    for n in 0 1; do
+        [ "$(cat "$RTC/rtc$n/device/power/wakeup")" = enabled ] || exit 1
+    done
+)
+if check_wake_irq_and_rtc; then
+    ok "rev B wake IRQ sum matches pwrkey/Power/Hall/page keys only; RTC wakeup toggles all rtcN nodes"
+else
+    fail "rev B wake IRQ classification or generic RTC wakeup handling regressed"
+fi
+
+# 3. Rev B HAL: AW99703 warmth node and bd71827_bat/bd71827_ac fallbacks.
+check_kobo_revb() (
+    C=$T/kobo-revb
+    rm -rf "$C"
+    mkdir -p "$C/backlight/mxc_msp430.0" "$C/leds/aw99703-bl_FL1" \
+             "$C/power_supply/bd71827_bat" "$C/power_supply/bd71827_ac" || exit 1
+    printf '40\n' > "$C/backlight/mxc_msp430.0/brightness" || exit 1
+    printf '10\n' > "$C/leds/aw99703-bl_FL1/color" || exit 1
+    printf '77\n' > "$C/power_supply/bd71827_bat/capacity" || exit 1
+    printf 'Battery\n' > "$C/power_supply/bd71827_bat/type" || exit 1
+    printf 'Charging\n' > "$C/power_supply/bd71827_bat/status" || exit 1
+    printf 'Mains\n' > "$C/power_supply/bd71827_ac/type" || exit 1
+    printf '1\n' > "$C/power_supply/bd71827_ac/online" || exit 1
+    KOBO_SYS_CLASS=$C
+    unset KOBO_PS_DIR KOBO_BL_COLOR KOBO_BL_BRIGHT
+    export KOBO_SYS_CLASS
+    . "$TOP/host/kobo/boot/lib/kobo.sh" || exit 1
+    [ "$KOBO_BL_COLOR" = "$C/leds/aw99703-bl_FL1/color" ] || exit 1
+    kobo_has_warmth || exit 1
+    [ "$(kobo_light_get)" = 40 ] || exit 1
+    [ "$(kobo_battery)" = 77 ] || exit 1
+    kobo_charge_status || exit 1
+    kobo_is_charging || exit 1
+    kobo_ext_power || exit 1
+    kobo_warmth_set 12 || exit 1
+    [ "$(cat "$KOBO_BL_COLOR")" = 5 ] || exit 1
+    [ "$(kobo_warmth_get)" = 12 ] || exit 1
+    kobo_warmth_set 24 || exit 1
+    [ "$(cat "$KOBO_BL_COLOR")" = 0 ] || exit 1
+    [ "$(kobo_warmth_get)" = 24 ] || exit 1
+    # No Mains/USB online: ext_power falls back to the generic Battery status.
+    printf '0\n' > "$C/power_supply/bd71827_ac/online" || exit 1
+    kobo_ext_power || exit 1
+    printf 'Discharging\n' > "$C/power_supply/bd71827_bat/status" || exit 1
+    if kobo_ext_power || kobo_is_charging; then exit 1; fi
+    exit 0
+)
+if check_kobo_revb; then
+    ok "rev B kobo.sh: AW99703 warmth round-trip + bd71827_bat/ac capacity/charging/ext-power"
+else
+    fail "rev B kobo.sh warmth or generic power_supply fallback regressed"
+fi
+
+# 4. diag_export must not run the adb_sh shell function through vd_timeout and
+#    must capture input/IRQ/sysfs hardware state.
+diag_body=$(awk '/^diag_export\(\)/{f=1} f{print} f&&/^}/{exit}' "$TOP/host/kobo/boot/lib/watchdog.sh")
+wd_ok=1
+printf '%s\n' "$diag_body" | grep -Eq 'vd_timeout[[:space:]]+[0-9]+[[:space:]]+sh[[:space:]]+"\$VD/boot/ashell\.sh"' || wd_ok=0
+printf '%s\n' "$diag_body" | grep -q 'input-devices.txt' || wd_ok=0
+printf '%s\n' "$diag_body" | grep -q 'interrupts.txt' || wd_ok=0
+printf '%s\n' "$diag_body" | grep -q 'sysfs-hw.txt' || wd_ok=0
+if printf '%s\n' "$diag_body" | grep -Eq 'vd_timeout[[:space:]]+[0-9]+[[:space:]]+adb_sh'; then wd_ok=0; fi
+if [ "$wd_ok" -eq 1 ]; then
+    ok "watchdog diag_export: ashell.sh via vd_timeout (no adb_sh function bug) + input/interrupts/sysfs dumps"
+else
+    fail "watchdog diag_export still wraps adb_sh with vd_timeout or misses hardware dumps"
+fi
+
+# 5. vinput static shape: 4-slot multi-keydev, per-slot state, OR-resync.
+V="$TOP/input/legacy/vinput.c"
+vin_ok=1
+for needle in \
+    '#define MAX_KEYDEVS 4' \
+    'struct keydev_slot {' \
+    'static struct keydev_slot keydevs[MAX_KEYDEVS];' \
+    'static int n_keydevs = 0;' \
+    'keydev_cancel_all' \
+    'keydev_cancel_slot' \
+    'keydev_resync_pk' \
+    'keydev_resync_slot' \
+    'keydev_open(struct keydev_slot *kd)' \
+    'keydev_read(struct keydev_slot *kd)' \
+    'struct pollfd pf[3 + MAX_KEYDEVS]' \
+    'poll(pf, 3 + n_keydevs, pto)' \
+    'keydevs[k].power_armed' \
+    'kd->hall_down' \
+    'keydevs[k].reopen_at' \
+    'pk_down[i].down |=' \
+    'keydev_add(argv[++i])' \
+    'for (int k = 0; k < n_keydevs; k++)'; do
+    grep -Fq "$needle" "$V" || vin_ok=0
+done
+if [ "$vin_ok" -eq 1 ]; then
+    ok "vinput multi-keydev: MAX_KEYDEVS slots, per-slot power/hall/reopen state, OR-resync and slot poll loop"
+else
+    fail "vinput multi-keydev structure/OR-resync missing"
+fi
+
 [ "$FAIL" -eq 0 ] || exit 1
 echo "ALL KOBO LIBRA 2 STATIC CHECKS PASSED"

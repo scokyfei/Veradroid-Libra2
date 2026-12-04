@@ -172,15 +172,25 @@ static long long gyro_since = 0;                          /* monotonic ms when g
 #define MSC_RAW_LANDSCAPE_RIGHT 0x19
 #define MSC_RAW_LANDSCAPE_LEFT  0x1a
 static int SWAP_XY = 0, FLIP_X = 0, FLIP_Y = 0;          /* raw touchscreen axis transform (e.g. Kobo Libra 2 Elan: --swap-xy) */
-static const char *KEYDEV = NULL, *SLEEP_FLAG = NULL;    /* optional hardware key device (Kobo gpio-keys) + sleep gate */
-static int keyfd = -1, KEY_SWAP = 0, KEY_SWAP_CLI = 0, KEY_MAP_PAGE = 0, KEY_MAP_CLI = 0;   /* KEY_MAP_PAGE: 0 = volume, 1 = page, 2 = dpad */
+#define MAX_KEYDEVS 4
+struct keydev_slot {
+    const char *path;
+    int fd;
+    int dropping;
+    int power_armed;
+    int hall_down;
+    long long reopen_at;
+};
+static struct keydev_slot keydevs[MAX_KEYDEVS];
+static int n_keydevs = 0;
+static const char *SLEEP_FLAG = NULL;    /* optional hardware key devices (Kobo gpio-keys / BD71828 pwrkey) + sleep gate */
+static int KEY_SWAP = 0, KEY_SWAP_CLI = 0, KEY_MAP_PAGE = 0, KEY_MAP_CLI = 0;   /* KEY_MAP_PAGE: 0 = volume, 1 = page, 2 = dpad */
 static char KEY_NEXT_LONG[32] = "clear", KEY_PREV_LONG[32] = "back";       /* physical page-key long-press actions */
 static int KEY_LONG_MS = 500;
 static const int page_key_codes[] = { 193, 194, KEY_PAGEUP, KEY_PAGEDOWN };
 struct pk_state { int down, is_next, out_key; long long deadline; char long_action[32]; };
 static struct pk_state pk_down[sizeof(page_key_codes) / sizeof(page_key_codes[0])];
-static int key_dropping, key_power_armed, key_hall_down, key_sleeping;
-static long long key_reopen_at;
+static int key_sleeping;
 static volatile sig_atomic_t quit = 0, want_release = 0, want_grab = 0;
 static int paused = 0;
 static int hw_slots = MAXSLOT;
@@ -2036,10 +2046,10 @@ static void handle_page_key(int code)
     send_page_key(code, is_next, page_output_key(is_next));
 }
 
-static void keydev_cancel(void)
+static void keydev_cancel_all(void)
 {
     memset(pk_down, 0, sizeof(pk_down));
-    key_power_armed = 0;
+    for (int k = 0; k < n_keydevs; k++) keydevs[k].power_armed = 0;
 }
 
 #define KEY_WORD_BITS (8 * sizeof(unsigned long))
@@ -2049,14 +2059,54 @@ static int key_is_down(const unsigned long *bits, unsigned int code)
     return (bits[code / KEY_WORD_BITS] >> (code % KEY_WORD_BITS)) & 1;
 }
 
+/* Rebuild the page-key state from every healthy key device. A power-only
+   device (bd71828-pwrkey) must never clobber page keys held on gpio-keys. */
+static void keydev_resync_pk(void)
+{
+    unsigned long bits[KEY_MAX / KEY_WORD_BITS + 1];
+    memset(pk_down, 0, sizeof(pk_down));
+    for (int k = 0; k < n_keydevs; k++) {
+        struct keydev_slot *kd = &keydevs[k];
+        if (kd->fd < 0 || kd->dropping) continue;
+        memset(bits, 0, sizeof(bits));
+        if (ioctl(kd->fd, EVIOCGKEY(sizeof(bits)), bits) < 0) continue;
+        for (unsigned int i = 0; i < sizeof(pk_down) / sizeof(pk_down[0]); i++)
+            pk_down[i].down |= key_is_down(bits, page_key_codes[i]);
+    }
+}
+
+static void keydev_cancel_slot(struct keydev_slot *kd)
+{
+    kd->power_armed = 0;
+    keydev_resync_pk();
+}
+
+static void keydev_resync_slot(struct keydev_slot *kd)
+{
+    unsigned long bits[KEY_MAX / KEY_WORD_BITS + 1];
+    kd->hall_down = 0;
+    kd->power_armed = 0;
+    if (kd->fd >= 0 && !kd->dropping) {
+        memset(bits, 0, sizeof(bits));
+        if (ioctl(kd->fd, EVIOCGKEY(sizeof(bits)), bits) >= 0)
+            kd->hall_down = key_is_down(bits, KEY_F1);
+    }
+    keydev_resync_pk();
+}
+
 static void keydev_resync(void)
 {
-    unsigned long bits[KEY_MAX / KEY_WORD_BITS + 1] = {0};
-    keydev_cancel();
-    if (keyfd < 0 || key_dropping || ioctl(keyfd, EVIOCGKEY(sizeof(bits)), bits) < 0) return;
-    for (unsigned int i = 0; i < sizeof(pk_down) / sizeof(pk_down[0]); i++)
-        pk_down[i].down = key_is_down(bits, page_key_codes[i]);
-    key_hall_down = key_is_down(bits, KEY_F1);
+    keydev_cancel_all();
+    for (int k = 0; k < n_keydevs; k++) {
+        struct keydev_slot *kd = &keydevs[k];
+        kd->hall_down = 0;
+        if (kd->fd < 0 || kd->dropping) continue;
+        unsigned long bits[KEY_MAX / KEY_WORD_BITS + 1];
+        memset(bits, 0, sizeof(bits));
+        if (ioctl(kd->fd, EVIOCGKEY(sizeof(bits)), bits) >= 0)
+            kd->hall_down = key_is_down(bits, KEY_F1);
+    }
+    keydev_resync_pk();
 }
 
 static void keydev_sleep_check(void)
@@ -2066,12 +2116,21 @@ static void keydev_sleep_check(void)
     key_sleeping = sleeping;
     /* EVIOCGKEY also discards queued EV_KEY events on Kobo. A plain sleep
        transition must leave real wake events queued for keydev_read. */
-    keydev_cancel();
+    keydev_cancel_all();
 }
 
 static void pk_check(void)
 {
-    if (paused || key_sleeping || key_dropping) return;
+    if (paused || key_sleeping) return;
+    /* While every open keydev is dropping events its cached state is untrustworthy;
+       keydev_cancel_slot() already rebuilt pk_down from the remaining healthy slots. */
+    int any_open = 0, any_healthy = 0;
+    for (int k = 0; k < n_keydevs; k++) {
+        if (keydevs[k].fd < 0) continue;
+        any_open = 1;
+        if (!keydevs[k].dropping) any_healthy = 1;
+    }
+    if (any_open && !any_healthy) return;
     long long now = now_ms();
     for (unsigned int i = 0; i < sizeof(pk_down) / sizeof(pk_down[0]); i++) {
         struct pk_state *key = &pk_down[i];
@@ -2118,32 +2177,32 @@ static void page_key_event(unsigned int code, int value)
     }
 }
 
-static void keydev_open(void)
+static void keydev_open(struct keydev_slot *kd)
 {
-    key_reopen_at = now_ms() + 1000;
-    keyfd = open(KEYDEV, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (keyfd < 0) return;
-    if (!paused && ioctl(keyfd, EVIOCGRAB, 1) < 0) perror("EVIOCGRAB keydev");
-    key_dropping = key_hall_down = 0;
-    keydev_resync();
+    kd->reopen_at = now_ms() + 1000;
+    kd->fd = open(kd->path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (kd->fd < 0) return;
+    if (!paused && ioctl(kd->fd, EVIOCGRAB, 1) < 0) perror("EVIOCGRAB keydev");
+    kd->dropping = kd->hall_down = kd->power_armed = 0;
+    keydev_resync_slot(kd);
 }
 
-static void keydev_read(void)
+static void keydev_read(struct keydev_slot *kd)
 {
     struct input_event ev;
     keydev_sleep_check();
     for (;;) {
-        ssize_t n = read(keyfd, &ev, sizeof(ev));
+        ssize_t n = read(kd->fd, &ev, sizeof(ev));
         if (n == (ssize_t)sizeof(ev)) {
             if (ev.type == EV_SYN && ev.code == SYN_DROPPED) {
-                key_dropping = 1;
-                keydev_cancel();
+                kd->dropping = 1;
+                keydev_cancel_slot(kd);
                 continue;
             }
-            if (key_dropping) {
+            if (kd->dropping) {
                 if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
-                    key_dropping = key_hall_down = 0;
-                    keydev_resync();
+                    kd->dropping = 0;
+                    keydev_resync_slot(kd);
                 }
                 continue;
             }
@@ -2165,15 +2224,15 @@ static void keydev_read(void)
             }
             if (ev.code == KEY_POWER) {
                 /* A snapshot of a held power key must never arm a sleep/wake toggle. */
-                if (ev.value == 1) key_power_armed = 1;
-                else if (ev.value == 0 && key_power_armed) {
-                    key_power_armed = 0;
+                if (ev.value == 1) kd->power_armed = 1;
+                else if (ev.value == 0 && kd->power_armed) {
+                    kd->power_armed = 0;
                     logf_("hw key: KEY_POWER release -> action power");
                     action("power", NULL);
                 }
             } else if (ev.code == KEY_F1) {
-                if ((ev.value == 0 || ev.value == 1) && ev.value != key_hall_down) {
-                    key_hall_down = ev.value;
+                if ((ev.value == 0 || ev.value == 1) && ev.value != kd->hall_down) {
+                    kd->hall_down = ev.value;
                     logf_("hw key: KEY_F1 (Hall cover %s)", ev.value ? "closed" : "opened");
                     action(ev.value ? "sleep" : "wake", NULL);
                 }
@@ -2184,12 +2243,23 @@ static void keydev_read(void)
         }
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && errno == EAGAIN) return;
-        logf_("keydev gone (%s), waiting to reopen", n < 0 ? strerror(errno) : "eof");
-        close(keyfd); keyfd = -1;
-        keydev_cancel();
-        key_reopen_at = now_ms() + 1000;
+        logf_("keydev %s gone (%s), waiting to reopen", kd->path, n < 0 ? strerror(errno) : "eof");
+        close(kd->fd); kd->fd = -1;
+        keydev_cancel_slot(kd);
+        kd->reopen_at = now_ms() + 1000;
         return;
     }
+}
+
+static void keydev_add(const char *path)
+{
+    if (!path || !path[0] || n_keydevs >= MAX_KEYDEVS) return;
+    for (int k = 0; k < n_keydevs; k++)
+        if (!strcmp(keydevs[k].path, path)) return;
+    keydevs[n_keydevs].path = path;
+    keydevs[n_keydevs].fd = -1;
+    keydevs[n_keydevs].reopen_at = 0;
+    n_keydevs++;
 }
 
 int main(int argc, char **argv)
@@ -2218,7 +2288,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--swap-xy")) SWAP_XY = 1;
         else if (!strcmp(argv[i], "--flip-x")) FLIP_X = 1;
         else if (!strcmp(argv[i], "--flip-y")) FLIP_Y = 1;
-        else if (!strcmp(argv[i], "--keydev") && i + 1 < argc) KEYDEV = argv[++i];
+        else if (!strcmp(argv[i], "--keydev") && i + 1 < argc) keydev_add(argv[++i]);
         else if (!strcmp(argv[i], "--key-swap")) { KEY_SWAP = KEY_SWAP_CLI = 1; }
         else if (!strcmp(argv[i], "--key-map") && i + 1 < argc) {
             const char *km = argv[++i];
@@ -2285,10 +2355,9 @@ int main(int argc, char **argv)
         if (tapfd < 0) fprintf(stderr, "tapdev %s: %s\n", TAPDEV, strerror(errno));
         else if (ioctl(tapfd, EVIOCGRAB, 1) < 0) perror("EVIOCGRAB tapdev");
     }
-    int have_keydev = KEYDEV && KEYDEV[0];
-    if (have_keydev) {
-        keydev_open();
-        if (keyfd < 0) fprintf(stderr, "keydev %s: %s\n", KEYDEV, strerror(errno));
+    for (int k = 0; k < n_keydevs; k++) {
+        keydev_open(&keydevs[k]);
+        if (keydevs[k].fd < 0) fprintf(stderr, "keydev %s: %s\n", keydevs[k].path, strerror(errno));
     }
     if (state_path) {
         state_fd = open(state_path, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
@@ -2316,21 +2385,35 @@ int main(int argc, char **argv)
     int nf = 0, dropping = 0;
     while (!quit) {
         keydev_sleep_check();
-        if (have_keydev && keyfd < 0 && !paused && now_ms() >= key_reopen_at) keydev_open();
+        if (!paused) {
+            for (int k = 0; k < n_keydevs; k++)
+                if (keydevs[k].fd < 0 && now_ms() >= keydevs[k].reopen_at) keydev_open(&keydevs[k]);
+        }
         if (want_release) {
             want_release = 0;
             boost_end();
             idle_cap_end();
             fl_timeout_wake();
             gyro_want = -1;
-            keydev_cancel();
-            if (!paused) { release_android(1, "released to the Kindle"); ioctl(tfd, EVIOCGRAB, 0); if (tapfd >= 0) ioctl(tapfd, EVIOCGRAB, 0); if (keyfd >= 0) ioctl(keyfd, EVIOCGRAB, 0); paused = 1; md = IDLE; nheld = 0; nf = 0; slots_reset(); memset(as_, 0, sizeof(as_)); st_btn = 0; logf_("released"); }
+            keydev_cancel_all();
+            if (!paused) {
+                release_android(1, "released to the Kindle");
+                ioctl(tfd, EVIOCGRAB, 0);
+                if (tapfd >= 0) ioctl(tapfd, EVIOCGRAB, 0);
+                for (int k = 0; k < n_keydevs; k++)
+                    if (keydevs[k].fd >= 0) ioctl(keydevs[k].fd, EVIOCGRAB, 0);
+                paused = 1; md = IDLE; nheld = 0; nf = 0; slots_reset(); memset(as_, 0, sizeof(as_)); st_btn = 0; logf_("released");
+            }
         }
         if (want_grab) {
             want_grab = 0;
             gyro_want = -1;
             if (paused) {
-                ioctl(tfd, EVIOCGRAB, 1); if (tapfd >= 0) ioctl(tapfd, EVIOCGRAB, 1); if (keyfd >= 0) ioctl(keyfd, EVIOCGRAB, 1); paused = 0; md = IDLE; nheld = 0; nf = 0; slots_reset(); memset(as_, 0, sizeof(as_)); st_btn = 0;
+                ioctl(tfd, EVIOCGRAB, 1);
+                if (tapfd >= 0) ioctl(tapfd, EVIOCGRAB, 1);
+                for (int k = 0; k < n_keydevs; k++)
+                    if (keydevs[k].fd >= 0) ioctl(keydevs[k].fd, EVIOCGRAB, 1);
+                paused = 0; md = IDLE; nheld = 0; nf = 0; slots_reset(); memset(as_, 0, sizeof(as_)); st_btn = 0;
                 keydev_resync();
                 struct input_absinfo ai;
                 if (src_proto == PROTO_B && ioctl(tfd, EVIOCGABS(ABS_MT_SLOT), &ai) == 0 && ai.value >= 0 && ai.value < hw_slots) hw_slot = cur_slot = ai.value;
@@ -2363,7 +2446,12 @@ int main(int argc, char **argv)
             }
         }
         gyro_check();
-        struct pollfd pf[4] = { { tfd, POLLIN, 0 }, { ifd, POLLIN, 0 }, { tapfd, POLLIN, 0 }, { keyfd, POLLIN, 0 } };
+        struct pollfd pf[3 + MAX_KEYDEVS] = { { tfd, POLLIN, 0 }, { ifd, POLLIN, 0 }, { tapfd, POLLIN, 0 } };
+        for (int k = 0; k < n_keydevs; k++) {
+            pf[3 + k].fd = keydevs[k].fd;
+            pf[3 + k].events = POLLIN;
+            pf[3 + k].revents = 0;
+        }
         /* Exact deadline poll timeout: eliminates 100 Hz wakeups during touch hold and removes jitter */
         int pto = -1;
         long long dl = -1;
@@ -2405,14 +2493,18 @@ int main(int argc, char **argv)
                 if (pto < 0 || left < pto) pto = (int)left;
             }
         }
-        if (have_keydev && keyfd < 0 && !paused) {
-            long long left = key_reopen_at - now_t;
+        for (int k = 0; k < n_keydevs; k++) {
+            if (keydevs[k].fd >= 0 || paused) continue;
+            long long left = keydevs[k].reopen_at - now_t;
             if (left < 1) left = 1;
             if (pto < 0 || left < pto) pto = (int)left;
         }
-        int pr = poll(pf, 4, pto);   /* a negative fd is skipped by poll */
-        if (pr > 0 && !want_release && keyfd >= 0 && (pf[3].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)))
-            keydev_read();
+        int pr = poll(pf, 3 + n_keydevs, pto);   /* a negative fd is skipped by poll */
+        if (pr > 0 && !want_release) {
+            for (int k = 0; k < n_keydevs; k++)
+                if (keydevs[k].fd >= 0 && (pf[3 + k].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)))
+                    keydev_read(&keydevs[k]);
+        }
         if (pr > 0 && ifd >= 0 && (pf[1].revents & POLLIN)) inject_cmd(ifd);
         if (pr >= 0 && !want_release) { keydev_sleep_check(); pk_check(); }
         if (pr > 0 && tapfd >= 0 && (pf[2].revents & (POLLIN | POLLERR | POLLHUP))) {
@@ -2532,7 +2624,8 @@ int main(int argc, char **argv)
     fl_timeout_wake();
     ioctl(tfd, EVIOCGRAB, 0);
     if (tapfd >= 0) ioctl(tapfd, EVIOCGRAB, 0);
-    if (keyfd >= 0) ioctl(keyfd, EVIOCGRAB, 0);
+    for (int k = 0; k < n_keydevs; k++)
+        if (keydevs[k].fd >= 0) ioctl(keydevs[k].fd, EVIOCGRAB, 0);
     ioctl(ufd, UI_DEV_DESTROY);
     if (kfd >= 0) ioctl(kfd, UI_DEV_DESTROY);
     if (state_fd >= 0) { ftruncate(state_fd, 0); close(state_fd); }

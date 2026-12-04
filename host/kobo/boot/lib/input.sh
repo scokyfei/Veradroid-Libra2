@@ -12,13 +12,70 @@ input_sysname() {
     done
 }
 
+# List physical key devices that veradroid-input should grab.
+# Selects gpio-keys by name and any non-USB/BT/virtual evdev with KEY_POWER,
+# KEY_F1, PageUp or PageDown. The touchscreen passed as $1 is always skipped.
+# Uses only POSIX/BusyBox awk string matching (no strtonum / bitwise and) so it
+# runs identically on macOS awk and Kobo BusyBox awk.
+input_keydevs() {
+    _ik_exclude=${1:-}
+    _ik_sys=${INPUT_SYS:-/sys/class/input}
+    for _ik_d in "$_ik_sys"/input*; do
+        [ -d "$_ik_d" ] || continue
+        _ik_ev=
+        for _ik_e in "$_ik_d"/event*; do
+            [ -e "$_ik_e" ] || continue
+            _ik_ev=${_ik_e##*/}
+            break
+        done
+        [ -n "$_ik_ev" ] || continue
+        _ik_name=$(cat "$_ik_d/name" 2>/dev/null) || continue
+        case "$_ik_name" in veradroid-*) continue ;; esac
+        [ "/dev/input/$_ik_ev" = "$_ik_exclude" ] && continue
+        # Never hijack external USB (0003), Bluetooth (0005) or uinput (0006) devices.
+        _ik_bus=$(cat "$_ik_d/id/bustype" 2>/dev/null)
+        case "$_ik_bus" in 0003|0005|0006) continue ;; esac
+        if [ "$_ik_name" = gpio-keys ]; then
+            printf '%s\n' "/dev/input/$_ik_ev"
+            continue
+        fi
+        [ -r "$_ik_d/capabilities/key" ] || continue
+        if awk '
+            {
+                for (i = 1; i <= NF; i++) w[++n] = $i
+            }
+            END {
+                if (n == 0) exit 1
+                if (n >= 4) {
+                    x = w[n - 3]; x = "00000000" x; x = substr(x, length(x) - 7)
+                    if (substr(x, 3, 1) ~ /[13579bdfBDF]/) exit 0
+                }
+                if (n >= 2) {
+                    x = w[n - 1]; x = "00000000" x; x = substr(x, length(x) - 7)
+                    if (substr(x, 2, 1) ~ /[89abcdefABCDEF]/) exit 0
+                }
+                if (n >= 7) {
+                    x = w[n - 6]; x = "00000000" x; x = substr(x, length(x) - 7)
+                    if (substr(x, 8, 1) ~ /[2367abefABEF]/) exit 0
+                    if (substr(x, 8, 1) ~ /[4567cdefCDEF]/) exit 0
+                }
+                exit 1
+            }
+        ' "$_ik_d/capabilities/key" 2>/dev/null; then
+            printf '%s\n' "/dev/input/$_ik_ev"
+        fi
+    done | awk '!seen[$0]++'
+}
+
 input_start() { input_touch_start || return 1; bt_start; return 0; }
 
 input_touch_start() {
     REAL=$(input_find 'Elan Touchscreen|elan|touch|cyttsp|goodix|fts_ts')
     [ -n "$REAL" ] || { t "input: no touch screen found"; return 1; }
-    HW_KEYS=$(input_find '"gpio-keys"')
-    t "input: real touch=$REAL hw_keys=${HW_KEYS:-none}"
+    HW_KEYS_LIST=$(input_keydevs "$REAL" | tr '\n' ' ')
+    HW_KEYS_LIST=${HW_KEYS_LIST% }
+    [ -n "$HW_KEYS_LIST" ] || HW_KEYS_LIST=$(input_find '"gpio-keys"')
+    t "input: real touch=$REAL hw_keys=${HW_KEYS_LIST:-none}"
 
     [ -x "$VD/bin/veradroid-input" ] || {
         t "input: veradroid-input missing, raw passthrough $REAL"
@@ -40,7 +97,10 @@ input_touch_start() {
     [ "${TOUCH_SWAP_XY:-1}" = 1 ] && extra="$extra --swap-xy"
     [ "${TOUCH_FLIP_X:-0}" = 1 ] && extra="$extra --flip-x"
     [ "${TOUCH_FLIP_Y:-0}" = 1 ] && extra="$extra --flip-y"
-    [ -n "$HW_KEYS" ] && extra="$extra --keydev $HW_KEYS --key-map ${PAGE_KEYS_MAP:-volume}"
+    if [ -n "$HW_KEYS_LIST" ]; then
+        for kd in $HW_KEYS_LIST; do extra="$extra --keydev $kd"; done
+        extra="$extra --key-map ${PAGE_KEYS_MAP:-volume}"
+    fi
     [ "${PAGE_KEYS_SWAP:-0}" = 1 ] && extra="$extra --key-swap"
 
     "$VD/bin/veradroid-input" "$REAL" "$W/input.log" "$VD/boot/action.sh" \
@@ -81,7 +141,7 @@ input_touch_start() {
     done
     chmod 666 "$KFB_TOUCH" "$KFB_KEYS_VIRT" 2>/dev/null || true
     export KFB_TOUCH KFB_KEYS_VIRT
-    t "input: touch $REAL -> $KFB_TOUCH, keys ${HW_KEYS:-none} -> $KFB_KEYS_VIRT"
+    t "input: touch $REAL -> $KFB_TOUCH, keys ${HW_KEYS_LIST:-none} -> $KFB_KEYS_VIRT"
 }
 
 input_release() { bt_release; alive "$W/input.pid" && kill -USR1 "$(cat "$W/input.pid")" 2>/dev/null || true; }

@@ -97,17 +97,34 @@ screensaver_show() {
 
 kobo_rtc_wakeup_set() { # $1 = enabled|disabled
     want=$1
+    _rtc_sys=${RTC_SYS:-/sys/class/rtc}
     if [ "$want" = disabled ]; then
-        [ -w /sys/class/rtc/rtc0/wakealarm ] && echo 0 > /sys/class/rtc/rtc0/wakealarm 2>/dev/null || true
+        for _wa in "$_rtc_sys"/rtc*/wakealarm; do
+            [ -w "$_wa" ] && echo 0 > "$_wa" 2>/dev/null || true
+        done
     fi
-    for f in /sys/devices/platform/soc/2100000.aips-bus/21a8000.i2c/i2c-2/2-0032/rtc_ricoh619/power/wakeup \
-             /sys/devices/platform/soc/2000000.aips-bus/20cc000.snvs/20cc000.snvs:snvs-rtc-lp/power/wakeup; do
-        [ -w "$f" ] && echo "$want" > "$f" 2>/dev/null || true
+    # One generic pass covers snvs-rtc-lp, rtc_ricoh619 and bd71828/bd71827-rtc.
+    _rtc_covered=0
+    for _wf in "$_rtc_sys"/rtc*/device/power/wakeup; do
+        [ -e "$_wf" ] || continue
+        _rtc_covered=1
+        [ -w "$_wf" ] && echo "$want" > "$_wf" 2>/dev/null || true
     done
+    # Legacy platform paths only when the generic class walk found no wakeup node.
+    if [ "$_rtc_covered" = 0 ]; then
+        for _wf in /sys/devices/platform/soc/2100000.aips-bus/21a8000.i2c/i2c-2/2-0032/rtc_ricoh619/power/wakeup \
+                   /sys/devices/platform/soc/2000000.aips-bus/20cc000.snvs/20cc000.snvs:snvs-rtc-lp/power/wakeup; do
+            [ -w "$_wf" ] && echo "$want" > "$_wf" 2>/dev/null || true
+        done
+    fi
 }
 
 kobo_wake_irq_sum() {
-    awk '$NF == "Power" || $NF == "Hall" || $NF == "PageUp" || $NF == "PageDown" { s += $2 } END { print s + 0 }' /proc/interrupts 2>/dev/null
+    awk '
+        $NF == "Power" || $NF == "Hall" || $NF == "PageUp" || $NF == "PageDown" { s += $2; next }
+        tolower($NF) ~ /(pwr|power)[-_]?(key|btn|button)|^hall$/ { s += $2 }
+        END { print s + 0 }
+    ' "${WAKE_INTERRUPTS:-/proc/interrupts}" 2>/dev/null
 }
 
 sleep_timeout_get() {
@@ -239,6 +256,7 @@ kobo_deep_suspend() {
         while [ $i -lt 8 ]; do
             sleep_ext_power && break
             i=$((i + 1))
+            input_before=$(stat -c %Y "$W/lastinput" 2>/dev/null || echo 0)
             if echo mem > /sys/power/state 2>"$W/suspend.err"; then
                 mem_ok=1
                 break
@@ -257,12 +275,14 @@ kobo_deep_suspend() {
             break
         fi
 
-        # Give GPIO/PMIC IRQ accounting a brief moment to settle, then check if Power or Hall woke us.
-        usleep 150000
+        # Give evdev/PMIC IRQ accounting a moment to settle, then check whether the
+        # power key/Hall sensor (or veradroid-input's lastinput stamp) woke us.
+        usleep 200000
         irq_after=$(kobo_wake_irq_sum)
-        if [ "${irq_after:-0}" != "${irq_before:-0}" ]; then
+        input_after=$(stat -c %Y "$W/lastinput" 2>/dev/null || echo 0)
+        if [ "${irq_after:-0}" != "${irq_before:-0}" ] || [ "${input_after:-0}" -gt "${input_before:-0}" ]; then
             rc=0
-            t "sleep: real user wakeup from mem suspend (tries=$i irq $irq_before->$irq_after)"
+            t "sleep: real user wakeup from mem suspend (tries=$i irq $irq_before->$irq_after input $input_before->$input_after)"
             break
         fi
 
@@ -270,6 +290,24 @@ kobo_deep_suspend() {
         if sleep_ext_power; then
             rc=1
             t "sleep: mem suspend ended on charger connect, staying in charging screensaver"
+            break
+        fi
+
+        # One last 1 s look before declaring a spurious wakeup: on BD71828 the power key
+        # may only reach us through evdev -> veradroid-input -> $W/power.fifo (fd 4), while
+        # its IRQ line name is filtered out above. Never re-suspend before checking both.
+        sleep_wait_1s
+        _fifo_wake=$?
+        irq_after=$(kobo_wake_irq_sum)
+        input_after=$(stat -c %Y "$W/lastinput" 2>/dev/null || echo 0)
+        if [ "$_fifo_wake" -eq 2 ]; then
+            rc=0
+            t "sleep: real user wakeup from mem suspend (tries=$i fifo)"
+            break
+        fi
+        if [ "${irq_after:-0}" != "${irq_before:-0}" ] || [ "${input_after:-0}" -gt "${input_before:-0}" ]; then
+            rc=0
+            t "sleep: real user wakeup from mem suspend (tries=$i irq $irq_before->$irq_after input $input_before->$input_after)"
             break
         fi
 
@@ -286,13 +324,6 @@ kobo_deep_suspend() {
             t "sleep: spurious wakeup burst limit reached, falling back to screensaver"
             rc=1
             break
-        fi
-        sleep_wait_1s
-        if [ $? -eq 2 ]; then
-            kobo_rtc_wakeup_set enabled
-            [ -w /sys/power/state-extended ] && echo 0 > /sys/power/state-extended 2>/dev/null || true
-            t "sleep: user wakeup pressed during re-suspend wait"
-            return 2
         fi
     done
 
