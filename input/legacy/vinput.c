@@ -178,7 +178,6 @@ struct keydev_slot {
     int fd;
     int dropping;
     int power_armed;
-    int hall_down;
     long long reopen_at;
 };
 static struct keydev_slot keydevs[MAX_KEYDEVS];
@@ -2052,6 +2051,19 @@ static void keydev_cancel_all(void)
     for (int k = 0; k < n_keydevs; k++) keydevs[k].power_armed = 0;
 }
 
+/* Kobo Libra 2 (both revisions): the Hall sleepcover reports as KEY_F1,
+   KEY_H or SW_LID, depending on the board/driver. Both edges are real sleep
+   actions: stamp lastinput even on open so sleep.sh can tell a real user
+   wakeup from a spurious suspend. */
+static void hall_cover_event(const char *kind, int closed)
+{
+    if (closed != 0 && closed != 1) return;
+    input_state(state_active);
+    touch_stamps();
+    logf_("hw key: %s (Hall cover %s) -> action %s", kind, closed ? "closed" : "opened", closed ? "sleep" : "wake");
+    action(closed ? "sleep" : "wake", NULL);
+}
+
 #define KEY_WORD_BITS (8 * sizeof(unsigned long))
 
 static int key_is_down(const unsigned long *bits, unsigned int code)
@@ -2083,29 +2095,13 @@ static void keydev_cancel_slot(struct keydev_slot *kd)
 
 static void keydev_resync_slot(struct keydev_slot *kd)
 {
-    unsigned long bits[KEY_MAX / KEY_WORD_BITS + 1];
-    kd->hall_down = 0;
     kd->power_armed = 0;
-    if (kd->fd >= 0 && !kd->dropping) {
-        memset(bits, 0, sizeof(bits));
-        if (ioctl(kd->fd, EVIOCGKEY(sizeof(bits)), bits) >= 0)
-            kd->hall_down = key_is_down(bits, KEY_F1);
-    }
     keydev_resync_pk();
 }
 
 static void keydev_resync(void)
 {
     keydev_cancel_all();
-    for (int k = 0; k < n_keydevs; k++) {
-        struct keydev_slot *kd = &keydevs[k];
-        kd->hall_down = 0;
-        if (kd->fd < 0 || kd->dropping) continue;
-        unsigned long bits[KEY_MAX / KEY_WORD_BITS + 1];
-        memset(bits, 0, sizeof(bits));
-        if (ioctl(kd->fd, EVIOCGKEY(sizeof(bits)), bits) >= 0)
-            kd->hall_down = key_is_down(bits, KEY_F1);
-    }
     keydev_resync_pk();
 }
 
@@ -2183,7 +2179,7 @@ static void keydev_open(struct keydev_slot *kd)
     kd->fd = open(kd->path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (kd->fd < 0) return;
     if (!paused && ioctl(kd->fd, EVIOCGRAB, 1) < 0) perror("EVIOCGRAB keydev");
-    kd->dropping = kd->hall_down = kd->power_armed = 0;
+    kd->dropping = kd->power_armed = 0;
     keydev_resync_slot(kd);
 }
 
@@ -2216,10 +2212,14 @@ static void keydev_read(struct keydev_slot *kd)
                 if (deg >= 0) gyro_report(deg, ev.value);
                 continue;
             }
+            if (ev.type == EV_SW && ev.code == SW_LID) {
+                hall_cover_event("SW_LID", ev.value);
+                continue;
+            }
             if (ev.type != EV_KEY) continue;
             if (ev.value == 1) {
                 input_state(state_active);
-                if (key_sleeping || ev.code == KEY_POWER || ev.code == KEY_F1)
+                if (key_sleeping || ev.code == KEY_POWER)
                     touch_stamps();
             }
             if (ev.code == KEY_POWER) {
@@ -2230,12 +2230,8 @@ static void keydev_read(struct keydev_slot *kd)
                     logf_("hw key: KEY_POWER release -> action power");
                     action("power", NULL);
                 }
-            } else if (ev.code == KEY_F1) {
-                if ((ev.value == 0 || ev.value == 1) && ev.value != kd->hall_down) {
-                    kd->hall_down = ev.value;
-                    logf_("hw key: KEY_F1 (Hall cover %s)", ev.value ? "closed" : "opened");
-                    action(ev.value ? "sleep" : "wake", NULL);
-                }
+            } else if (ev.code == KEY_F1 || ev.code == KEY_H) {
+                hall_cover_event(ev.code == KEY_F1 ? "KEY_F1" : "KEY_H", ev.value);
             } else {
                 page_key_event(ev.code, ev.value);
             }

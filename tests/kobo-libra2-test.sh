@@ -1449,17 +1449,20 @@ fi
 check_input_keydevs() (
     SYS=$T/input-sys
     rm -rf "$SYS"
-    mk_input() { # $1=index $2=name $3=bustype $4=event-node $5=key-bitmap
+    mk_input() { # $1=index $2=name $3=bustype $4=event-node $5=key-bitmap [$6=sw-bitmap]
         d="$SYS/input$1"
         mkdir -p "$d/id" "$d/capabilities" || exit 1
         printf '%s\n' "$2" > "$d/name" || exit 1
         printf '%s\n' "$3" > "$d/id/bustype" || exit 1
         : > "$d/$4" || exit 1
         printf '%s\n' "$5" > "$d/capabilities/key" || exit 1
+        if [ -n "${6:-}" ]; then
+            printf '%s\n' "$6" > "$d/capabilities/sw" || exit 1
+        fi
     }
     mk_input 0 "Elan Touchscreen" 0018 event0 "400 0 0 0 0 0 0 0 0 0 0"
     mk_input 1 "kx122-accel" 0018 event1 "0"
-    mk_input 2 "P15USB30216C" 0018 event2 "0"
+    mk_input 2 "P15USB30216C" 0018 event2 "0" "22"
     mk_input 3 "gpio-keys" 0019 event3 "6 0 0 0 0 8000000 0"
     mk_input 4 "bd71828-pwrkey" 0019 event4 "100000 0 0 0"
     mk_input 5 "Bluetooth Keyboard" 0005 event5 "100000 0 0 0"
@@ -1467,19 +1470,22 @@ check_input_keydevs() (
     . "$TOP/host/kobo/boot/lib/input.sh" || exit 1
     set -- $(INPUT_SYS="$SYS" input_keydevs /dev/input/event0)
     [ "$#" -eq 2 ] && [ "$1" = /dev/input/event3 ] && [ "$2" = /dev/input/event4 ] || exit 1
-    # Capability-bit path for non-gpio-keys names (KEY_F1 59, PageUp/PageDown 193/194);
-    # a USB keyboard with KEY_POWER stays excluded even without the touch exclusion.
-    mk_input 7 "kobo-hall" 0019 event7 "8000000 0"
-    mk_input 8 "kobo-pager" 0019 event8 "6 0 0 0 0 0 0"
-    mk_input 9 "USB Keyboard" 0003 event9 "100000 0 0 0"
+    # Capability-bit path for non-gpio-keys names: KEY_H (35) and KEY_F1 (59),
+    # PageUp/PageDown (193/194) and SW_LID (0). A USB keyboard stays excluded,
+    # and P15USB30216C's sw=22 must not match SW_LID (bit 0 is clear).
+    mk_input 7 "hall-keyh" 0019 event7 "8 0" "0"
+    mk_input 8 "hall-lid" 0019 event8 "0" "1"
+    mk_input 9 "kobo-caps" 0019 event9 "6 0 0 0 0 8000000 0" "0"
+    mk_input 10 "USB Keyboard" 0003 event10 "100000 0 0 0" "0"
     set -- $(INPUT_SYS="$SYS" input_keydevs /dev/input/event0)
-    [ "$#" -eq 4 ] && [ "$1" = /dev/input/event3 ] && [ "$2" = /dev/input/event4 ] \
-        && [ "$3" = /dev/input/event7 ] && [ "$4" = /dev/input/event8 ]
+    [ "$#" -eq 5 ] && [ "$1" = /dev/input/event3 ] && [ "$2" = /dev/input/event4 ] \
+        && [ "$3" = /dev/input/event7 ] && [ "$4" = /dev/input/event8 ] \
+        && [ "$5" = /dev/input/event9 ]
 )
 if check_input_keydevs; then
-    ok "rev B input_keydevs: gpio-keys + bd71828-pwrkey selected, touch/BT/virtual excluded, capability bits honoured"
+    ok "rev B input_keydevs: gpio-keys + bd71828-pwrkey + KEY_H/SW_LID selected, touch/USB/BT/virtual excluded, capability bits honoured"
 else
-    fail "rev B input_keydevs did not select exactly event3+event4 (or capability bits regressed)"
+    fail "rev B input_keydevs did not select KEY_H/SW_LID and pwrkey while excluding touch/USB/BT/virtual (or bit tests regressed)"
 fi
 
 # 2. Generic wake IRQ matching (BD71828 pwrkey counted, parent PMIC/RTC not) and
@@ -1498,9 +1504,10 @@ check_wake_irq_and_rtc() (
  39:          1          2  bd71828-rtc
  40:          3          4  BD71828-PWRKEY
  41:          2          3  gpio-keys  hall
+ 42:          6          7  gpio-keys  hall_sensor
 EOF
     . "$TOP/host/kobo/boot/lib/sleep.sh" || exit 1
-    [ "$(WAKE_INTERRUPTS="$IRQ" kobo_wake_irq_sum)" = 47 ] || exit 1
+    [ "$(WAKE_INTERRUPTS="$IRQ" kobo_wake_irq_sum)" = 53 ] || exit 1
 
     RTC=$T/rtc-sys
     rm -rf "$RTC"
@@ -1520,7 +1527,7 @@ EOF
     done
 )
 if check_wake_irq_and_rtc; then
-    ok "rev B wake IRQ sum matches pwrkey/Power/Hall/page keys only; RTC wakeup toggles all rtcN nodes"
+    ok "rev B wake IRQ sum matches pwrkey/Power/Hall/hall_sensor/page keys only; RTC wakeup toggles all rtcN nodes"
 else
     fail "rev B wake IRQ classification or generic RTC wakeup handling regressed"
 fi
@@ -1583,7 +1590,8 @@ else
     fail "watchdog diag_export still wraps adb_sh with vd_timeout or misses hardware dumps"
 fi
 
-# 5. vinput static shape: 4-slot multi-keydev, per-slot state, OR-resync.
+# 5. vinput static shape: 4-slot multi-keydev, per-slot state, OR-resync,
+#    and Hall cover handling for KEY_F1 / KEY_H / SW_LID without hall_down gating.
 V="$TOP/input/legacy/vinput.c"
 vin_ok=1
 for needle in \
@@ -1600,17 +1608,27 @@ for needle in \
     'struct pollfd pf[3 + MAX_KEYDEVS]' \
     'poll(pf, 3 + n_keydevs, pto)' \
     'keydevs[k].power_armed' \
-    'kd->hall_down' \
     'keydevs[k].reopen_at' \
     'pk_down[i].down |=' \
     'keydev_add(argv[++i])' \
-    'for (int k = 0; k < n_keydevs; k++)'; do
+    'for (int k = 0; k < n_keydevs; k++)' \
+    'static void hall_cover_event(const char *kind, int closed)' \
+    'ev.type == EV_SW && ev.code == SW_LID' \
+    'hall_cover_event("SW_LID", ev.value)' \
+    'ev.code == KEY_F1 || ev.code == KEY_H' \
+    'hall_cover_event(ev.code == KEY_F1 ? "KEY_F1" : "KEY_H", ev.value)' \
+    'action(closed ? "sleep" : "wake", NULL)'; do
     grep -Fq "$needle" "$V" || vin_ok=0
 done
+hall_body=$(awk '/^static void hall_cover_event\(const char \*kind, int closed\)/{f=1} f{print} f&&/^}/{exit}' "$V")
+printf '%s\n' "$hall_body" | grep -Fq 'input_state(state_active);' || vin_ok=0
+printf '%s\n' "$hall_body" | grep -Fq 'touch_stamps();' || vin_ok=0
+printf '%s\n' "$hall_body" | grep -Fq 'action(closed ? "sleep" : "wake", NULL);' || vin_ok=0
+if grep -Fq 'hall_down' "$V" || grep -Fq 'ev.value != kd->' "$V"; then vin_ok=0; fi
 if [ "$vin_ok" -eq 1 ]; then
-    ok "vinput multi-keydev: MAX_KEYDEVS slots, per-slot power/hall/reopen state, OR-resync and slot poll loop"
+    ok "vinput multi-keydev: MAX_KEYDEVS slots, per-slot power_armed/reopen state, KEY_F1/KEY_H/SW_LID Hall cover, no hall_down gating, OR-resync and slot poll loop"
 else
-    fail "vinput multi-keydev structure/OR-resync missing"
+    fail "vinput multi-keydev structure, Hall cover handling or hall_down gating removal missing"
 fi
 
 [ "$FAIL" -eq 0 ] || exit 1

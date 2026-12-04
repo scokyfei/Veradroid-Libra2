@@ -122,7 +122,7 @@ kobo_rtc_wakeup_set() { # $1 = enabled|disabled
 kobo_wake_irq_sum() {
     awk '
         $NF == "Power" || $NF == "Hall" || $NF == "PageUp" || $NF == "PageDown" { s += $2; next }
-        tolower($NF) ~ /(pwr|power)[-_]?(key|btn|button)|^hall$/ { s += $2 }
+        tolower($NF) ~ /(pwr|power)[-_]?(key|btn|button)|hall|lid/ { s += $2 }
         END { print s + 0 }
     ' "${WAKE_INTERRUPTS:-/proc/interrupts}" 2>/dev/null
 }

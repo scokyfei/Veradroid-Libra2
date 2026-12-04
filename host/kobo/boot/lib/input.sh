@@ -14,7 +14,8 @@ input_sysname() {
 
 # List physical key devices that veradroid-input should grab.
 # Selects gpio-keys by name and any non-USB/BT/virtual evdev with KEY_POWER,
-# KEY_F1, PageUp or PageDown. The touchscreen passed as $1 is always skipped.
+# KEY_F1, KEY_H, PageUp or PageDown, or SW_LID. The touchscreen passed as $1
+# is always skipped.
 # Uses only POSIX/BusyBox awk string matching (no strtonum / bitwise and) so it
 # runs identically on macOS awk and Kobo BusyBox awk.
 input_keydevs() {
@@ -39,8 +40,7 @@ input_keydevs() {
             printf '%s\n' "/dev/input/$_ik_ev"
             continue
         fi
-        [ -r "$_ik_d/capabilities/key" ] || continue
-        if awk '
+        if [ -r "$_ik_d/capabilities/key" ] && awk '
             {
                 for (i = 1; i <= NF; i++) w[++n] = $i
             }
@@ -53,6 +53,7 @@ input_keydevs() {
                 if (n >= 2) {
                     x = w[n - 1]; x = "00000000" x; x = substr(x, length(x) - 7)
                     if (substr(x, 2, 1) ~ /[89abcdefABCDEF]/) exit 0
+                    if (substr(x, 8, 1) ~ /[89abcdefABCDEF]/) exit 0
                 }
                 if (n >= 7) {
                     x = w[n - 6]; x = "00000000" x; x = substr(x, length(x) - 7)
@@ -62,6 +63,20 @@ input_keydevs() {
                 exit 1
             }
         ' "$_ik_d/capabilities/key" 2>/dev/null; then
+            printf '%s\n' "/dev/input/$_ik_ev"
+            continue
+        fi
+        if [ -r "$_ik_d/capabilities/sw" ] && awk '
+            {
+                for (i = 1; i <= NF; i++) w[++n] = $i
+            }
+            END {
+                if (n == 0) exit 1
+                x = w[n]; x = "00000000" x; x = substr(x, length(x) - 7)
+                if (substr(x, 8, 1) ~ /[13579bdfBDF]/) exit 0
+                exit 1
+            }
+        ' "$_ik_d/capabilities/sw" 2>/dev/null; then
             printf '%s\n' "/dev/input/$_ik_ev"
         fi
     done | awk '!seen[$0]++'
