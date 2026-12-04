@@ -1,25 +1,63 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Uninstall Veradroid-Libra2 (Android) from Kobo Libra 2 (N418).
+# Uninstall the VeraDroid instance that owns this script from Kobo Libra 2
+# (N418): release Veradroid-Libra2 or side-by-side Dev veradroid-libra2-dev.
 #
 # Entry points:
 #   NickelMenu: uninstall.sh --nm   (two taps inside 60 s via $CONFIRM_FILE)
 #   KOReader:   uninstall.sh --yes  (native ConfirmBox runs before this script)
 #   SSH:        uninstall.sh --yes
 #
-# Only Veradroid-Libra2-owned paths are removed. Kobo books, /mnt/onboard/fonts,
-# the Kobo system partition, KOReader itself and other NickelMenu entries stay.
+# Only paths owned by this instance are removed. Kobo books, /mnt/onboard/fonts,
+# the Kobo system partition, KOReader itself, other NickelMenu entries and the
+# other VeraDroid instance stay.
 #
 # Environment overrides ($VD/$W/$NM_FILE/... ) exist so the behaviour can be
 # tested hermetically on a desktop; on the device the defaults apply.
 
 PATH=/usr/bin:/bin:/usr/sbin:/sbin:$PATH; export PATH
 
-VD=${VD:-/mnt/onboard/.adds/Veradroid-Libra2}
+# Resolve the install directory from this script's own location when VD is not
+# explicitly set. NickelMenu and KOReader both invoke uninstall.sh by absolute
+# path, so $0/.. is the instance that owns this script.
+# VD must be exported before the /tmp self-stage below: the staged copy has a
+# different $0 and must inherit this exact resolved instance.
+if [ -z "${VD:-}" ]; then
+    VD=$(CDPATH= cd -- "$(dirname -- "$0")/.." 2>/dev/null && pwd)
+    export VD
+fi
+
+# Normalize a trailing slash before choosing instance-specific defaults.
+case "$VD" in
+    */) VD=${VD%/} ;;
+esac
+export VD
+
+# Dev and release instances live side-by-side on one Kobo. Scope every default
+# path and marker to this instance so uninstalling Dev never removes release
+# entries or release README-INSTALL.txt (and vice versa).
+case "$VD" in
+    */veradroid-libra2-dev)
+        IS_DEV=1
+        APP_LABEL="VeraDroid Dev (Android)"
+        MENU_LABEL="VeraDroid Dev 卸载"
+        ENTRY_MARKER="veradroid-libra2-dev"
+        NM_FILE=${NM_FILE:-/mnt/onboard/.adds/nm/veradroid_libra2_dev}
+        KO_PLUGIN_DIR=${KO_PLUGIN_DIR:-/mnt/onboard/.adds/koreader/plugins/veradroid_libra2_dev.koplugin}
+        README_FILE=${README_FILE:-}
+        ;;
+    *)
+        IS_DEV=0
+        APP_LABEL="Veradroid-Libra2 (Android)"
+        MENU_LABEL="Veradroid-Libra2 卸载"
+        ENTRY_MARKER="Veradroid-Libra2"
+        NM_FILE=${NM_FILE:-/mnt/onboard/.adds/nm/Veradroid-Libra2}
+        KO_PLUGIN_DIR=${KO_PLUGIN_DIR:-/mnt/onboard/.adds/koreader/plugins/Veradroid-Libra2.koplugin}
+        README_FILE=${README_FILE:-/mnt/onboard/README-INSTALL.txt}
+        ;;
+esac
+
 W=${W:-/tmp/veradroid}
-NM_FILE=${NM_FILE:-/mnt/onboard/.adds/nm/Veradroid-Libra2}
-KO_PLUGIN_DIR=${KO_PLUGIN_DIR:-/mnt/onboard/.adds/koreader/plugins/Veradroid-Libra2.koplugin}
-README_FILE=${README_FILE:-/mnt/onboard/README-INSTALL.txt}
 CONFIRM_FILE=${CONFIRM_FILE:-/tmp/veradroid-uninstall.confirm}
 MOUNTS_FILE=${MOUNTS_FILE:-/proc/mounts}
 UNINSTALL_NO_STAGE=${UNINSTALL_NO_STAGE:-0}
@@ -73,10 +111,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-case "$VD" in
-    */) VD=${VD%/} ;;
-esac
-
 # ------------------------------------------------------------------ guardrails
 
 case "$W" in
@@ -95,7 +129,7 @@ if [ -L "$VD" ]; then
 fi
 if [ -d "$VD" ]; then
     if [ ! -f "$VD/boot/veradroid.sh" ] && [ ! -f "$VD/VERSION" ] && [ ! -f "$VD/veradroid-sys.img" ]; then
-        echo "卸载中止：$VD 不像 Veradroid-Libra2 安装目录，未删除任何文件。" >&2
+        echo "卸载中止：$VD 不像 $APP_LABEL 安装目录，未删除任何文件。" >&2
         exit 1
     fi
 fi
@@ -116,10 +150,10 @@ if [ "$YES" != 1 ]; then
             echo "卸载失败：无法写入确认文件 $CONFIRM_FILE。" >&2
             exit 1
         }
-        cat <<'EOF'
-确认卸载 Veradroid-Libra2 (Android)？
-将删除 Android 系统镜像、应用及启动入口（保留 Kobo 书籍与自定义字体）。
-请在 60 秒内再次点击「Veradroid-Libra2 卸载」确认删除。
+        cat <<EOF
+确认卸载 $APP_LABEL？
+将删除该实例的 Android 系统镜像、应用及启动入口（保留 Kobo 书籍与自定义字体）。
+请在 60 秒内再次点击「$MENU_LABEL」确认删除。
 EOF
         exit 0
     fi
@@ -199,17 +233,18 @@ if [ -d "$VD" ]; then
     }
 fi
 
-if [ -f "$NM_FILE" ] && [ ! -L "$NM_FILE" ] && grep -q 'Veradroid-Libra2' "$NM_FILE" 2>/dev/null; then
+if [ -f "$NM_FILE" ] && [ ! -L "$NM_FILE" ] && grep -Fq -- "$ENTRY_MARKER" "$NM_FILE" 2>/dev/null; then
     rm -f "$NM_FILE"
 fi
 
 if [ -d "$KO_PLUGIN_DIR" ] && [ ! -L "$KO_PLUGIN_DIR" ] &&
-    { grep -q 'Veradroid-Libra2' "$KO_PLUGIN_DIR/main.lua" 2>/dev/null ||
-      grep -q 'Veradroid-Libra2' "$KO_PLUGIN_DIR/_meta.lua" 2>/dev/null; }; then
+    { grep -Fq -- "$ENTRY_MARKER" "$KO_PLUGIN_DIR/main.lua" 2>/dev/null ||
+      grep -Fq -- "$ENTRY_MARKER" "$KO_PLUGIN_DIR/_meta.lua" 2>/dev/null; }; then
     rm -rf "$KO_PLUGIN_DIR" "$KO_PLUGIN_DIR.old" "$KO_PLUGIN_DIR.new"
 fi
 
-if [ -f "$README_FILE" ] && [ ! -L "$README_FILE" ] && grep -q 'Veradroid-Libra2' "$README_FILE" 2>/dev/null; then
+if [ -n "$README_FILE" ] && [ -f "$README_FILE" ] && [ ! -L "$README_FILE" ] &&
+    grep -Fq -- "$ENTRY_MARKER" "$README_FILE" 2>/dev/null; then
     rm -f "$README_FILE"
 fi
 
@@ -218,9 +253,14 @@ release_lock
 rm -rf "$W" 2>/dev/null || true
 sync
 
+cat <<EOF
+$APP_LABEL 已卸载。
+已删除该实例的 Android 系统目录与启动入口（Kobo 书籍与字体不受影响）。
+EOF
+if [ "$IS_DEV" = 1 ]; then
+    echo "正式版 Veradroid-Libra2 的启动入口与 README-INSTALL.txt 未受影响。"
+fi
 cat <<'EOF'
-Veradroid-Libra2 (Android) 已卸载。
-已删除 Android 系统目录与启动入口（Kobo 书籍与字体不受影响）。
 请重启 Kobo 以刷新菜单并彻底释放内核模块。
 EOF
 exit 0

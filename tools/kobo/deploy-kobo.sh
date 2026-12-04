@@ -35,7 +35,7 @@ cp "$TOP/tools/kobo/weread-speed-profile.sh" "$STAGE/boot/weread-speed-profile.s
 cp -a "$TOP/host/kobo/models" "$STAGE/"
 cp -a "$TOP/host/kobo/koplugin" "$STAGE/"
 cp -a "$TOP/host/kobo/nm" "$STAGE/"
-chmod 755 "$STAGE/boot/veradroid.sh" "$STAGE/boot/stop.sh" "$STAGE/boot/action.sh" "$STAGE/boot/ashell.sh" "$STAGE/boot/init-sysimg.sh" "$STAGE/boot/resize.sh" "$STAGE/boot/weread-speed-profile.sh"
+chmod 755 "$STAGE/boot/veradroid.sh" "$STAGE/boot/stop.sh" "$STAGE/boot/action.sh" "$STAGE/boot/ashell.sh" "$STAGE/boot/init-sysimg.sh" "$STAGE/boot/resize.sh" "$STAGE/boot/weread-speed-profile.sh" "$STAGE/boot/uninstall.sh"
 
 echo "[2/4] Staging compiled Kobo ARMv7 binaries ..."
 for b in veradroid-epd veradroid-input pivot_init vdlmk vdloopdio vdmkswap vdnocap vdwifiscan e2fsck mke2fs; do

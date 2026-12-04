@@ -1692,6 +1692,26 @@ else
     fail "uninstall menu entries missing or legacy offline-update menu items still present"
 fi
 
+# 7b. Dev instance exposes its own scoped uninstall entry (never the release one).
+check_dev_uninstall_menus() (
+    N=$TOP/host/kobo/nm/veradroid_libra2_dev
+    P=$TOP/host/kobo/koplugin/veradroid_libra2_dev.koplugin/main.lua
+    if grep -q '检查更新\|localupdate.sh' "$N"; then exit 1; fi
+    grep -Fq 'menu_item:main:VeraDroid Dev 卸载:cmd_output:9000:/bin/sh /mnt/onboard/.adds/veradroid-libra2-dev/boot/uninstall.sh --nm' "$N" || exit 1
+    grep -Fq 'local ConfirmBox = require("ui/widget/confirmbox")' "$P" || exit 1
+    grep -Fq 'local UNINSTALL = VD .. "/boot/uninstall.sh"' "$P" || exit 1
+    grep -Fq 'confirmUninstall' "$P" || exit 1
+    grep -Fq 'io.popen("/bin/sh " .. UNINSTALL .. " --yes 2>&1")' "$P" || exit 1
+    grep -Fq 'text = _("卸载 VeraDroid Dev (Android)")' "$P" || exit 1
+    grep -Fq '正式版 Veradroid-Libra2' "$P" || exit 1
+    exit 0
+)
+if check_dev_uninstall_menus; then
+    ok "Dev NickelMenu + KOReader uninstall entries present and scoped to the Dev instance"
+else
+    fail "Dev uninstall menu entries missing, malformed or not scoped to the Dev instance"
+fi
+
 # 8. uninstall.sh behavioural tests (hermetic, UNINSTALL_NO_STAGE=1, temp dirs).
 check_uninstall_two_tap() (
     set +e
@@ -1746,6 +1766,87 @@ if check_uninstall_two_tap; then
     ok "uninstall.sh --nm: first tap only arms the 60 s token; second tap deletes owned paths and preserves books/fonts/other entries"
 else
     fail "uninstall.sh --nm two-tap flow or scoped deletion failed"
+fi
+
+# 8b. Dev-scoped uninstall: fake dev instance side-by-side with a fake release.
+# Uninstalling Dev must delete only Dev paths and leave every release entry and
+# README-INSTALL.txt untouched.
+check_uninstall_dev_scoped() (
+    set +e
+    R=$T/uninstall-dev
+    DEV=$R/.adds/veradroid-libra2-dev
+    REL=$R/.adds/Veradroid-Libra2
+
+    seed_dev_release() {
+        rm -rf "$R"
+        mkdir -p "$DEV/boot" "$REL/boot" "$R/nm" \
+                 "$R/ko/veradroid_libra2_dev.koplugin" "$R/ko/veradroid_libra2_dev.koplugin.old" \
+                 "$R/ko/Veradroid-Libra2.koplugin" "$R/ko/Veradroid-Libra2.koplugin.old" \
+                 "$R/books" "$R/fonts"
+        printf '#!/bin/sh\n' > "$DEV/boot/veradroid.sh"
+        printf '#!/bin/sh\nexit 0\n' > "$DEV/boot/stop.sh"
+        printf '#!/bin/sh\n' > "$REL/boot/veradroid.sh"
+        printf '#!/bin/sh\nexit 0\n' > "$REL/boot/stop.sh"
+        printf 'menu_item:main:VeraDroid Dev (Android):cmd_spawn:/bin/sh /mnt/onboard/.adds/veradroid-libra2-dev/boot/veradroid.sh home\n' \
+            > "$R/nm/veradroid_libra2_dev"
+        printf 'menu_item:main:Veradroid-Libra2 (Android):cmd_spawn:/bin/sh /mnt/onboard/.adds/Veradroid-Libra2/boot/veradroid.sh home\n' \
+            > "$R/nm/Veradroid-Libra2"
+        printf 'menu_item:main:Other:cmd_spawn:/bin/true\n' > "$R/nm/Other"
+        printf 'local VD = "/mnt/onboard/.adds/veradroid-libra2-dev"\n' \
+            > "$R/ko/veradroid_libra2_dev.koplugin/main.lua"
+        printf 'name = "veradroid_libra2_dev"\n' > "$R/ko/veradroid_libra2_dev.koplugin/_meta.lua"
+        printf 'dev plugin old\n' > "$R/ko/veradroid_libra2_dev.koplugin.old/main.lua"
+        printf 'local VD = "/mnt/onboard/.adds/Veradroid-Libra2"\n' \
+            > "$R/ko/Veradroid-Libra2.koplugin/main.lua"
+        printf 'name = "Veradroid-Libra2"\n' > "$R/ko/Veradroid-Libra2.koplugin/_meta.lua"
+        printf 'release plugin old\n' > "$R/ko/Veradroid-Libra2.koplugin.old/main.lua"
+        printf 'README installed by Veradroid-Libra2 release.\n' > "$R/README-INSTALL.txt"
+        printf 'book\n' > "$R/books/book.epub"
+        printf 'font\n' > "$R/fonts/custom.ttf"
+        : > "$R/mounts"
+    }
+
+    assert_dev_only_removed() {
+        [ "$1" -eq 0 ] || exit 1
+        [ ! -e "$DEV" ] || exit 1
+        [ ! -e "$R/nm/veradroid_libra2_dev" ] || exit 1
+        [ ! -e "$R/ko/veradroid_libra2_dev.koplugin" ] || exit 1
+        [ ! -e "$R/ko/veradroid_libra2_dev.koplugin.old" ] || exit 1
+        [ -f "$R/nm/Veradroid-Libra2" ] || exit 1
+        [ -f "$R/ko/Veradroid-Libra2.koplugin/main.lua" ] || exit 1
+        [ -f "$R/ko/Veradroid-Libra2.koplugin.old/main.lua" ] || exit 1
+        [ -f "$R/README-INSTALL.txt" ] || exit 1
+        grep -Fq 'Veradroid-Libra2 release' "$R/README-INSTALL.txt" || exit 1
+        [ -f "$R/nm/Other" ] || exit 1
+        [ -f "$R/books/book.epub" ] || exit 1
+        [ -f "$R/fonts/custom.ttf" ] || exit 1
+        grep -Fq 'VeraDroid Dev (Android) 已卸载' "$2" || exit 1
+        grep -Fq '正式版 Veradroid-Libra2' "$2" || exit 1
+    }
+
+    # Explicit VD with a trailing slash: normalization must still select Dev.
+    seed_dev_release
+    UNINSTALL_NO_STAGE=1 VD=$DEV/ W=$R/w NM_FILE=$R/nm/veradroid_libra2_dev \
+        KO_PLUGIN_DIR=$R/ko/veradroid_libra2_dev.koplugin README_FILE= \
+        CONFIRM_FILE=$R/confirm MOUNTS_FILE=$R/mounts \
+        sh "$TOP/host/kobo/boot/uninstall.sh" --yes > "$R/out1" 2>&1
+    assert_dev_only_removed $? "$R/out1"
+
+    # Without VD, uninstall.sh must resolve the Dev instance from its own $0.
+    seed_dev_release
+    cp "$TOP/host/kobo/boot/uninstall.sh" "$DEV/boot/uninstall.sh"
+    UNINSTALL_NO_STAGE=1 W=$R/w NM_FILE=$R/nm/veradroid_libra2_dev \
+        KO_PLUGIN_DIR=$R/ko/veradroid_libra2_dev.koplugin README_FILE= \
+        CONFIRM_FILE=$R/confirm MOUNTS_FILE=$R/mounts \
+        sh "$DEV/boot/uninstall.sh" --yes > "$R/out2" 2>&1
+    assert_dev_only_removed $? "$R/out2"
+
+    exit 0
+)
+if check_uninstall_dev_scoped; then
+    ok "uninstall.sh Dev instance: deletes only veradroid-libra2-dev paths, leaves release NM/KOReader/README-INSTALL.txt untouched (trailing slash and \$0 resolution)"
+else
+    fail "uninstall.sh Dev uninstall leaked into release paths or failed to resolve the Dev instance"
 fi
 
 check_uninstall_mount_barrier() (

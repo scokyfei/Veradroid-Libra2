@@ -4,6 +4,7 @@ local Device = require("device")
 if not Device:isKobo() then return { disabled = true } end
 
 local InfoMessage = require("ui/widget/infomessage")
+local ConfirmBox = require("ui/widget/confirmbox")
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local _ = require("gettext")
@@ -16,6 +17,7 @@ local VeraDroidLibra2Dev = WidgetContainer:extend {
 local VD = "/mnt/onboard/.adds/veradroid-libra2-dev"
 local BOOT = VD .. "/boot/veradroid.sh"
 local STOP = VD .. "/boot/stop.sh"
+local UNINSTALL = VD .. "/boot/uninstall.sh"
 
 local function isRunning()
     local rc = os.execute("/bin/sh " .. BOOT .. " status >/dev/null 2>&1")
@@ -63,6 +65,12 @@ function VeraDroidLibra2Dev:addToMainMenu(menu_items)
                 end,
             },
             {
+                text = _("卸载 VeraDroid Dev (Android)"),
+                callback = function()
+                    self:confirmUninstall()
+                end,
+            },
+            {
                 text = _("查看运行状态"),
                 callback = function()
                     local st = isRunning() and "运行中" or "未运行"
@@ -91,6 +99,30 @@ function VeraDroidLibra2Dev:startVeraDroid()
     })
     pcall(function() UIManager:forceRePaint() end)
     os.execute("setsid /bin/sh " .. BOOT .. " home </dev/null >/dev/null 2>&1 &")
+end
+
+function VeraDroidLibra2Dev:confirmUninstall()
+    if not fileExists(UNINSTALL) then
+        UIManager:show(InfoMessage:new {
+            text = "未找到卸载脚本：\n" .. UNINSTALL,
+        })
+        return
+    end
+    UIManager:show(ConfirmBox:new {
+        text = _("确定卸载 VeraDroid Dev (Android)？\n\n仅删除开发版 Android 系统镜像、应用与开发版启动入口（NickelMenu / KOReader 插件）。Kobo 书籍、/mnt/onboard/fonts 自定义字体、KOReader 本身以及正式版 Veradroid-Libra2 均不受影响。"),
+        ok_text = _("确认删除"),
+        cancel_text = _("取消"),
+        ok_callback = function()
+            local p = io.popen("/bin/sh " .. UNINSTALL .. " --yes 2>&1")
+            local out = p and p:read("*a") or ""
+            if p then p:close() end
+            out = out:gsub("^%s+", ""):gsub("%s+$", "")
+            if out == "" then out = "卸载脚本没有输出。" end
+            UIManager:show(InfoMessage:new {
+                text = out,
+            })
+        end,
+    })
 end
 
 return VeraDroidLibra2Dev
