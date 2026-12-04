@@ -904,9 +904,21 @@ b3_need "$TOP/host/kobo/boot/lib/cmd.sh" 'sleep\|sleepnow' 'cmd.sh sleep/sleepno
 b3_need "$J/VeraDialog.java" 'Gravity\.TOP' 'VeraDialog top gravity lost'
 b3_file "$J/ConnGate.java"
 b3_need "$J/Transfer.java" 'ConnGate' 'Transfer does not use ConnGate'
-b3_file "$J/MiniLogic.java"
-b3_file "$J/MiniStatusService.java"
+# MiniStatus ("角落小状态") is gone: no floating badge can come back from a stale mini_on=true pref.
+for mf in "$J/BlocksSettings.java" "$J/HomeActivity.java" "$TOP/android/packages/VeraHome/AndroidManifest.xml"; do
+    if grep -qE '角落小状态|MiniStatusService|MiniLogic' "$mf"; then
+        fail "Batch 3: MiniStatus residue in ${mf#$TOP/}"
+    fi
+done
+if grep -rqE 'MiniStatusService|MiniLogic|角落小状态' "$J" "$TOP/android/packages/VeraHome/AndroidManifest.xml"; then
+    fail "Batch 3: MiniStatus still referenced anywhere in VeraHome"
+fi
+[ ! -e "$J/MiniStatusService.java" ] || fail "Batch 3: MiniStatusService.java still present"
+[ ! -e "$J/MiniLogic.java" ] || fail "Batch 3: MiniLogic.java still present"
+[ ! -e "$TOP/tests/mini-status-test.sh" ] || fail "Batch 3: removed MiniStatus test still present"
 b3_file "$J/SaverDelete.java"
+b3_need "$J/StatusBarService.java" 'setSuppressed\(String owner, boolean' 'StatusBarService.setSuppressed(owner) lost'
+b3_need "$J/StatusBarService.java" 'setSuppressed\(boolean' 'StatusBarService.setSuppressed(boolean) lost'
 b3_need "$J/StatusBarService.java" 'policy_control' 'StatusBarService immersive policy sync lost'
 b3_need "$J/StatusBarService.java" 'TYPE_STATUS_BAR' 'StatusBarService status-bar reserve lost'
 b3_need "$J/SaverDelete.java" 'deletable' 'SaverDelete.deletable lost'
@@ -1508,6 +1520,12 @@ check_wake_irq_and_rtc() (
 EOF
     . "$TOP/host/kobo/boot/lib/sleep.sh" || exit 1
     [ "$(WAKE_INTERRUPTS="$IRQ" kobo_wake_irq_sum)" = 53 ] || exit 1
+    [ "$(WAKE_INTERRUPTS="$IRQ" kobo_wake_irq_sum 1)" = 53 ] || exit 1
+    # HALL_COVER=0: Hall / hall / hall_sensor (5+2+6) are excluded from the wake accounting.
+    [ "$(WAKE_INTERRUPTS="$IRQ" kobo_wake_irq_sum 0)" = 40 ] || exit 1
+    printf ' 50: 9 0 gpio-keys Hall\n 51: 4 0 gpio-keys lid\n 52: 6 0 gpio-keys Power\n' > "$IRQ.hall"
+    [ "$(WAKE_INTERRUPTS="$IRQ.hall" kobo_wake_irq_sum 1)" = 19 ] || exit 1
+    [ "$(WAKE_INTERRUPTS="$IRQ.hall" kobo_wake_irq_sum 0)" = 6 ] || exit 1
 
     RTC=$T/rtc-sys
     rm -rf "$RTC"
@@ -1527,9 +1545,9 @@ EOF
     done
 )
 if check_wake_irq_and_rtc; then
-    ok "rev B wake IRQ sum matches pwrkey/Power/Hall/hall_sensor/page keys only; RTC wakeup toggles all rtcN nodes"
+    ok "rev B wake IRQ sum matches pwrkey/Power/Hall/hall_sensor/page keys only (HALL_COVER=0 excludes Hall/lid); RTC wakeup toggles all rtcN nodes"
 else
-    fail "rev B wake IRQ classification or generic RTC wakeup handling regressed"
+    fail "rev B wake IRQ classification (HALL_COVER gating) or generic RTC wakeup handling regressed"
 fi
 
 # 3. Rev B HAL: AW99703 warmth node and bd71827_bat/bd71827_ac fallbacks.
@@ -1624,11 +1642,328 @@ hall_body=$(awk '/^static void hall_cover_event\(const char \*kind, int closed\)
 printf '%s\n' "$hall_body" | grep -Fq 'input_state(state_active);' || vin_ok=0
 printf '%s\n' "$hall_body" | grep -Fq 'touch_stamps();' || vin_ok=0
 printf '%s\n' "$hall_body" | grep -Fq 'action(closed ? "sleep" : "wake", NULL);' || vin_ok=0
+# HALL_COVER=0 must not stamp lastinput through the shared press path: the KEY_F1/KEY_H
+# branch has to sit before input_state()/touch_stamps() inside keydev_read().
+keydev_body=$(awk '/^static void keydev_read\(struct keydev_slot \*kd\)/{f=1} f{print} f&&/^}/{exit}' "$V")
+printf '%s\n' "$keydev_body" | awk '/ev.code == KEY_F1 \|\| ev.code == KEY_H/{h=NR} /touch_stamps\(\);/{t=NR} END{exit !(h && t && h<t)}' || vin_ok=0
 if grep -Fq 'hall_down' "$V" || grep -Fq 'ev.value != kd->' "$V"; then vin_ok=0; fi
 if [ "$vin_ok" -eq 1 ]; then
-    ok "vinput multi-keydev: MAX_KEYDEVS slots, per-slot power_armed/reopen state, KEY_F1/KEY_H/SW_LID Hall cover, no hall_down gating, OR-resync and slot poll loop"
+    ok "vinput multi-keydev: MAX_KEYDEVS slots, per-slot power_armed/reopen state, KEY_F1/KEY_H/SW_LID Hall cover handled before press stamps, no hall_down gating, OR-resync and slot poll loop"
 else
-    fail "vinput multi-keydev structure, Hall cover handling or hall_down gating removal missing"
+    fail "vinput multi-keydev structure, Hall cover ordering before press stamps, or hall_down gating removal missing"
+fi
+
+# 5b. Magnetic SleepCover (HALL_COVER): settings plumbing, vinput gating, deep-suspend
+#     wake node + IRQ accounting, and the stop.sh restore for Nickel.
+check_hall_cover() (
+    set +eu
+    ST=$TOP/host/kobo/boot/lib/settings.sh
+    SL=$TOP/host/kobo/boot/lib/sleep.sh
+    SOP=$TOP/host/kobo/boot/stop.sh
+    V=$TOP/input/legacy/vinput.c
+    . "$ST" || exit 1
+    settings_defaults
+    [ "${HALL_COVER:-}" = 1 ] || exit 1
+    settings_parse_line HALL_COVER=0 || exit 1
+    settings_parse_line HALL_COVER=1 || exit 1
+    if settings_parse_line HALL_COVER=2 || settings_parse_line HALL_COVER= || settings_parse_line HALL_COVER=on; then exit 1; fi
+    for fn in settings_read settings_publish settings_apply; do
+        body=$(sed -n "/^$fn()/,/^}/p" "$ST")
+        printf '%s\n' "$body" | grep -q 'HALL_COVER' || exit 1
+    done
+    app=$(awk '/^settings_apply\(\)/{f=1} f{print} f&&/^}/{exit}' "$ST")
+    printf '%s\n' "$app" | grep -q 'kobo_hall_wakeup_sync' || exit 1
+    gw=$(awk '/^gestures_write\(\)/{f=1} f{print} f&&/^}/{exit}' "$ST")
+    printf '%s\n' "$gw" | grep -qF 'echo "HALL_COVER=${HALL_COVER:-1}"' || exit 1
+
+    D=$T/hall-cover
+    rm -rf "$D"; mkdir -p "$D/w" "$D/x/ctl" "$D/sys" || exit 1
+    W=$D/w; X=$D/x; SYS=$D/sys
+    printf 'HALL_COVER=0\n' > "$SYS/settings.conf" || exit 1
+    HALL_COVER=1
+    settings_read "$SYS/settings.conf" || exit 1
+    [ "$HALL_COVER" = 0 ] || exit 1
+    # gestures.tmp -> gestures carries HALL_COVER for vinput/sleep.
+    HALL_COVER=0
+    rot_deg() { echo 0; }
+    gestures_write || exit 1
+    grep -qx 'HALL_COVER=0' "$W/gestures" || exit 1
+    # settings_publish exposes HALL_COVER to VeraHome.
+    rm -rf "$D/pub"; mkdir -p "$D/pub/x" "$D/pub/w" || exit 1
+    X=$D/pub/x; W=$D/pub/w
+    HALL_COVER=0
+    settings_publish || exit 1
+    grep -qx 'HALL_COVER=0' "$X/settings" || exit 1
+
+    # settings_apply persists HALL_COVER and updates the hardware wake node even without sleep.sh loaded.
+    rm -rf "$D/apply"; mkdir -p "$D/apply/w" "$D/apply/x/ctl" "$D/apply/sys" || exit 1
+    W=$D/apply/w; X=$D/apply/x; SYS=$D/apply/sys
+    HALL_WAKE_NODE=$D/apply/hall; printf '1\n' > "$HALL_WAKE_NODE" || exit 1
+    settings_conf_set() { printf '%s=%s\n' "$1" "$2" >> "$SYS/settings.conf"; }
+    settings_load() { settings_read "$SYS/settings.conf"; }; settings_publish() { :; }
+    epd_send() { :; }; epd_send_scroll() { :; }
+    skia_opt_sync() { :; }; gestures_write() { :; }; rotate_apply() { :; }; status_write() { :; }
+    t() { :; }; dns_apply() { :; }
+    unset -f kobo_hall_wakeup_sync 2>/dev/null || true
+    printf 'HALL_COVER=0\n' > "$X/ctl/settings.new" || exit 1
+    settings_apply 2>/dev/null || exit 1
+    [ "$HALL_COVER" = 0 ] || exit 1
+    grep -qx 'HALL_COVER=0' "$SYS/settings.conf" || exit 1
+    [ "$(cat "$HALL_WAKE_NODE")" = 0 ] || exit 1
+
+    # sleep_setting_get reads settings.conf raw (no _ST_CACHED); kobo_hall_wakeup_set writes the node.
+    . "$SL" || exit 1
+    rm -rf "$D/sleep"; mkdir -p "$D/sleep/sys" "$D/sleep/w" || exit 1
+    SYS=$D/sleep/sys; W=$D/sleep/w
+    printf 'HALL_COVER=0\n' > "$SYS/settings.conf"
+    [ "$(sleep_setting_get HALL_COVER 1)" = 0 ] || exit 1
+    printf 'SLEEP_TIMEOUT=300\n' > "$SYS/settings.conf"
+    [ "$(sleep_setting_get HALL_COVER 1)" = 1 ] || exit 1
+    [ "$(sleep_setting_get SLEEP_TIMEOUT 600)" = 300 ] || exit 1
+    rm -f "$SYS/settings.conf"
+    [ "$(sleep_setting_get HALL_COVER 1)" = 1 ] || exit 1
+    HALL_WAKE_NODE=$D/sleep/hall; printf '1\n' > "$HALL_WAKE_NODE"
+    kobo_hall_wakeup_set 0 || exit 1
+    [ "$(cat "$HALL_WAKE_NODE")" = 0 ] || exit 1
+    printf 'HALL_COVER=0\n' > "$SYS/settings.conf"
+    kobo_hall_wakeup_sync || exit 1
+    [ "$(cat "$HALL_WAKE_NODE")" = 0 ] || exit 1
+    HALL_WAKE_NODE=$D/sleep/missing/hall
+    kobo_hall_wakeup_set 0 || exit 1   # unwritable node must be a silent no-op
+
+    # kobo_deep_suspend reads the toggle, programs the node before mem, and passes it to every IRQ sum.
+    ds=$(awk '/^kobo_deep_suspend\(\)/{f=1} f{print} f&&/^}/{exit}' "$SL")
+    printf '%s\n' "$ds" | grep -Fq 'hall_on=$(sleep_setting_get HALL_COVER 1)' || exit 1
+    printf '%s\n' "$ds" | grep -Fq 'kobo_hall_wakeup_set "$hall_on"' || exit 1
+    [ "$(printf '%s\n' "$ds" | grep -c 'kobo_wake_irq_sum "$hall_on"')" -eq 3 ] || exit 1
+    if printf '%s\n' "$ds" | grep -Fq 'kobo_wake_irq_sum)'; then exit 1; fi
+    printf '%s\n' "$ds" | awk '/kobo_hall_wakeup_set "\$hall_on"/{h=NR} /echo mem > \/sys\/power\/state/{m=NR} END{exit !(h && m && h<m)}' || exit 1
+    # A local HALL_COVER other than 0 must normalize to 1 (backward compatible, cover wakeups on).
+    printf '%s\n' "$ds" | grep -Fq 'case "$hall_on" in 0) ;; *) hall_on=1 ;; esac' || exit 1
+
+    # stop.sh restores the node to 1 on every exit path (before the --stale exit and Nickel start).
+    grep -Fq '[ -w /sys/devices/platform/gpio-keys/Hall.deepslp_wake_en ] && echo 1 > /sys/devices/platform/gpio-keys/Hall.deepslp_wake_en 2>/dev/null || true' "$SOP" || exit 1
+    awk '/Hall\.deepslp_wake_en/{h=NR} /if \[ -n "\$STALE" \]/{s=NR} /^[[:space:]]*framework_start/{f=NR} END{exit !(h && s && f && h<s && h<f)}' "$SOP" || exit 1
+
+    # vinput: default, gconf reset/parse/log, and the gate right after the range check,
+    # before any sleep/wake action (the existing hall invariants stay in check 5).
+    grep -Fq 'static int HALL_COVER = 1;' "$V" || exit 1
+    gc=$(awk '/^static void gconf_load\(void\)/{f=1} f{print} f&&/^}/{exit}' "$V")
+    printf '%s\n' "$gc" | grep -Fq 'HALL_COVER = 1;' || exit 1
+    printf '%s\n' "$gc" | grep -Fq 'strcmp(line, "HALL_COVER")' || exit 1
+    printf '%s\n' "$gc" | grep -Fq 'hall_cover=%d' || exit 1
+    hb=$(awk '/^static void hall_cover_event\(const char \*kind, int closed\)/{f=1} f{print} f&&/^}/{exit}' "$V")
+    printf '%s\n' "$hb" | awk '/if \(closed != 0 && closed != 1\) return;/{c=NR} /gconf_load\(\);/{g=NR} /if \(!HALL_COVER\)/{h=NR} /input_state\(state_active\);/{i=NR} /action\(closed \? "sleep" : "wake", NULL\);/{a=NR} END{exit !(c && g && h && i && a && c<g && g<h && h<i && i<a)}' || exit 1
+    printf '%s\n' "$hb" | grep -Fq 'ignored (HALL_COVER=0)' || exit 1
+    exit 0
+)
+if check_hall_cover; then
+    ok "HALL_COVER: default 1 / strict 0|1, read+publish+apply+gestures, settings_apply node sync, sleep.sh raw getter + wake node, kobo_wake_irq_sum 0 excludes Hall/lid, vinput gate precedes sleep/wake, stop.sh restores =1"
+else
+    fail "HALL_COVER settings/plumbing/vinput/sleep/stop plumbing regressed"
+fi
+
+# 5c. Power button mapping (POWER_SHORT / POWER_LONG / POWER_LONG_MS): settings plumbing,
+#     vinput long-press timer with wake safety, action.sh dispatch + recent_wake guard, UI wiring.
+check_power_buttons() (
+    set +eu
+    ST=$TOP/host/kobo/boot/lib/settings.sh
+    SL=$TOP/host/kobo/boot/lib/sleep.sh
+    AC=$TOP/host/kobo/boot/action.sh
+    BS=$J/BlocksSettings.java
+    HA=$J/HomeActivity.java
+    V=$TOP/input/legacy/vinput.c
+    . "$ST" || exit 1
+    settings_defaults
+    [ "$POWER_SHORT" = power ] || exit 1
+    [ "$POWER_LONG" = none ] || exit 1
+    [ "$POWER_LONG_MS" = 1500 ] || exit 1
+    for v in power frontlight clear home panel none; do settings_parse_line "POWER_SHORT=$v" || exit 1; done
+    if settings_parse_line POWER_SHORT=poweroff || settings_parse_line POWER_SHORT=; then exit 1; fi
+    for v in none poweroff reboot kindle sleep frontlight clear screenshot; do settings_parse_line "POWER_LONG=$v" || exit 1; done
+    if settings_parse_line POWER_LONG=lock || settings_parse_line POWER_LONG=; then exit 1; fi
+    settings_parse_line POWER_LONG_MS=400 || exit 1
+    settings_parse_line POWER_LONG_MS=5000 || exit 1
+    if settings_parse_line POWER_LONG_MS= || settings_parse_line POWER_LONG_MS=1x || settings_parse_line POWER_LONG_MS=-1; then exit 1; fi
+    for fn in settings_read settings_publish settings_apply; do
+        body=$(sed -n "/^$fn()/,/^}/p" "$ST")
+        for k in POWER_SHORT POWER_LONG POWER_LONG_MS; do
+            printf '%s\n' "$body" | grep -q "$k" || exit 1
+        done
+    done
+    gw=$(awk '/^gestures_write\(\)/{f=1} f{print} f&&/^}/{exit}' "$ST")
+    printf '%s\n' "$gw" | grep -qF 'echo "POWER_SHORT=${POWER_SHORT:-power}"' || exit 1
+    printf '%s\n' "$gw" | grep -qF 'echo "POWER_LONG=${POWER_LONG:-none}"' || exit 1
+    printf '%s\n' "$gw" | grep -qF 'echo "POWER_LONG_MS=${POWER_LONG_MS:-1500}"' || exit 1
+
+    D=$T/power-settings
+    rm -rf "$D"; mkdir -p "$D/w" "$D/x/ctl" "$D/sys" || exit 1
+    W=$D/w; X=$D/x; SYS=$D/sys
+    rot_deg() { echo 0; }
+    POWER_SHORT=frontlight; POWER_LONG=reboot; POWER_LONG_MS=900
+    gestures_write || exit 1
+    grep -qx 'POWER_SHORT=frontlight' "$W/gestures" || exit 1
+    grep -qx 'POWER_LONG=reboot' "$W/gestures" || exit 1
+    grep -qx 'POWER_LONG_MS=900' "$W/gestures" || exit 1
+    # settings_publish exposes all three to VeraHome's classic settings.
+    rm -rf "$D/pub"; mkdir -p "$D/pub/x" "$D/pub/w" || exit 1
+    X=$D/pub/x; W=$D/pub/w
+    POWER_SHORT=home; POWER_LONG=screenshot; POWER_LONG_MS=2500
+    settings_publish || exit 1
+    grep -qx 'POWER_SHORT=home' "$X/settings" || exit 1
+    grep -qx 'POWER_LONG=screenshot' "$X/settings" || exit 1
+    grep -qx 'POWER_LONG_MS=2500' "$X/settings" || exit 1
+    W=$D/w; X=$D/x
+    settings_conf_set() { printf '%s=%s\n' "$1" "$2" >> "$SYS/settings.conf"; }
+    settings_load() { settings_read "$SYS/settings.conf"; }; settings_publish() { :; }
+    epd_send() { :; }; epd_send_scroll() { :; }
+    skia_opt_sync() { :; }; gestures_write() { :; }; rotate_apply() { :; }; status_write() { :; }
+    t() { :; }; dns_apply() { :; }; kobo_hall_wakeup_sync() { :; }
+    printf 'POWER_SHORT=none\nPOWER_LONG=poweroff\nPOWER_LONG_MS=2000\n' > "$X/ctl/settings.new" || exit 1
+    settings_apply 2>/dev/null || exit 1
+    [ "$POWER_SHORT" = none ] && [ "$POWER_LONG" = poweroff ] && [ "$POWER_LONG_MS" = 2000 ] || exit 1
+    grep -qx 'POWER_SHORT=none' "$SYS/settings.conf" || exit 1
+    grep -qx 'POWER_LONG=poweroff' "$SYS/settings.conf" || exit 1
+    grep -qx 'POWER_LONG_MS=2000' "$SYS/settings.conf" || exit 1
+
+    # vinput: gconf defaults/parse, long-press timer folded into poll, dedupe, wake-safety and release dispatch.
+    grep -Fq 'static char POWER_LONG[32] = "none";' "$V" || exit 1
+    grep -Fq 'static int POWER_LONG_MS = 1500;' "$V" || exit 1
+    grep -Fq 'static long long power_deadline = 0;' "$V" || exit 1
+    grep -Fq 'static int power_woke = 0;' "$V" || exit 1
+    grep -Fq 'static char power_long_action[32] = "";' "$V" || exit 1
+    grep -Fq 'static void power_key_check(void)' "$V" || exit 1
+    gc=$(awk '/^static void gconf_load\(void\)/{f=1} f{print} f&&/^}/{exit}' "$V")
+    printf '%s\n' "$gc" | grep -Fq 'snprintf(POWER_LONG, sizeof(POWER_LONG), "none");' || exit 1
+    printf '%s\n' "$gc" | grep -Fq 'POWER_LONG_MS = 1500;' || exit 1
+    printf '%s\n' "$gc" | grep -Fq 'strcmp(line, "POWER_LONG")' || exit 1
+    printf '%s\n' "$gc" | grep -Fq 'strcmp(line, "POWER_LONG_MS")' || exit 1
+    printf '%s\n' "$gc" | grep -Fq 'POWER_LONG_MS < 400 || POWER_LONG_MS > 5000' || exit 1
+    pkc=$(awk '/^static void power_key_check\(void\)/{f=1} f{print} f&&/^}/{exit}' "$V")
+    printf '%s\n' "$pkc" | grep -Fq 'if (paused || key_sleeping || !power_deadline) return;' || exit 1
+    printf '%s\n' "$pkc" | grep -Fq 'if (now < power_deadline) return;' || exit 1
+    printf '%s\n' "$pkc" | grep -Fq 'keydevs[k].power_armed = 0;' || exit 1
+    printf '%s\n' "$pkc" | grep -Fq 'logf_("hw key: KEY_POWER long-press -> %s", power_long_action);' || exit 1
+    printf '%s\n' "$pkc" | grep -Fq 'idle_thaw();' || exit 1
+    printf '%s\n' "$pkc" | grep -Fq 'activity_touch();' || exit 1
+    printf '%s\n' "$pkc" | grep -Fq 'boost_begin();' || exit 1
+    printf '%s\n' "$pkc" | grep -Fq 'action("powerlong", power_long_action);' || exit 1
+    grep -Fq 'if (pr >= 0 && !want_release) { keydev_sleep_check(); pk_check(); power_key_check(); }' "$V" || exit 1
+    awk '/if \(power_deadline\)/{p=NR} /long long left = power_deadline - now_t;/{l=NR} END{exit !(p && l && p<l)}' "$V" || exit 1
+    kr=$(awk '/^static void keydev_read\(struct keydev_slot \*kd\)/{f=1} f{print} f&&/^}/{exit}' "$V")
+    printf '%s\n' "$kr" | grep -Fq 'kd->power_armed = 1;' || exit 1
+    printf '%s\n' "$kr" | grep -Fq 'power_woke = 1;' || exit 1
+    printf '%s\n' "$kr" | grep -Fq 'POWER_LONG[0] && strcmp(POWER_LONG, "none") != 0' || exit 1
+    printf '%s\n' "$kr" | grep -Fq 'snprintf(power_long_action, sizeof(power_long_action), "%s", POWER_LONG);' || exit 1
+    printf '%s\n' "$kr" | grep -Fq 'power_deadline = now_ms() + POWER_LONG_MS;' || exit 1
+    printf '%s\n' "$kr" | grep -Fq 'hw key: KEY_POWER release (wake) -> action wake' || exit 1
+    printf '%s\n' "$kr" | grep -Fq 'action("wake", NULL);' || exit 1
+    printf '%s\n' "$kr" | grep -Fq 'hw key: KEY_POWER release -> action power' || exit 1
+    printf '%s\n' "$kr" | grep -Fq 'action("power", NULL);' || exit 1
+    printf '%s\n' "$kr" | grep -Fq 'if (armed) continue;' || exit 1
+    ck=$(awk '/^static void keydev_cancel_all\(void\)/{f=1} f{print} f&&/^}/{exit}' "$V")
+    printf '%s\n' "$ck" | grep -Fq 'power_deadline = 0;' || exit 1
+    printf '%s\n' "$ck" | grep -Fq 'power_woke = 0;' || exit 1
+    printf '%s\n' "$ck" | grep -Fq "power_long_action[0] = '\\0';" || exit 1
+    grep -Fq 'static void power_forget_if_idle(void)' "$V" || exit 1
+    grep -Fq 'power_forget_if_idle();' "$V" || exit 1
+
+    # action.sh: poweroff/reboot actions, recent_wake helper and guarded power/powerlong dispatch.
+    grep -Fq 'poweroff) hint power "POWER OFF|正在关机"; send poweroff ;;' "$AC" || exit 1
+    grep -Fq 'reboot)   hint restart "REBOOT|正在重启"; send reboot ;;' "$AC" || exit 1
+    rw=$(awk '/^recent_wake\(\)/{f=1} f{print} f&&/^}/{exit}' "$AC")
+    printf '%s\n' "$rw" | grep -Fq '[ -f "$W/wake.ts" ]' || exit 1
+    printf '%s\n' "$rw" | grep -Fq -- '-lt 2' || exit 1
+    grep -Fq 'POS=t; run_action "${POWER_SHORT:-power}"' "$AC" || exit 1
+    grep -Fq 'POS=t; run_action "${2:-${POWER_LONG:-none}}"' "$AC" || exit 1
+    ex=$(awk '/^kobo_exit_sleep\(\)/{f=1} f{print} f&&/^}/{exit}' "$SL")
+    printf '%s\n' "$ex" | grep -Fq 'date +%s > "$W/wake.ts"' || exit 1
+    en=$(awk '/^kobo_enter_sleep\(\)/{f=1} f{print} f&&/^}/{exit}' "$SL")
+    printf '%s\n' "$en" | grep -Fq 'date +%s > "$W/wake.ts"' || exit 1
+
+    # UI wiring in both settings styles.
+    grep -Fq 'static final String[] PWRSHORT_L = { "休眠 / 唤醒", "开关前光", "全局刷新", "回到桌面", "快捷面板", "无" };' "$BS" || exit 1
+    grep -Fq 'static final String[] PWRSHORT_V = { "power", "frontlight", "clear", "home", "panel", "none" };' "$BS" || exit 1
+    grep -Fq 'static final String[] PWRLONG_L  = { "无（同短按）", "关机", "重启设备", "返回 Kobo", "立即休眠", "开关前光", "全局刷新", "截屏" };' "$BS" || exit 1
+    grep -Fq 'static final String[] PWRLONG_V  = { "none", "poweroff", "reboot", "kindle", "sleep", "frontlight", "clear", "screenshot" };' "$BS" || exit 1
+    grep -Fq 'LinearLayout pg = group(c, "电源键");' "$BS" || exit 1
+    grep -Fq '"磁吸保护壳休眠"' "$BS" || exit 1
+    grep -Fq 'host("HALL_COVER=" + (on ? "1" : "0"))' "$BS" || exit 1
+    grep -Fq 'host("POWER_SHORT=" + PWRSHORT_V[i])' "$BS" || exit 1
+    grep -Fq 'host("POWER_LONG=" + PWRLONG_V[i])' "$BS" || exit 1
+    grep -Fq '"休眠状态下按电源键始终唤醒设备；长按约 1.5 秒触发。"' "$BS" || exit 1
+    awk '/"磁吸保护壳休眠"/{h=NR} /group\(c, "电源键"\)/{p=NR} /group\(c, kobo \? "锁屏"/{b=NR} END{exit !(h && p && b && h<p && p<b)}' "$BS" || exit 1
+    grep -Fq '"HALL_COVER", "POWER_SHORT", "POWER_LONG", "POWER_LONG_MS"' "$HA" || exit 1
+    grep -Fq 'hostSwitch(list, host, "磁吸保护壳休眠"' "$HA" || exit 1
+    grep -Fq '"POWER_SHORT", BlocksSettings.PWRSHORT_L, BlocksSettings.PWRSHORT_V, "power"' "$HA" || exit 1
+    grep -Fq '"POWER_LONG", BlocksSettings.PWRLONG_L, BlocksSettings.PWRLONG_V, "none"' "$HA" || exit 1
+
+    # Behavioural: drive the real action.sh with temp W/X and stubbed settings (no device access).
+    A=$T/power-action
+    rm -rf "$A"; mkdir -p "$A/w/kfb/ctl" "$A/vd/boot/lib" "$A/vd/sys" || exit 1
+    sed -e "s#^W=/tmp/veradroid#W=$A/w#" -e "s#^AL=/tmp/veradroid-actions.log#AL=$A/actions.log#" \
+        "$TOP/host/kobo/boot/action.sh" > "$A/vd/boot/action.sh" || exit 1
+    cp "$TOP/host/kobo/boot/lib/settings.sh" "$A/vd/boot/lib/settings.sh" || exit 1
+    printf 'POWER_SHORT=power\nPOWER_LONG=none\nPOWER_LONG_MS=1500\n' > "$A/vd/sys/settings.conf" || exit 1
+    mkfifo "$A/w/power.fifo" || exit 1
+    sleep 30 & _spid=$!
+    echo "$_spid" > "$A/w/cmd.pid"
+    wait_cmd() { _i=0; while [ ! -s "$A/w/kfb/ctl/cmd" ] && [ "$_i" -lt 5 ]; do sleep 1; _i=$((_i+1)); done; [ -s "$A/w/kfb/ctl/cmd" ]; }
+    run_power() {
+        : > "$A/w/power.out"
+        cat "$A/w/power.fifo" > "$A/w/power.out" 2>/dev/null & _cpid=$!
+        sh "$A/vd/boot/action.sh" "$@" >/dev/null 2>&1
+        sleep 1
+        kill "$_cpid" 2>/dev/null || true
+        wait "$_cpid" 2>/dev/null || true
+    }
+    # POWER_LONG=none: nothing dispatched.
+    sh "$A/vd/boot/action.sh" powerlong >/dev/null 2>&1 || exit 1
+    [ ! -e "$A/w/kfb/ctl/cmd" ] || exit 1
+    # Long press -> explicit arg, then the POWER_LONG setting.
+    sh "$A/vd/boot/action.sh" powerlong poweroff >/dev/null 2>&1 || exit 1
+    wait_cmd || exit 1
+    [ "$(cat "$A/w/kfb/ctl/cmd")" = poweroff ] || exit 1
+    rm -f "$A/w/kfb/ctl/cmd"
+    sh "$A/vd/boot/action.sh" powerlong reboot >/dev/null 2>&1 || exit 1
+    wait_cmd || exit 1
+    [ "$(cat "$A/w/kfb/ctl/cmd")" = reboot ] || exit 1
+    rm -f "$A/w/kfb/ctl/cmd"
+    printf 'POWER_SHORT=power\nPOWER_LONG=poweroff\nPOWER_LONG_MS=1500\n' > "$A/vd/sys/settings.conf" || exit 1
+    rm -f "$A/w/wake.ts"
+    sh "$A/vd/boot/action.sh" powerlong >/dev/null 2>&1 || exit 1
+    wait_cmd || exit 1
+    [ "$(cat "$A/w/kfb/ctl/cmd")" = poweroff ] || exit 1
+    rm -f "$A/w/kfb/ctl/cmd"
+    # Short press -> POWER_SHORT=power -> sleep fifo "toggle".
+    run_power power
+    [ "$(cat "$A/w/power.out")" = toggle ] || exit 1
+    # A fresh wake.ts swallows the trailing release; an old one does not.
+    date +%s > "$A/w/wake.ts"
+    rm -f "$A/w/kfb/ctl/cmd"
+    run_power power
+    [ ! -s "$A/w/power.out" ] || exit 1
+    echo "$(( $(date +%s) - 5 ))" > "$A/w/wake.ts"
+    run_power power
+    [ "$(cat "$A/w/power.out")" = toggle ] || exit 1
+    rm -f "$A/w/wake.ts"
+    # Sleep priority: while sleeping a short press is always a wake.
+    : > "$A/w/sleeping"
+    run_power power
+    [ "$(cat "$A/w/power.out")" = wake ] || exit 1
+    rm -f "$A/w/sleeping"
+    # POWER_SHORT=none from settings.conf (settings_read whitelist) must dispatch nothing.
+    printf 'POWER_SHORT=none\nPOWER_LONG=none\nPOWER_LONG_MS=1500\n' > "$A/vd/sys/settings.conf" || exit 1
+    run_power power
+    [ ! -s "$A/w/power.out" ] || exit 1
+    kill "$_spid" 2>/dev/null || true
+    wait "$_spid" 2>/dev/null || true
+    exit 0
+)
+if check_power_buttons; then
+    ok "POWER_SHORT/POWER_LONG/POWER_LONG_MS: defaults+strict validation, read/publish/apply/gestures, vinput long-press timer with sleeping wake-safety and dedupe, action.sh power/powerlong + recent_wake guard + poweroff/reboot, Blocks+classic UI"
+else
+    fail "Power-button settings, vinput long-press state machine, action.sh dispatch or UI wiring regressed"
 fi
 
 # 6. Kobo custom fonts: /mnt/onboard/fonts bind mount, sysfont mapping, and

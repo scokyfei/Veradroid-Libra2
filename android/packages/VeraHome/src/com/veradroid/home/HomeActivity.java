@@ -65,6 +65,7 @@ public class HomeActivity extends Activity {
     static final String[] RESET_KEYS = { "KFB_SETTLE", "KFB_MODE", "KFB_FLASH", "KFB_CONTRAST", "KFB_DITHER", "KFB_INVERT", "KFB_LIGHTF", "KFB_DARKEN", "KFB_GESTURES",
         "KFB_ECLIPSE", "KFB_DARKCRUSH", "KFB_HEAVY_FLASH", "KFB_GCN", "KFB_NEWWIN", "KFB_SKIA_OPT", "KFB_FONT_GAMMA", "KFB_IMG_DITHER", "KFB_SCROLLDU", "KFB_IMG",
         "KFB_AUTO_ROTATE", "PAGE_KEYS_MAP", "PAGE_KEYS_SWAP", "KEY_NEXT_LONG", "KEY_PREV_LONG", "KEY_LONG_MS", "IDLE_CAP_MS", "FL_TIMEOUT",
+        "HALL_COVER", "POWER_SHORT", "POWER_LONG", "POWER_LONG_MS",
         "RETURN_MODE", "KFB_ANIM_MODE", "KFB_ANIM_STEPS", "KFB_ANIM_DIR", "KFB_ANIM_MIN", "KFB_SMOOTH", "KFB_PACE", "KFB_HOLD", "KFB_CLEAN", "KFB_REAGL_MIN",
         "G_TL", "G_TR", "G_BL", "G_BR", "G_EDGE_BACK", "G_EDGE_PANEL", "G_EDGE_LIGHT", "G_EDGE_LIGHT_SWAP", "G_EDGE_SENS", "GESTURE_HINT", "G_TWO_TAP", "G_TWO_LONG", "G_TWO_BACK", "G_TWO_SLIDE", "G_BACK_EXCLUDE",
         "G_EDGE_THIRDS", "G_EB_L", "G_EB_M", "G_EB_R", "G_EB_HOLD", "G_EB_HOLD_MS", "WEREAD_FONT_LOAD" };
@@ -300,7 +301,6 @@ public class HomeActivity extends Activity {
         boolean sbOn = prefs.getBoolean("statusbar", true);
         StatusBarService.syncPolicy(this, sbOn);
         if (sbOn) StatusBarService.start(this);
-        MiniStatusService.sync(this, true);   // 角落小状态：默认关；状态栏开着时不显示
         NavBarService.apply(this);
         }
         // the app list changes by itself: the user storage unlocks a moment after we start, and apps get installed / removed
@@ -2808,6 +2808,9 @@ public class HomeActivity extends Activity {
                 localChoice(list, "后台保留应用", "前台以外最多留几个自己装的应用在后台，多出来的（最久没用的）在换应用 3 秒后停掉，省内存。应用长按 → 保持后台 的不算。",
                     Cleaner.LIMIT_KEY, Cleaner.LIMIT_L, 0, Cleaner.defaultLimit());
                 if (kobo) {
+                    hostSwitch(list, host, "磁吸保护壳休眠", "合上磁吸保护壳立即休眠，打开唤醒。关闭后保护壳不再触发休眠 / 唤醒，仍可用电源键。", "HALL_COVER", true);
+                    hostChoice(list, host, "短按电源键", "轻按电源键执行的功能。休眠状态下按电源键始终是唤醒。", "POWER_SHORT", BlocksSettings.PWRSHORT_L, BlocksSettings.PWRSHORT_V, "power");
+                    hostChoice(list, host, "长按电源键", "按住电源键约 1.5 秒执行的功能。休眠状态下按电源键始终是唤醒，不会触发长按。", "POWER_LONG", BlocksSettings.PWRLONG_L, BlocksSettings.PWRLONG_V, "none");
                     hostChoice(list, host, "无操作自动息灯", "独立于整机休眠的前光超时：长时间未操作先熄灭前光省电，触摸或按翻页键瞬间自动恢复原亮度。", "FL_TIMEOUT", BlocksSettings.FLTO_L, BlocksSettings.FLTO_V, "0");
                     hostChoice(list, host, "阅读静止期 CPU 限频", "无输入超过设定时间后自动将 CPU 最高频柔和限制在 792 MHz，触屏或按翻页键瞬间恢复满频。", "IDLE_CAP_MS", BlocksSettings.IDLECAP_L, BlocksSettings.IDLECAP_V, "10000");
                 }
@@ -2894,10 +2897,6 @@ public class HomeActivity extends Activity {
                 section(list, "状态栏与字重");
                 localChoice(list, "界面字重", "方块风格的界面字体粗细。", Fonts.WEIGHT_KEY, Fonts.WEIGHT_L, 0, 2);
                 localSwitch(list, "状态栏", "在别的应用顶部显示时间和电量，点它打开下拉面板。", "statusbar", true);
-                section(list, "角落小状态");
-                localSwitch(list, "显示 Wi-Fi / 电量小图标", "在别的应用的一个角上显示 Wi-Fi 图标（实线 = 已连接，虚线 = 开着但没连上，划掉 = 已关）和电量 %，点 Wi-Fi 图标可以开 / 关 Wi-Fi。默认关；上面的“状态栏”开着时不显示。", MiniStatusService.KEY_ON, false);
-                localChoice(list, "小图标位置", "小图标放在屏幕哪个角。", MiniStatusService.KEY_POS, MiniLogic.POS_LABELS, 0, 0);
-                localSwitch(list, "小图标里显示时间", "多显示一个时间（每分钟重画一小块，想省电就别开）。默认关。", MiniStatusService.KEY_CLOCK, false);
             } else {
                 fillAppGridSettings(list);
                 localChoice(list, "图标样式", "长按应用图标可为单个应用更换图标。", "iconstyle", ICONSTYLE_L, 0, 0);
@@ -3208,7 +3207,6 @@ public class HomeActivity extends Activity {
                 // 壁纸 / 图标的样子变了：趁还在设置页，在后台先做好，回主页时直接用
                 if ("wallmode".equals(key) || "wallpaperdim".equals(key)) Theme.prepareAsync(HomeActivity.this, null);
                 if ("iconstyle".equals(key) || "size".equals(key)) reload();
-                if (MiniStatusService.KEY_POS.equals(key)) MiniStatusService.sync(HomeActivity.this, true);
             }
         });
         ((LinearLayout) r.getTag()).addView(vb);
@@ -3220,7 +3218,6 @@ public class HomeActivity extends Activity {
         if ("size".equals(key)) showSettings();
         if ("wallmode".equals(key) || "wallpaperdim".equals(key)) Theme.prepareAsync(HomeActivity.this, null);
         if ("iconstyle".equals(key) || "size".equals(key)) reload();
-        if (MiniStatusService.KEY_POS.equals(key)) MiniStatusService.sync(this, true);
     }
 
     /** 界面风格：经典（照 Kobo）/ 方块（底部四个标签、卡片式首页）。 */
@@ -3287,9 +3284,6 @@ public class HomeActivity extends Activity {
                     if (on) StatusBarService.start(HomeActivity.this);
                     else { StatusBarService.setSuppressed(false); StatusBarService.stop(HomeActivity.this); }
                 }
-                if (MiniStatusService.KEY_ON.equals(key) || MiniStatusService.KEY_CLOCK.equals(key) || "statusbar".equals(key)) {
-                    MiniStatusService.sync(HomeActivity.this, true);
-                }
                 if (Blocks.CAPS_KEY.equals(key) && blocks != null) { showSettings(); changed(); }   // 英文小字：方块的页面要重搭
             }
         };
@@ -3327,5 +3321,10 @@ public class HomeActivity extends Activity {
             }
         });
         ((LinearLayout) r.getTag()).addView(b);
+    }
+
+    /** A host 0/1 toggle: same row and persistence as hostChoice's ONOFF_V form. */
+    private void hostSwitch(LinearLayout list, Map<String, String> host, String title, String desc, String key, boolean def) {
+        hostChoice(list, host, title, desc, key, ONOFF_L, ONOFF_V, def ? "1" : "0");
     }
 }

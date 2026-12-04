@@ -159,6 +159,15 @@ fi
 send() { kill -0 "$(cat "$W/cmd.pid" 2>/dev/null)" 2>/dev/null || return 0; ( echo "$1" > "$X/ctl/cmd" ) & }
 power_send() { [ -p "$W/power.fifo" ] && ( echo "$1" > "$W/power.fifo" ) & }
 
+# True for 2 s after kobo_exit_sleep/kobo_enter_sleep: a KEY_POWER release trailing a wakeup must not
+# run POWER_SHORT (frontlight / clear / panel would fire by surprise).
+recent_wake() {
+    [ -f "$W/wake.ts" ] || return 1
+    _rw_ts=$(cat "$W/wake.ts" 2>/dev/null)
+    case "$_rw_ts" in ''|*[!0-9]*) return 1 ;; esac
+    [ $(( $(date +%s) - _rw_ts )) -lt 2 ]
+}
+
 frontlight() {
     cur=$(kobo_light_get)
     case "$1" in
@@ -213,6 +222,8 @@ run_action() {
         invert) hint invert "INVERT|反色"; send invert ;;
         stop) hint power "STOP|关闭 Android"; send stop ;;
         restart) hint restart "RESTART|重启 Android"; send restart ;;
+        poweroff) hint power "POWER OFF|正在关机"; send poweroff ;;
+        reboot)   hint restart "REBOOT|正在重启"; send reboot ;;
         screenshot) hint camera "SCREENSHOT|截图"; send screenshot ;;
         frontlight|lighton|lightoff)
             frontlight "$1"
@@ -247,7 +258,22 @@ case "$1" in
     eb) POS=b; run_action "$2" ;;
     keylong) POS=r; run_action "$2" ;;
     rotate) echo "$2" > "$W/rotate"; send "autorot $2" ;;
-    power)  power_send toggle ;;
+    power)
+        if [ -f "$W/sleeping" ] || [ -f "$W/saver_frozen" ]; then
+            power_send wake
+        elif recent_wake; then
+            : # ignore trailing KEY_POWER release right after wakeup (prevents misfiring frontlight/etc.)
+        else
+            POS=t; run_action "${POWER_SHORT:-power}"
+        fi ;;
+    powerlong)
+        if [ -f "$W/sleeping" ] || [ -f "$W/saver_frozen" ]; then
+            power_send wake
+        elif recent_wake; then
+            :
+        else
+            POS=t; run_action "${2:-${POWER_LONG:-none}}"
+        fi ;;
     sleep)  power_send sleep ;;
     wake)   power_send wake ;;
     hint)   case "$2" in back) POS=b; hint back "BACK|返回" ;; esac ;;

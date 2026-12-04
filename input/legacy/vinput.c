@@ -125,6 +125,7 @@ static int TAP_PX = 28;       /* gconf TAP_PX: tap dead zone (px on a 1272 px wi
 static int HELD_REPLAY = 0;   /* gconf HELD_REPLAY=1: replay held frames raw instead of compacting to one down (+ lift) */
 static int IDLE_CAP_MS = 10000, IDLE_CAP_KHZ = 792000;       /* reading idle CPU max freq cap (ms, kHz; 0 = off) */
 static int FL_TIMEOUT = 0;                                   /* independent frontlight auto-off timeout (seconds; 0 = off) */
+static int HALL_COVER = 1;                                   /* gconf HALL_COVER=0: the magnetic cover never wakes/sleeps Android */
 static int FAST_DRAG = 1;
 /* --rt <prio>: run as SCHED_FIFO <prio> (1..20). This program sleeps in poll() and forwards a frame in microseconds; at
    nice 0 on a single-core Kindle (PW2 / PW3 / PW4) a touch frame waited behind Android's UI and render threads (nice -4 /
@@ -186,6 +187,12 @@ static const char *SLEEP_FLAG = NULL;    /* optional hardware key devices (Kobo 
 static int KEY_SWAP = 0, KEY_SWAP_CLI = 0, KEY_MAP_PAGE = 0, KEY_MAP_CLI = 0;   /* KEY_MAP_PAGE: 0 = volume, 1 = page, 2 = dpad */
 static char KEY_NEXT_LONG[32] = "clear", KEY_PREV_LONG[32] = "back";       /* physical page-key long-press actions */
 static int KEY_LONG_MS = 500;
+static char POWER_LONG[32] = "none";   /* gconf POWER_LONG: action for a long power-key press */
+static int POWER_LONG_MS = 1500;
+/* Power-key long-press tracking. power_woke: the press happened while sleeping, so its release ALWAYS wakes. */
+static long long power_deadline = 0;
+static int power_woke = 0;
+static char power_long_action[32] = "";
 static const int page_key_codes[] = { 193, 194, KEY_PAGEUP, KEY_PAGEDOWN };
 struct pk_state { int down, is_next, out_key; long long deadline; char long_action[32]; };
 static struct pk_state pk_down[sizeof(page_key_codes) / sizeof(page_key_codes[0])];
@@ -261,11 +268,14 @@ static void gconf_load(void)
     G_TAP = 1; G_TAP_KEY = KEY_VOLUMEDOWN; snprintf(G_CORNERS, sizeof(G_CORNERS), "all");
     BOOST_MS = 400; BOOST_KHZ = 0; SCROLL_PX = 20; PASS_PX = 12; FAST_DRAG = 1; HELD_REPLAY = 0; TAP_PX = 28;
     IDLE_CAP_MS = 10000; IDLE_CAP_KHZ = 792000; FL_TIMEOUT = 0;
+    HALL_COVER = 1;
     G_EDGE_THIRDS = 0; G_EB_HOLD_MS = 500;
     G_AUTO_ROTATE = 0; KEY_SWAP = KEY_SWAP_CLI; KEY_MAP_PAGE = KEY_MAP_CLI;
     snprintf(KEY_NEXT_LONG, sizeof(KEY_NEXT_LONG), "clear");
     snprintf(KEY_PREV_LONG, sizeof(KEY_PREV_LONG), "back");
     KEY_LONG_MS = 500;
+    snprintf(POWER_LONG, sizeof(POWER_LONG), "none");
+    POWER_LONG_MS = 1500;
     for (int i = 0; i < 4; i++) snprintf(G_EB[i], sizeof(G_EB[i]), "%s", EB_DEF[i]);
     FILE *f = !ok ? NULL : fopen(GCONF, "r");
     if (f) {
@@ -298,6 +308,7 @@ static void gconf_load(void)
             else if (!strcmp(line, "IDLE_CAP_MS")) { IDLE_CAP_MS = atoi(v); if (IDLE_CAP_MS < 0 || IDLE_CAP_MS > 120000) IDLE_CAP_MS = 10000; }
             else if (!strcmp(line, "IDLE_CAP_KHZ")) { IDLE_CAP_KHZ = atoi(v); if (IDLE_CAP_KHZ < 0) IDLE_CAP_KHZ = 792000; }
             else if (!strcmp(line, "FL_TIMEOUT")) { FL_TIMEOUT = atoi(v); if (FL_TIMEOUT < 0 || FL_TIMEOUT > 3600) FL_TIMEOUT = 0; }
+            else if (!strcmp(line, "HALL_COVER")) HALL_COVER = atoi(v) != 0;
             else if (!strcmp(line, "FAST_DRAG")) FAST_DRAG = b;
             else if (!strcmp(line, "PASS_PX")) { PASS_PX = atoi(v); if (PASS_PX < 0 || PASS_PX > 400) PASS_PX = 12; }
             else if (!strcmp(line, "HELD_REPLAY")) HELD_REPLAY = b;
@@ -322,6 +333,8 @@ static void gconf_load(void)
             else if (!strcmp(line, "KEY_NEXT_LONG")) { snprintf(KEY_NEXT_LONG, sizeof(KEY_NEXT_LONG), "%.31s", v); }
             else if (!strcmp(line, "KEY_PREV_LONG")) { snprintf(KEY_PREV_LONG, sizeof(KEY_PREV_LONG), "%.31s", v); }
             else if (!strcmp(line, "KEY_LONG_MS")) { KEY_LONG_MS = atoi(v); if (KEY_LONG_MS < 200 || KEY_LONG_MS > 2000) KEY_LONG_MS = 500; }
+            else if (!strcmp(line, "POWER_LONG")) { snprintf(POWER_LONG, sizeof(POWER_LONG), "%.31s", v); }
+            else if (!strcmp(line, "POWER_LONG_MS")) { POWER_LONG_MS = atoi(v); if (POWER_LONG_MS < 400 || POWER_LONG_MS > 5000) POWER_LONG_MS = 1500; }
             else if (!strcmp(line, "ROTATE")) {
                 /* live only within the same logical size: the virtual touch screen's ranges are fixed at start.
                    Track gconf_rot so reloading gestures for an unrelated toggle does not undo a gyro auto-rotate. */
@@ -345,8 +358,8 @@ static void gconf_load(void)
         EDGE_TOP = EDGE_TOP_BASE * strip_pct[G_EDGE_SENS] / 100;
         EDGE_SWIPE = EDGE_SWIPE_BASE * swipe_pct[G_EDGE_SENS] / 100;
     }
-    logf_("gconf: edge_sens=%d (strip %d/%d px, swipe %d px) boost=%dms/%dkHz scroll_px=%d auto_rot=%d key_swap=%d",
-          G_EDGE_SENS, EDGE, EDGE_TOP, EDGE_SWIPE, BOOST_MS, BOOST_KHZ, SCROLL_PX, G_AUTO_ROTATE, KEY_SWAP);
+    logf_("gconf: edge_sens=%d (strip %d/%d px, swipe %d px) boost=%dms/%dkHz scroll_px=%d auto_rot=%d key_swap=%d hall_cover=%d",
+          G_EDGE_SENS, EDGE, EDGE_TOP, EDGE_SWIPE, BOOST_MS, BOOST_KHZ, SCROLL_PX, G_AUTO_ROTATE, KEY_SWAP, HALL_COVER);
     logf_("gconf: edge_back=%d edge_panel=%d edge_light=%d/%d two_tap=%d two_long=%d two_back=%d two_slide=%d exclude=%s",
           G_EDGE_BACK, G_EDGE_PANEL, G_EDGE_LIGHT, G_EDGE_LIGHT_SWAP, G_TWO_TAP, G_TWO_LONG, G_TWO_BACK, G_TWO_SLIDE, G_BACK_EXCLUDE[0] ? G_BACK_EXCLUDE : "-");
     if (G_EDGE_THIRDS) logf_("gconf: bottom edge thirds: left=%s middle=%s right=%s hold=%s (%d ms)", G_EB[0], G_EB[1], G_EB[2], G_EB[3], G_EB_HOLD_MS);
@@ -2049,6 +2062,9 @@ static void keydev_cancel_all(void)
 {
     memset(pk_down, 0, sizeof(pk_down));
     for (int k = 0; k < n_keydevs; k++) keydevs[k].power_armed = 0;
+    power_deadline = 0;
+    power_woke = 0;
+    power_long_action[0] = '\0';
 }
 
 /* Kobo Libra 2 (both revisions): the Hall sleepcover reports as KEY_F1,
@@ -2058,6 +2074,11 @@ static void keydev_cancel_all(void)
 static void hall_cover_event(const char *kind, int closed)
 {
     if (closed != 0 && closed != 1) return;
+    gconf_load();
+    if (!HALL_COVER) {
+        logf_("hw key: %s (Hall cover %s) ignored (HALL_COVER=0)", kind, closed ? "closed" : "opened");
+        return;
+    }
     input_state(state_active);
     touch_stamps();
     logf_("hw key: %s (Hall cover %s) -> action %s", kind, closed ? "closed" : "opened", closed ? "sleep" : "wake");
@@ -2087,15 +2108,27 @@ static void keydev_resync_pk(void)
     }
 }
 
+/* Forget the power long-press once no key device still holds an armed KEY_POWER. */
+static void power_forget_if_idle(void)
+{
+    for (int k = 0; k < n_keydevs; k++)
+        if (keydevs[k].power_armed) return;
+    power_deadline = 0;
+    power_woke = 0;
+    power_long_action[0] = '\0';
+}
+
 static void keydev_cancel_slot(struct keydev_slot *kd)
 {
     kd->power_armed = 0;
+    power_forget_if_idle();
     keydev_resync_pk();
 }
 
 static void keydev_resync_slot(struct keydev_slot *kd)
 {
     kd->power_armed = 0;
+    power_forget_if_idle();
     keydev_resync_pk();
 }
 
@@ -2139,6 +2172,22 @@ static void pk_check(void)
         if (boost_on) boost_until = now + BOOST_MS;
         action("keylong", key->long_action);
     }
+}
+
+static void power_key_check(void)
+{
+    if (paused || key_sleeping || !power_deadline) return;
+    long long now = now_ms();
+    if (now < power_deadline) return;
+    for (int k = 0; k < n_keydevs; k++) keydevs[k].power_armed = 0;
+    power_deadline = 0;
+    power_woke = 0;
+    logf_("hw key: KEY_POWER long-press -> %s", power_long_action);
+    idle_thaw();
+    activity_touch();
+    boost_begin();
+    if (boost_on) boost_until = now + BOOST_MS;
+    action("powerlong", power_long_action);
 }
 
 static void page_key_event(unsigned int code, int value)
@@ -2217,21 +2266,54 @@ static void keydev_read(struct keydev_slot *kd)
                 continue;
             }
             if (ev.type != EV_KEY) continue;
+            /* Hall cover first: with HALL_COVER=0 hall_cover_event() must not stamp lastinput / input state,
+               otherwise a disabled cover could still wake sleep.sh or reset its idle timers. */
+            if (ev.code == KEY_F1 || ev.code == KEY_H) {
+                hall_cover_event(ev.code == KEY_F1 ? "KEY_F1" : "KEY_H", ev.value);
+                continue;
+            }
             if (ev.value == 1) {
                 input_state(state_active);
                 if (key_sleeping || ev.code == KEY_POWER)
                     touch_stamps();
             }
             if (ev.code == KEY_POWER) {
-                /* A snapshot of a held power key must never arm a sleep/wake toggle. */
-                if (ev.value == 1) kd->power_armed = 1;
-                else if (ev.value == 0 && kd->power_armed) {
+                /* Two devices report KEY_POWER (gpio-keys + bd71828-pwrkey): only the first press arms the
+                   timer, and only its release fires the action. A snapshot of a held key must never arm. */
+                if (ev.value == 1) {
+                    int armed = 0;
+                    for (int k = 0; k < n_keydevs; k++)
+                        if (keydevs[k].power_armed) armed = 1;
+                    if (armed) continue;
+                    kd->power_armed = 1;
+                    if (key_sleeping) {
+                        /* NEVER run a long-press action while sleeping: any press here wakes the device. */
+                        power_woke = 1;
+                        power_deadline = 0;
+                    } else {
+                        power_woke = 0;
+                        gconf_load();
+                        if (POWER_LONG[0] && strcmp(POWER_LONG, "none") != 0) {
+                            snprintf(power_long_action, sizeof(power_long_action), "%s", POWER_LONG);
+                            power_deadline = now_ms() + POWER_LONG_MS;
+                        } else {
+                            power_deadline = 0;
+                            power_long_action[0] = '\0';
+                        }
+                    }
+                } else if (ev.value == 0 && kd->power_armed) {
                     kd->power_armed = 0;
-                    logf_("hw key: KEY_POWER release -> action power");
-                    action("power", NULL);
+                    power_deadline = 0;
+                    power_long_action[0] = '\0';
+                    if (power_woke || key_sleeping) {
+                        power_woke = 0;
+                        logf_("hw key: KEY_POWER release (wake) -> action wake");
+                        action("wake", NULL);
+                    } else {
+                        logf_("hw key: KEY_POWER release -> action power");
+                        action("power", NULL);
+                    }
                 }
-            } else if (ev.code == KEY_F1 || ev.code == KEY_H) {
-                hall_cover_event(ev.code == KEY_F1 ? "KEY_F1" : "KEY_H", ev.value);
             } else {
                 page_key_event(ev.code, ev.value);
             }
@@ -2489,6 +2571,11 @@ int main(int argc, char **argv)
                 if (pto < 0 || left < pto) pto = (int)left;
             }
         }
+        if (power_deadline) {
+            long long left = power_deadline - now_t;
+            if (left < 1) left = 1;
+            if (pto < 0 || left < pto) pto = (int)left;
+        }
         for (int k = 0; k < n_keydevs; k++) {
             if (keydevs[k].fd >= 0 || paused) continue;
             long long left = keydevs[k].reopen_at - now_t;
@@ -2502,7 +2589,7 @@ int main(int argc, char **argv)
                     keydev_read(&keydevs[k]);
         }
         if (pr > 0 && ifd >= 0 && (pf[1].revents & POLLIN)) inject_cmd(ifd);
-        if (pr >= 0 && !want_release) { keydev_sleep_check(); pk_check(); }
+        if (pr >= 0 && !want_release) { keydev_sleep_check(); pk_check(); power_key_check(); }
         if (pr > 0 && tapfd >= 0 && (pf[2].revents & (POLLIN | POLLERR | POLLHUP))) {
             tap_read();
             if (!(pf[0].revents & POLLIN) && !(ifd >= 0 && (pf[1].revents & POLLIN))) continue;

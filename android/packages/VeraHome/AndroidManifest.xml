@@ -253,7 +253,6 @@
             android:configChanges="keyboard|keyboardHidden|orientation|screenSize" />
         <service android:name=".HostService" android:exported="false" />
         <service android:name=".StatusBarService" android:exported="false" />
-        <service android:name=".MiniStatusService" android:exported="false" />
         <service android:name=".NavBarService" android:exported="false" />
         <service
             android:name=".NotifService"

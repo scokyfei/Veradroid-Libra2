@@ -120,11 +120,46 @@ kobo_rtc_wakeup_set() { # $1 = enabled|disabled
 }
 
 kobo_wake_irq_sum() {
+    _hall_on=${1:-1}
+    if [ "$_hall_on" = 0 ]; then
+        # SleepCover wakeups are disabled (HALL_COVER=0): ignore Hall / lid IRQs, count only real keys.
+        awk '
+            $NF == "Power" || $NF == "PageUp" || $NF == "PageDown" { s += $2; next }
+            tolower($NF) ~ /(pwr|power)[-_]?(key|btn|button)/ { s += $2 }
+            END { print s + 0 }
+        ' "${WAKE_INTERRUPTS:-/proc/interrupts}" 2>/dev/null
+        return 0
+    fi
     awk '
         $NF == "Power" || $NF == "Hall" || $NF == "PageUp" || $NF == "PageDown" { s += $2; next }
         tolower($NF) ~ /(pwr|power)[-_]?(key|btn|button)|hall|lid/ { s += $2 }
         END { print s + 0 }
     ' "${WAKE_INTERRUPTS:-/proc/interrupts}" 2>/dev/null
+}
+
+# Read one raw setting from settings.conf (no _ST_CACHED: a live suspend must see the latest toggle).
+sleep_setting_get() {
+    _ssg_key=$1; _ssg_def=$2; _ssg_val=
+    if [ -r "$SYS/settings.conf" ]; then
+        while IFS='=' read -r _ssg_k _ssg_v; do
+            [ "$_ssg_k" = "$_ssg_key" ] && _ssg_val=$_ssg_v
+        done < "$SYS/settings.conf" 2>/dev/null
+    fi
+    [ -n "$_ssg_val" ] || _ssg_val=$_ssg_def
+    echo "$_ssg_val"
+}
+
+# 磁吸保护壳休眠：控制 Hall 传感器是否能把机器从 mem 深度休眠里唤醒。
+kobo_hall_wakeup_set() {
+    want=$1
+    _hw=${HALL_WAKE_NODE:-/sys/devices/platform/gpio-keys/Hall.deepslp_wake_en}
+    [ -w "$_hw" ] && echo "$want" > "$_hw" 2>/dev/null || true
+}
+
+kobo_hall_wakeup_sync() {
+    _hs=$(sleep_setting_get HALL_COVER 1)
+    case "$_hs" in 0) ;; *) _hs=1 ;; esac
+    kobo_hall_wakeup_set "$_hs"
 }
 
 sleep_timeout_get() {
@@ -195,6 +230,9 @@ kobo_deep_suspend() {
     [ -f "$W/saver_nofreeze" ] && return 1
 
     sleep_stop_idle_mtp || return 1
+    # HALL_COVER=0 disables magnetic SleepCover sleep/wake (including mem suspend wakeups).
+    hall_on=$(sleep_setting_get HALL_COVER 1)
+    case "$hall_on" in 0) ;; *) hall_on=1 ;; esac
     # Pause Bluetooth radio before mem suspend.
     if type bt_is_on >/dev/null 2>&1 && bt_is_on; then
         echo 1 > "$W/sleep.bt"
@@ -252,11 +290,12 @@ kobo_deep_suspend() {
         # Disable hardware RTC wakeups across mem suspend; also guard against kernel alarmtimer
         # re-arming rtc_ricoh619 inside suspend_devices_and_enter() via Power/Hall IRQ check below.
         kobo_rtc_wakeup_set disabled
-        irq_before=$(kobo_wake_irq_sum)
+        irq_before=$(kobo_wake_irq_sum "$hall_on")
         while [ $i -lt 8 ]; do
             sleep_ext_power && break
             i=$((i + 1))
             input_before=$(stat -c %Y "$W/lastinput" 2>/dev/null || echo 0)
+            kobo_hall_wakeup_set "$hall_on"
             if echo mem > /sys/power/state 2>"$W/suspend.err"; then
                 mem_ok=1
                 break
@@ -278,7 +317,7 @@ kobo_deep_suspend() {
         # Give evdev/PMIC IRQ accounting a moment to settle, then check whether the
         # power key/Hall sensor (or veradroid-input's lastinput stamp) woke us.
         usleep 200000
-        irq_after=$(kobo_wake_irq_sum)
+        irq_after=$(kobo_wake_irq_sum "$hall_on")
         input_after=$(stat -c %Y "$W/lastinput" 2>/dev/null || echo 0)
         if [ "${irq_after:-0}" != "${irq_before:-0}" ] || [ "${input_after:-0}" -gt "${input_before:-0}" ]; then
             rc=0
@@ -298,7 +337,7 @@ kobo_deep_suspend() {
         # its IRQ line name is filtered out above. Never re-suspend before checking both.
         sleep_wait_1s
         _fifo_wake=$?
-        irq_after=$(kobo_wake_irq_sum)
+        irq_after=$(kobo_wake_irq_sum "$hall_on")
         input_after=$(stat -c %Y "$W/lastinput" 2>/dev/null || echo 0)
         if [ "$_fifo_wake" -eq 2 ]; then
             rc=0
@@ -380,6 +419,7 @@ kobo_enter_sleep() {
     if [ "$ds_rc" -eq 0 ]; then
         kobo_exit_sleep
         MEM_WAKE_TS=$(date +%s)
+        date +%s > "$W/wake.ts" 2>/dev/null || true
     elif [ "$ds_rc" -eq 2 ]; then
         kobo_exit_sleep
     fi
@@ -387,6 +427,8 @@ kobo_enter_sleep() {
 
 kobo_exit_sleep() {
     [ -f "$W/sleeping" ] || [ -f "$W/saver_frozen" ] || return 0
+    # Tell action.sh a wakeup just happened, so a trailing KEY_POWER release cannot fire POWER_SHORT.
+    date +%s > "$W/wake.ts" 2>/dev/null || true
     [ -w /sys/power/state-extended ] && echo 0 > /sys/power/state-extended 2>/dev/null || true
     if [ -f "$W/saver_nofreeze" ]; then
         rm -f "$W/saver_nofreeze"

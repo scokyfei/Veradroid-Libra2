@@ -51,6 +51,10 @@ final class BlocksSettings {
     static final String[] WIFIPS_V = { "auto", "on", "off" };
     static final String[] FLTO_L = { "关", "1 分钟", "2 分钟", "3 分钟", "5 分钟", "10 分钟" };
     static final String[] FLTO_V = { "0", "60", "120", "180", "300", "600" };
+    static final String[] PWRSHORT_L = { "休眠 / 唤醒", "开关前光", "全局刷新", "回到桌面", "快捷面板", "无" };
+    static final String[] PWRSHORT_V = { "power", "frontlight", "clear", "home", "panel", "none" };
+    static final String[] PWRLONG_L  = { "无（同短按）", "关机", "重启设备", "返回 Kobo", "立即休眠", "开关前光", "全局刷新", "截屏" };
+    static final String[] PWRLONG_V  = { "none", "poweroff", "reboot", "kindle", "sleep", "frontlight", "clear", "screenshot" };
     static final String[] IDLECAP_L = { "关", "10 秒（默认）", "20 秒", "30 秒" };
     static final String[] IDLECAP_V = { "0", "10000", "20000", "30000" };
     static final String[] ROTATE_L = { "竖屏 0°", "倒过来 180°", "横屏 90°", "横屏 270°" };
@@ -532,7 +536,6 @@ final class BlocksSettings {
             @Override public void onToggle(boolean on) { prefs.edit().putBoolean(Blocks.CAPS_KEY, on).commit(); h.show(BlocksHome.S_UI); a.changed(); } })));
         add(ui, Blocks.row(a, "桌面动画", "E-ink animation", new Blocks.Stepper(a, Blocks.ANIM_L, Blocks.anim(a), new Blocks.Stepper.Listener() {
             @Override public void onStep(int i) { prefs.edit().putInt(Blocks.ANIM_KEY, i).apply(); } })));
-        addMiniStatus(c);
         if (kobo) {
             addTopic(c, "布局与图标", "应用网格 · 排序 · 图标", BlocksHome.S_LAYOUT);
             addTopic(c, "壁纸与状态栏", "壁纸 · 界面字重 · 状态栏", BlocksHome.S_WALLPAPER);
@@ -541,37 +544,6 @@ final class BlocksSettings {
                 @Override public void onClick(View v) { h.openCat(3); } }), Blocks.gap(a, 14));
         }
         return shell("System / appearance", "桌面与外观", c);
-    }
-
-    /**
-     * 角落小状态（MiniStatusService）：Wi-Fi / 电量小图标，默认关；完整状态栏开着时服务自己不画。
-     * 和状态栏 / 导航栏同属“桌面与外观”，三项都只改偏好并让服务按新设置重搭。
-     */
-    private void addMiniStatus(LinearLayout c) {
-        LinearLayout g = group(c, "角落小状态");
-        final boolean sbOn = prefs.getBoolean("statusbar", true);
-        add(g, Blocks.row(a, "显示 Wi-Fi / 电量小图标",
-                sbOn ? "状态栏开着时不显示；关掉“壁纸与状态栏”里的状态栏后生效。默认关。" : "点 Wi-Fi 图标可以开 / 关 Wi-Fi；只在状态变化时重画。默认关。",
-                toggle(prefs.getBoolean(MiniStatusService.KEY_ON, false), new Icons.Toggle.Listener() {
-                    @Override public void onToggle(boolean on) {
-                        prefs.edit().putBoolean(MiniStatusService.KEY_ON, on).commit();
-                        MiniStatusService.sync(a, true);
-                    }
-                })));
-        add(g, Blocks.row(a, "小图标位置", "Screen corner", new Blocks.Stepper(a, MiniLogic.POS_LABELS,
-                MiniLogic.clampPos(prefs.getInt(MiniStatusService.KEY_POS, MiniLogic.TOP_RIGHT)), new Blocks.Stepper.Listener() {
-                    @Override public void onStep(int i) {
-                        prefs.edit().putInt(MiniStatusService.KEY_POS, i).commit();
-                        MiniStatusService.sync(a, true);
-                    }
-                }).wrap()));
-        add(g, Blocks.row(a, "小图标里显示时间", "Clock in the mini status",
-                toggle(prefs.getBoolean(MiniStatusService.KEY_CLOCK, false), new Icons.Toggle.Listener() {
-                    @Override public void onToggle(boolean on) {
-                        prefs.edit().putBoolean(MiniStatusService.KEY_CLOCK, on).commit();
-                        MiniStatusService.sync(a, true);
-                    }
-                })));
     }
 
     // ------------------------------------------------------------------ 3. 电源与省电
@@ -594,6 +566,8 @@ final class BlocksSettings {
             TextView note = Ui.text(a, "只关前光，保留当前页面。", 12, false);
             note.setPadding(dp(12), 0, dp(12), dp(8));
             g.addView(note);
+            add(g, Blocks.row(a, "磁吸保护壳休眠", "Magnetic cover", toggle(!"0".equals(cfg.get("HALL_COVER")), new Icons.Toggle.Listener() {
+                @Override public void onToggle(boolean on) { host("HALL_COVER=" + (on ? "1" : "0")); } })));
 
         }
         if (!HostLink.isKobo()) {
@@ -604,6 +578,16 @@ final class BlocksSettings {
         if (!kobo) {
             addPowerActions(g);
             addBackgroundApps(group(c, "后台应用"));
+        }
+        if (kobo) {
+            LinearLayout pg = group(c, "电源键");
+            add(pg, Blocks.row(a, "短按电源键", "Power short press", new Blocks.Stepper(a, PWRSHORT_L, idx(PWRSHORT_V, cfg.get("POWER_SHORT"), 0), new Blocks.Stepper.Listener() {
+                @Override public void onStep(int i) { host("POWER_SHORT=" + PWRSHORT_V[i]); } })));
+            add(pg, Blocks.row(a, "长按电源键", "Power long press", new Blocks.Stepper(a, PWRLONG_L, idx(PWRLONG_V, cfg.get("POWER_LONG"), 0), new Blocks.Stepper.Listener() {
+                @Override public void onStep(int i) { host("POWER_LONG=" + PWRLONG_V[i]); } })));
+            TextView pnote = Ui.text(a, "休眠状态下按电源键始终唤醒设备；长按约 1.5 秒触发。", 12, false);
+            pnote.setPadding(dp(12), 0, dp(12), dp(8));
+            pg.addView(pnote);
         }
         LinearLayout bg = group(c, kobo ? "锁屏" : "安全");
         add(bg, Blocks.navRow(a, "锁屏密码", "开机 / 唤醒时输入 PIN", new View.OnClickListener() {

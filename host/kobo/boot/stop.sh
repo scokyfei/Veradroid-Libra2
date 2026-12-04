@@ -86,7 +86,10 @@ if [ -f "$W/sleep.fl" ]; then
     rm -f "$W/sleep.fl"
 fi
 
-rm -f "$W/fwd.id" "$W/epd.log" "$W/pid" "$W/frozen" "$W/saver_frozen" "$W/saver_nofreeze" "$W/sleeping" "$W/fl.dimmed" "$W/resolv.conf" "$W/input.log" "$W/input.err" "$W/power.fifo"
+# HALL_COVER=0 only applies to VeraDroid's mem suspend; Nickel's SleepCover must always work again.
+[ -w /sys/devices/platform/gpio-keys/Hall.deepslp_wake_en ] && echo 1 > /sys/devices/platform/gpio-keys/Hall.deepslp_wake_en 2>/dev/null || true
+
+rm -f "$W/fwd.id" "$W/epd.log" "$W/pid" "$W/frozen" "$W/saver_frozen" "$W/saver_nofreeze" "$W/sleeping" "$W/wake.ts" "$W/fl.dimmed" "$W/resolv.conf" "$W/input.log" "$W/input.err" "$W/power.fifo"
 
 # Kill all Android container processes sharing the rootfs mount
 i=0
