@@ -23,29 +23,39 @@ kobo_firmware() {
 KOBO_SYS_CLASS=${KOBO_SYS_CLASS:-/sys/class}
 KOBO_PS_DIR=${KOBO_PS_DIR:-$KOBO_SYS_CLASS/power_supply}
 
-kobo_battery() {
+kobo_battery_read() {
+    local _kb_p _kb_v
+    _KB_CAP=0
     if [ -r "$KOBO_PS_DIR/mc13892_bat/capacity" ] && read -r _kb_v < "$KOBO_PS_DIR/mc13892_bat/capacity" 2>/dev/null; then
-        case "$_kb_v" in ''|*[!0-9]*) ;; *) echo "$_kb_v"; return 0 ;; esac
+        case "$_kb_v" in ''|*[!0-9]*) ;; *) _KB_CAP=$_kb_v; return 0 ;; esac
     fi
-    for p in "$KOBO_PS_DIR/battery/capacity" "$KOBO_PS_DIR"/*/capacity; do
-        [ -r "$p" ] && read -r _kb_v < "$p" 2>/dev/null || continue
-        case "$_kb_v" in ''|*[!0-9]*) ;; *) echo "$_kb_v"; return 0 ;; esac
+    for _kb_p in "$KOBO_PS_DIR/battery/capacity" "$KOBO_PS_DIR"/*/capacity; do
+        [ -r "$_kb_p" ] && read -r _kb_v < "$_kb_p" 2>/dev/null || continue
+        case "$_kb_v" in ''|*[!0-9]*) ;; *) _KB_CAP=$_kb_v; return 0 ;; esac
     done
-    echo 0
+    return 0
+}
+
+kobo_battery() {
+    kobo_battery_read
+    echo "$_KB_CAP"
 }
 
 kobo_ext_power() {
-    local supply online type
+    local supply online type _kep_known=0
     for supply in "$KOBO_PS_DIR/acpwr/online" "$KOBO_PS_DIR/usbpwr/online"; do
-        [ -r "$supply" ] || continue
+        [ -e "$supply" ] || continue
+        _kep_known=1
         read -r online < "$supply" 2>/dev/null || continue
         case "$online" in ''|*[!0-9]*) continue ;; esac
         [ "$online" -gt 0 ] && return 0
     done
+    # Libra 2: both known supplies are 0, so skip the generic loop (3 cat forks/10s).
+    [ "$_kep_known" = 1 ] && { kobo_charge_status; return; }
     # Generic Mains/USB supplies (bd71827_ac, bd71828_ac, ...).
     for supply in "$KOBO_PS_DIR"/*/online; do
         [ -r "$supply" ] || continue
-        type=$(cat "${supply%/online}/type" 2>/dev/null)
+        { read -r type < "${supply%/online}/type"; } 2>/dev/null || type=
         case "$type" in Mains|USB) ;; *) continue ;; esac
         read -r online < "$supply" 2>/dev/null || continue
         case "$online" in ''|*[!0-9]*) continue ;; esac
@@ -55,7 +65,7 @@ kobo_ext_power() {
 }
 
 kobo_charge_status() {
-    local status
+    local status type
     if [ -r "$KOBO_PS_DIR/mc13892_bat/status" ]; then
         read -r status < "$KOBO_PS_DIR/mc13892_bat/status" 2>/dev/null || return 1
         case "$status" in Charging|Full) return 0 ;; esac
@@ -64,7 +74,9 @@ kobo_charge_status() {
     # Generic battery supplies (bd71827_bat, bd71828_bat, battery, ...).
     for _ps in "$KOBO_PS_DIR"/*/status; do
         [ -r "$_ps" ] || continue
-        [ "$(cat "${_ps%/status}/type" 2>/dev/null)" = Battery ] || continue
+        type=
+        { read -r type < "${_ps%/status}/type"; } 2>/dev/null || type=
+        [ "$type" = Battery ] || continue
         read -r status < "$_ps" 2>/dev/null || continue
         case "$status" in Charging|Full) return 0 ;; esac
     done
@@ -72,13 +84,16 @@ kobo_charge_status() {
 }
 
 kobo_is_charging() {
+    local _kic_type
     if [ -e "$KOBO_PS_DIR/mc13892_bat/status" ]; then
         kobo_charge_status
         return
     fi
     for _ps in "$KOBO_PS_DIR"/*/type; do
         [ -r "$_ps" ] || continue
-        [ "$(cat "$_ps" 2>/dev/null)" = Battery ] || continue
+        _kic_type=
+        { read -r _kic_type < "$_ps"; } 2>/dev/null || _kic_type=
+        [ "$_kic_type" = Battery ] || continue
         [ -r "${_ps%/type}/status" ] && { kobo_charge_status; return; }
     done
     kobo_ext_power

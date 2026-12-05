@@ -6109,5 +6109,272 @@ else
     fail "Step 1 unit: settings_read/gestures_write wiring wrong or LOOP_COMMIT leaked from settings.conf"
 fi
 
+# Step 2 Option A: charging-sleep WeRead profile refresh, eMMC detail buffering and zero-fork HAL/status reads.
+S2_COMPILE=$TOP/host/kobo/boot/lib/compile.sh
+S2_SLEEP=$TOP/host/kobo/boot/lib/sleep.sh
+S2_STOP=$TOP/host/kobo/boot/stop.sh
+S2_ENERGY=$TOP/host/kobo/boot/lib/energy.sh
+S2_KOBO=$TOP/host/kobo/boot/lib/kobo.sh
+S2_WD=$TOP/host/kobo/boot/lib/watchdog.sh
+
+s2_energy_ok=1
+if ! awk '/^bat_detail_flush\(\)/,/^}/' "$S2_ENERGY" > "$T/s2-flush.sh"; then s2_energy_ok=0; fi
+grep -qF 'read -r _bdf_pid _ < /proc/self/stat' "$T/s2-flush.sh" || s2_energy_ok=0
+grep -qF 'pid_lock_acquire "$W/bat-detail.lock" 5 1 atomic-dir' "$T/s2-flush.sh" || s2_energy_ok=0
+grep -qF 'pid_lock_release "$W/bat-detail.lock" "$_bdf_lock_pid"' "$T/s2-flush.sh" || s2_energy_ok=0
+grep -qF '$W/bat-detail.flush.$_bdf_pid' "$T/s2-flush.sh" || s2_energy_ok=0
+grep -qF '$file.rot.$_bdf_pid' "$T/s2-flush.sh" || s2_energy_ok=0
+if ! awk '/^bat_detail_tick\(\)/,/^}/' "$S2_ENERGY" > "$T/s2-tick.sh"; then s2_energy_ok=0; fi
+grep -qF 'bat_detail_buf_n=0' "$T/s2-flush.sh" || s2_energy_ok=0
+grep -qF '[ -s "$W/bat-detail.buf" ] || bat_detail_buf_n=0' "$T/s2-tick.sh" || s2_energy_ok=0
+grep -qF '[ -f "$W/bat-detail.buf" ] || (umask 077; : >> "$W/bat-detail.buf")' "$T/s2-tick.sh" || s2_energy_ok=0
+grep -qF 'BAT_DETAIL_FLUSH_ROWS:-10' "$T/s2-tick.sh" || s2_energy_ok=0
+grep -qF '[ -r "$W/verahome.uid" ] && bat_detail_flush' "$T/s2-tick.sh" || s2_energy_ok=0
+if grep -qF '(umask 077; printf' "$T/s2-tick.sh"; then s2_energy_ok=0; fi
+s2_stop_flush=$(grep -cF 'type bat_detail_flush >/dev/null 2>&1 && bat_detail_flush' "$S2_STOP" || true)
+[ "${s2_stop_flush:-0}" -ge 2 ] || s2_energy_ok=0
+grep -qF 'rm -rf "$W/weread.prof.lock" "$W/bat-detail.lock"' "$S2_STOP" || s2_energy_ok=0
+grep -q 'for m in .*energy' "$S2_STOP" || s2_energy_ok=0
+if [ "$s2_energy_ok" -eq 1 ]; then
+    ok "Step 2A: energy flush uses real-PID lock serialization, tick buffers without per-tick subshell, flush on both stop paths"
+else
+    fail "Step 2A: energy flush real-PID/lock, no-subshell tick, 10-row default, or stop.sh dual-path flush missing"
+fi
+
+s2_compile_ok=1
+grep -qE '^weread_prof_refresh_try\(\)' "$S2_COMPILE" || s2_compile_ok=0
+if ! awk '/^weread_prof_refresh_try\(\)/,/^}/' "$S2_COMPILE" > "$T/s2-wrprof.sh"; then s2_compile_ok=0; fi
+grep -qF 'read -r _up _ < /proc/uptime' "$T/s2-wrprof.sh" || s2_compile_ok=0
+grep -qF 'mkdir "$W/weread.prof.lock" 2>/dev/null' "$T/s2-wrprof.sh" || s2_compile_ok=0
+grep -qF '> "$W/weread.prof.lock/t"' "$T/s2-wrprof.sh" || s2_compile_ok=0
+grep -qF 'read -r _wpr_lock_t < "$W/weread.prof.lock/t"' "$T/s2-wrprof.sh" || s2_compile_ok=0
+if grep -qF 'stat -c %Y "$W/weread.prof.lock"' "$T/s2-wrprof.sh"; then s2_compile_ok=0; fi
+grep -qF -- '-ge 30' "$T/s2-wrprof.sh" || s2_compile_ok=0
+grep -qF 'rm -rf "$W/weread.prof.lock" 2>/dev/null' "$T/s2-wrprof.sh" || s2_compile_ok=0
+grep -qF 'com.tencent.weread.eink' "$T/s2-wrprof.sh" || s2_compile_ok=0
+grep -qF 'compile_idle_s' "$T/s2-wrprof.sh" || s2_compile_ok=0
+grep -qF 'wait "$_wpr_child"' "$T/s2-wrprof.sh" || s2_compile_ok=0
+grep -qF 'kill -TERM "$_wpr_child"' "$T/s2-wrprof.sh" || s2_compile_ok=0
+grep -qF 'kobo_is_charging' "$T/s2-wrprof.sh" || s2_compile_ok=0
+grep -qF '86400' "$T/s2-wrprof.sh" || s2_compile_ok=0
+grep -qF '2048' "$T/s2-wrprof.sh" || s2_compile_ok=0
+grep -qF 'charging+${mode}' "$T/s2-wrprof.sh" || s2_compile_ok=0
+if ! awk '/^weread_prof_abort\(\)/,/^}/' "$S2_COMPILE" > "$T/s2-wrabort.sh"; then s2_compile_ok=0; fi
+grep -qF 'pgrep -P "$p"' "$T/s2-wrabort.sh" || s2_compile_ok=0
+grep -qF 'kill -TERM "$p"' "$T/s2-wrabort.sh" || s2_compile_ok=0
+grep -qF 'kill -KILL "$p"' "$T/s2-wrabort.sh" || s2_compile_ok=0
+grep -qF '/proc/[0-9]*/cmdline' "$T/s2-wrabort.sh" || s2_compile_ok=0
+grep -qF '*dex2oat*com.tencent.weread.eink*' "$T/s2-wrabort.sh" || s2_compile_ok=0
+grep -qF 'rm -rf "$W/weread.prof.lock"' "$T/s2-wrabort.sh" || s2_compile_ok=0
+if ! awk '/^compile_watch\(\)/,/^}/' "$S2_COMPILE" > "$T/s2-compile-watch.sh"; then s2_compile_ok=0; fi
+grep -qF 'weread_prof_refresh_try idle' "$T/s2-compile-watch.sh" || s2_compile_ok=0
+if ! awk '/^kobo_enter_sleep\(\)/,/^}/' "$S2_SLEEP" > "$T/s2-enter-sleep.sh"; then s2_compile_ok=0; fi
+grep -qF 'weread_prof_refresh_try sleep' "$T/s2-enter-sleep.sh" || s2_compile_ok=0
+grep -qF 'bat_detail_flush' "$T/s2-enter-sleep.sh" || s2_compile_ok=0
+grep -qF 'WeRead speed-profile refresh in progress, leaving android running' "$T/s2-enter-sleep.sh" || s2_compile_ok=0
+grep -qF '[ -d "$W/weread.prof.lock" ]' "$T/s2-enter-sleep.sh" || s2_compile_ok=0
+if ! awk '/weread_prof_refresh_try sleep/{wr=NR} /bat_detail_flush/{bf=NR} /if ! sleep_stop_idle_mtp \|\| sleep_freeze_busy/{tb=NR} /kobo_deep_suspend/{ds=NR} END{exit !(wr&&bf&&tb&&ds&&bf<ds&&wr<tb)}' "$T/s2-enter-sleep.sh"; then s2_compile_ok=0; fi
+if ! awk '/^sleep_transfer_busy\(\)/,/^}/' "$S2_SLEEP" > "$T/s2-transfer-busy.sh"; then s2_compile_ok=0; fi
+if grep -qF 'weread.prof.pid' "$T/s2-transfer-busy.sh"; then s2_compile_ok=0; fi
+if ! awk '/^sleep_freeze_busy\(\)/,/^}/' "$S2_SLEEP" > "$T/s2-freeze-busy.sh"; then s2_compile_ok=0; fi
+grep -qF 'sleep_transfer_busy' "$T/s2-freeze-busy.sh" || s2_compile_ok=0
+grep -qF 'alive "$W/weread.prof.pid"' "$T/s2-freeze-busy.sh" || s2_compile_ok=0
+grep -qF '[ -d "$W/weread.prof.lock" ]' "$T/s2-freeze-busy.sh" || s2_compile_ok=0
+if ! awk '/^sleep_watch\(\)/,/^}/' "$S2_SLEEP" > "$T/s2-sleep-watch.sh"; then s2_compile_ok=0; fi
+grep -qF '! sleep_ext_power' "$T/s2-sleep-watch.sh" || s2_compile_ok=0
+grep -qF 'alive "$W/weread.prof.pid" || [ -d "$W/weread.prof.lock" ]' "$T/s2-sleep-watch.sh" || s2_compile_ok=0
+grep -qF 'weread_prof_abort' "$T/s2-sleep-watch.sh" || s2_compile_ok=0
+grep -qF 'charger unplugged during WeRead speed-profile refresh, aborting refresh to enter suspend' "$T/s2-sleep-watch.sh" || s2_compile_ok=0
+grep -qF '[ -f "$W/saver_nofreeze" ] && ! sleep_freeze_busy; then' "$T/s2-sleep-watch.sh" || s2_compile_ok=0
+grep -qF 'if sleep_transfer_busy; then' "$T/s2-sleep-watch.sh" || s2_compile_ok=0
+s2_stop_kills=$(grep -c 'for f in .*weread\.prof' "$S2_STOP" || true)
+[ "${s2_stop_kills:-0}" -ge 2 ] || s2_compile_ok=0
+grep -qF 'rm -rf "$W/weread.prof.lock" "$W/bat-detail.lock"' "$S2_STOP" || s2_compile_ok=0
+grep -qF 'rm -rf "$W/weread.prof.lock"' "$S2_STOP" || s2_compile_ok=0
+if [ "$s2_compile_ok" -eq 1 ]; then
+    ok "Step 2A: WeRead advisory lock + abort helper, foreground-reader guard, charger-unplug abort, specific sleep log, stop cleanup"
+else
+    fail "Step 2A: WeRead lock/abort, foreground guard, charger-unplug abort, log message, or stop cleanup missing"
+fi
+
+check_step2_bat_detail() (
+    set +eu
+    D=$T/step2-bat; rm -rf "$D"
+    mkdir -p "$D/w" "$D/sys/data" "$D/ps/mc13892_bat" "$D/bl" "$D/net/wlan0" "$D/x/home" || exit 1
+    W=$D/w; SYS=$D/sys; X=$D/x
+    KOBO_BL_BRIGHT=$D/bl/brightness; KOBO_BL_COLOR=$D/bl/color
+    printf '3700000\n' > "$D/ps/mc13892_bat/voltage_now" || exit 1
+    printf '80\n' > "$KOBO_BL_BRIGHT" || exit 1
+    printf '5\n' > "$KOBO_BL_COLOR" || exit 1
+    printf '0x1003\n' > "$D/net/wlan0/flags" || exit 1
+    printf 'com.tencent.weread.eink\n' > "$X/home/fg" || exit 1
+    printf '1000\n' > "$W/verahome.uid" || exit 1
+    : > "$D/uptime"
+    numeric() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; }
+    bt_is_on() { return 0; }
+    chown() { return 0; }
+    pid_lock_acquire() { : > "$D/lock.acquired"; return 0; }
+    pid_lock_release() { : > "$D/lock.released"; return 0; }
+    date() { printf '%s\n' "$FAKE_NOW"; }
+    {
+        awk '/^bat_detail_flush\(\)/,/^}/' "$S2_ENERGY"
+        awk '/^bat_detail_tick\(\)/,/^}/' "$S2_ENERGY"
+    } | sed -e "s#/sys/class/power_supply/mc13892_bat#$D/ps/mc13892_bat#g" \
+              -e "s#/proc/uptime#$D/uptime#g" \
+              -e "s#/sys/class/net/wlan0#$D/net/wlan0#g" > "$D/fn.sh" || exit 1
+    . "$D/fn.sh" || exit 1
+    tick_row() {
+        _tr_now=$1; _tr_up=$2; _tr_cap=$3
+        FAKE_NOW=$_tr_now
+        printf '%s 0.0\n' "$_tr_up" > "$D/uptime" || return 1
+        printf '%s\n' "$_tr_cap" > "$D/ps/mc13892_bat/current_now" || return 1
+        bat_detail_previous="$((_tr_now - 30)) $((_tr_up - 30)) $((_tr_cap + 10)) 80 5 1 1 com.tencent.weread.eink 3700000"
+        bat_detail_tick 0
+    }
+    bd_mode() { if stat -c '%a' "$1" >/dev/null 2>&1; then stat -c '%a' "$1"; else stat -f '%Lp' "$1"; fi; }
+
+    # 1st tick buffers in tmpfs; the ext4 detail log must not be created yet.
+    BAT_DETAIL_FLUSH_ROWS=20
+    bat_detail_file_ready=0
+    bat_detail_buf_n=0
+    rm -f "$SYS/data/.vd-battery-detail.log" "$W/bat-detail.buf" "$D/lock.acquired" "$D/lock.released"
+    tick_row 1000030 1030 4990 || exit 1
+    [ -s "$W/bat-detail.buf" ] || exit 1
+    [ "$(bd_mode "$W/bat-detail.buf")" = 600 ] || exit 1
+    [ ! -e "$SYS/data/.vd-battery-detail.log" ] || exit 1
+    [ "$(wc -l < "$W/bat-detail.buf" | tr -d ' ')" = 1 ] || exit 1
+    # Entering charging/sleeping flushes the pending buffer promptly under the mkdir lock.
+    bat_detail_tick 1 || exit 1
+    [ -f "$D/lock.acquired" ] && [ -f "$D/lock.released" ] || exit 1
+    [ ! -e "$W/bat-detail.buf" ] || exit 1
+    [ -f "$SYS/data/.vd-battery-detail.log" ] || exit 1
+    [ "$(wc -l < "$SYS/data/.vd-battery-detail.log" | tr -d ' ')" = 1 ] || exit 1
+    [ "$(bd_mode "$SYS/data/.vd-battery-detail.log")" = 640 ] || exit 1
+    [ "$bat_detail_buf_n" = 0 ] || exit 1
+    # A second flush with no buffer is a no-op and never duplicates rows.
+    rm -f "$D/lock.acquired" "$D/lock.released"
+    bat_detail_flush || exit 1
+    [ -f "$D/lock.acquired" ] && [ -f "$D/lock.released" ] || exit 1
+    [ "$(wc -l < "$SYS/data/.vd-battery-detail.log" | tr -d ' ')" = 1 ] || exit 1
+
+    # BAT_DETAIL_FLUSH_ROWS=2: the second row flushes both atomically (0640, buffer cleared).
+    rm -f "$SYS/data/.vd-battery-detail.log" "$W/bat-detail.buf"
+    BAT_DETAIL_FLUSH_ROWS=2
+    bat_detail_file_ready=0
+    bat_detail_buf_n=0
+    tick_row 1000090 1090 4975 || exit 1
+    [ -s "$W/bat-detail.buf" ] || exit 1
+    [ ! -e "$SYS/data/.vd-battery-detail.log" ] || exit 1
+    tick_row 1000120 1120 4965 || exit 1
+    [ ! -e "$W/bat-detail.buf" ] || exit 1
+    [ "$(wc -l < "$SYS/data/.vd-battery-detail.log" | tr -d ' ')" = 2 ] || exit 1
+    [ "$(bd_mode "$SYS/data/.vd-battery-detail.log")" = 640 ] || exit 1
+    [ "$bat_detail_buf_n" = 0 ] || exit 1
+    bat_detail_flush || exit 1
+    [ "$(wc -l < "$SYS/data/.vd-battery-detail.log" | tr -d ' ')" = 2 ] || exit 1
+
+    # Missing verahome.uid suppresses the flush; the counter stays accurate and the
+    # next tick flushes normally once the uid cache exists again.
+    rm -f "$SYS/data/.vd-battery-detail.log" "$W/bat-detail.buf" "$W/verahome.uid"
+    BAT_DETAIL_FLUSH_ROWS=1
+    bat_detail_file_ready=0
+    bat_detail_buf_n=0
+    tick_row 1000150 1150 4955 || exit 1
+    [ ! -e "$SYS/data/.vd-battery-detail.log" ] || exit 1
+    [ "$bat_detail_buf_n" = 1 ] || exit 1
+    printf '1000\n' > "$W/verahome.uid" || exit 1
+    tick_row 1000180 1180 4945 || exit 1
+    [ -f "$SYS/data/.vd-battery-detail.log" ] || exit 1
+    [ "$bat_detail_buf_n" = 0 ] || exit 1
+    exit 0
+)
+if check_step2_bat_detail; then
+    ok "Step 2A unit: bat_detail_tick buffers in tmpfs, row threshold/charging flush atomically, no duplicate rows"
+else
+    fail "Step 2A unit: bat_detail_tick/flush buffering, mode 0640 or no-duplicate behaviour wrong"
+fi
+
+check_step2_kobo_power() (
+    set +eu
+    D=$T/step2-kobo; rm -rf "$D"
+    K=$D/libra
+    mkdir -p "$K/power_supply/acpwr" "$K/power_supply/usbpwr" "$K/power_supply/mc13892_bat" \
+             "$K/power_supply/generic_ac" || exit 1
+    printf '0\n' > "$K/power_supply/acpwr/online" || exit 1
+    printf '0\n' > "$K/power_supply/usbpwr/online" || exit 1
+    printf 'Discharging\n' > "$K/power_supply/mc13892_bat/status" || exit 1
+    printf '42\n' > "$K/power_supply/mc13892_bat/capacity" || exit 1
+    # A generic Mains supply online must be ignored once a known Libra 2 node exists.
+    printf 'Mains\n' > "$K/power_supply/generic_ac/type" || exit 1
+    printf '1\n' > "$K/power_supply/generic_ac/online" || exit 1
+    unset KOBO_PS_DIR KOBO_BL_COLOR KOBO_BL_BRIGHT
+    KOBO_SYS_CLASS=$K
+    export KOBO_SYS_CLASS
+    . "$S2_KOBO" || exit 1
+    kobo_battery_read || exit 1
+    [ "$_KB_CAP" = 42 ] || exit 1
+    [ "$(kobo_battery)" = 42 ] || exit 1
+    if kobo_ext_power; then exit 1; fi
+    printf '1\n' > "$K/power_supply/usbpwr/online" || exit 1
+    kobo_ext_power || exit 1
+    printf '0\n' > "$K/power_supply/usbpwr/online" || exit 1
+
+    # Generic Rev B bd71827_ac path still works after the Libra 2 fast path.
+    R=$D/revb
+    mkdir -p "$R/power_supply/bd71827_bat" "$R/power_supply/bd71827_ac" \
+             "$R/backlight/mxc_msp430.0" "$R/leds/aw99703-bl_FL1" || exit 1
+    printf '77\n' > "$R/power_supply/bd71827_bat/capacity" || exit 1
+    printf 'Battery\n' > "$R/power_supply/bd71827_bat/type" || exit 1
+    printf 'Charging\n' > "$R/power_supply/bd71827_bat/status" || exit 1
+    printf 'Mains\n' > "$R/power_supply/bd71827_ac/type" || exit 1
+    printf '1\n' > "$R/power_supply/bd71827_ac/online" || exit 1
+    unset KOBO_PS_DIR KOBO_BL_COLOR KOBO_BL_BRIGHT
+    KOBO_SYS_CLASS=$R
+    export KOBO_SYS_CLASS
+    . "$S2_KOBO" || exit 1
+    kobo_battery_read || exit 1
+    [ "$_KB_CAP" = 77 ] || exit 1
+    kobo_ext_power || exit 1
+    kobo_is_charging || exit 1
+    printf '0\n' > "$R/power_supply/bd71827_ac/online" || exit 1
+    printf 'Discharging\n' > "$R/power_supply/bd71827_bat/status" || exit 1
+    if kobo_ext_power || kobo_is_charging; then exit 1; fi
+    exit 0
+)
+if check_step2_kobo_power; then
+    ok "Step 2A unit: kobo_battery_read sets _KB_CAP; Libra 2 ext-power fast path skips generic loop; Rev B bd71827 works"
+else
+    fail "Step 2A unit: kobo_battery_read/_KB_CAP or kobo_ext_power Libra 2/Rev B behaviour wrong"
+fi
+
+s2_zero_ok=1
+for s2_fn in kobo_ext_power kobo_charge_status kobo_is_charging; do
+    if ! awk "/^$s2_fn\(\)/,/^}/" "$S2_KOBO" > "$T/s2-$s2_fn.sh"; then s2_zero_ok=0; fi
+    [ -s "$T/s2-$s2_fn.sh" ] || s2_zero_ok=0
+    if grep -Fq '$(cat ' "$T/s2-$s2_fn.sh"; then s2_zero_ok=0; fi
+done
+if ! awk '/kobo_battery_read; cur_st_bat=/{f=1} f{print} f&&/cur_st_ip=\$last_st_ip/{exit}' "$S2_WD" > "$T/s2-wd-block.sh"; then s2_zero_ok=0; fi
+grep -qF 'kobo_battery_read; cur_st_bat=$_KB_CAP' "$T/s2-wd-block.sh" || s2_zero_ok=0
+grep -qF '/sys/class/net/wlan0/operstate' "$T/s2-wd-block.sh" || s2_zero_ok=0
+grep -qF '/sys/class/net/wlan0/carrier_changes' "$T/s2-wd-block.sh" || s2_zero_ok=0
+grep -qF 'read -r _wcc < /sys/class/net/wlan0/carrier_changes' "$T/s2-wd-block.sh" || s2_zero_ok=0
+grep -qF '[ -n "$_wcc" ] && [ "$_wcc" != "$last_st_wcc" ]' "$T/s2-wd-block.sh" || s2_zero_ok=0
+grep -qF 'last_st_wcc=$_wcc' "$T/s2-wd-block.sh" || s2_zero_ok=0
+grep -qF 'last_st_wcc=' "$S2_WD" || s2_zero_ok=0
+grep -qF '[ $((_wt % 10)) -eq 0 ]' "$T/s2-wd-block.sh" || s2_zero_ok=0
+grep -qF '[ $((_wt % 4)) -eq 0 ]' "$T/s2-wd-block.sh" || s2_zero_ok=0
+grep -qF 'if [ "$_wop" = down ]; then' "$T/s2-wd-block.sh" || s2_zero_ok=0
+grep -qF 'cur_st_ip=' "$T/s2-wd-block.sh" || s2_zero_ok=0
+grep -qF 'kobo_wifi_ip' "$T/s2-wd-block.sh" || s2_zero_ok=0
+grep -qF 'last_st_wop=$_wop' "$T/s2-wd-block.sh" || s2_zero_ok=0
+s2_gate_line=$(grep -nF 'if [ "$_wop" != "$last_st_wop" ]' "$T/s2-wd-block.sh" | cut -d: -f1 | head -1)
+s2_fork_line=$(grep -nF 'kobo_wifi_ip' "$T/s2-wd-block.sh" | cut -d: -f1 | head -1)
+[ -n "$s2_gate_line" ] && [ -n "$s2_fork_line" ] && [ "$s2_gate_line" -lt "$s2_fork_line" ] || s2_zero_ok=0
+if [ "$s2_zero_ok" -eq 1 ]; then
+    ok "Step 2A: kobo power helpers are fork-free (no \$(cat)); watchdog uses kobo_battery_read + operstate/carrier_changes-gated kobo_wifi_ip"
+else
+    fail "Step 2A: kobo.sh generic power loops still fork cat, or watchdog status reads are not zero-fork/carrier-gated"
+fi
+
 [ "$FAIL" -eq 0 ] || exit 1
 echo "ALL KOBO LIBRA 2 STATIC CHECKS PASSED"

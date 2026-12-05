@@ -397,6 +397,13 @@ sleep_transfer_busy() {
         || { type usb_mtp_active >/dev/null 2>&1 && usb_mtp_active; }
 }
 
+# A WeRead speed-profile refresh may keep Android unfrozen but must not block the idle
+# sleep timeout (frontlight off / screensaver). Only the actual freeze/suspend decision
+# waits for the refresh (pid or an in-flight spawn holding the lock).
+sleep_freeze_busy() {
+    sleep_transfer_busy || alive "$W/weread.prof.pid" || [ -d "$W/weread.prof.lock" ]
+}
+
 kobo_enter_sleep() {
     [ -f "$W/saver_frozen" ] || [ -f "$W/sleeping" ] && return 0
     touch "$W/sleeping"
@@ -412,9 +419,21 @@ kobo_enter_sleep() {
     echo "${cur_fl:-0}" > "$W/sleep.fl"
     kobo_light_set 0
     screensaver_show
-    if ! sleep_stop_idle_mtp || sleep_transfer_busy; then
+    # Persist buffered battery detail rows before Android freezes and/or mem-suspends.
+    type bat_detail_flush >/dev/null 2>&1 && bat_detail_flush || true
+    # Charging sleep: let the WeRead speed-profile refresh run before deciding to freeze.
+    # It publishes $W/weread.prof.pid (or holds weread.prof.lock mid-spawn), so
+    # sleep_freeze_busy below keeps Android unfrozen until the refresh finishes.
+    if sleep_ext_power && type weread_prof_refresh_try >/dev/null 2>&1; then
+        weread_prof_refresh_try sleep || true
+    fi
+    if ! sleep_stop_idle_mtp || sleep_freeze_busy; then
         touch "$W/saver_nofreeze"
-        t "sleep: transfer/install in progress, leaving android running"
+        if alive "$W/weread.prof.pid" || [ -d "$W/weread.prof.lock" ]; then
+            t "sleep: WeRead speed-profile refresh in progress, leaving android running"
+        else
+            t "sleep: transfer/install in progress, leaving android running"
+        fi
     else
         android_freeze && touch "$W/saver_frozen"
         type wifi_ps_restore >/dev/null 2>&1 && wifi_ps_restore
@@ -532,7 +551,19 @@ sleep_watch() {
         # While sleeping in screensaver fallback (e.g. unplugged after charging sleep or transient suspend failure),
         # automatically upgrade to true mem deep suspend once not charging.
         if [ -f "$W/sleeping" ]; then
-            if [ -f "$W/saver_nofreeze" ] && ! sleep_transfer_busy; then
+            if [ -f "$W/saver_nofreeze" ] && ! sleep_ext_power &&
+                { alive "$W/weread.prof.pid" || [ -d "$W/weread.prof.lock" ]; }; then
+                t "sleep: charger unplugged during WeRead speed-profile refresh, aborting refresh to enter suspend"
+                if type weread_prof_abort >/dev/null 2>&1; then
+                    weread_prof_abort
+                else
+                    _wp=$(cat "$W/weread.prof.pid" 2>/dev/null)
+                    [ -n "$_wp" ] && kill -TERM "$_wp" 2>/dev/null || true
+                    rm -f "$W/weread.prof.pid"
+                    rm -rf "$W/weread.prof.lock" 2>/dev/null || true
+                fi
+            fi
+            if [ -f "$W/saver_nofreeze" ] && ! sleep_freeze_busy; then
                 [ -f "$W/sleeping" ] || continue
                 rm -f "$W/saver_nofreeze"
                 [ -f "$W/sleeping" ] || continue

@@ -5,7 +5,7 @@
 VD=${VD:-$(cd "$(dirname "$0")/.." && pwd)}
 export VD
 . "$VD/boot/lib/common.sh"
-for m in settings memory freeze framework container bt input network usb; do
+for m in settings memory freeze framework container bt input network usb energy; do
     [ -f "$VD/boot/lib/$m.sh" ] && . "$VD/boot/lib/$m.sh"
 done
 cd / 2>/dev/null || true
@@ -82,7 +82,7 @@ fi
 android_thaw 2>/dev/null || true
 
 ps=
-for f in watchdog guard sleep cmd boot afterboot homeaot prefetch compile diagboot; do
+for f in watchdog guard sleep cmd boot afterboot homeaot prefetch compile weread.prof diagboot; do
     p=$(cat "$W/$f.pid" 2>/dev/null)
     [ -n "$p" ] || continue
     is_ancestor "$p" && continue
@@ -101,7 +101,9 @@ while [ -n "$ps" ] && [ $i -lt 10 ]; do
     usleep 100000; i=$((i + 1))
 done
 for p in $ps; do kill -9 "$p" 2>/dev/null || true; done
-for f in watchdog guard sleep cmd boot afterboot homeaot prefetch compile diagboot; do rm -f "$W/$f.pid"; done
+for f in watchdog guard sleep cmd boot afterboot homeaot prefetch compile weread.prof diagboot; do rm -f "$W/$f.pid"; done
+# Drop refresh/flush serialization locks after their owners are gone.
+rm -rf "$W/weread.prof.lock" "$W/bat-detail.lock" 2>/dev/null || true
 rm -rf "$W/compile.quit" "$W/compile.guard" "$W/compile.lock" "$W/compile.queue" "$W/booted" "$W/pkglist.stamp" "$W/wifi.rx" "$W/wifi.busy"
 # appslim 运行状态（锁 / 版本签名 / mtime）：下次开机重新做。$SYS/appslim 的恢复记录要留着！
 rm -rf "$W/appslim.lock" 2>/dev/null || true
@@ -181,6 +183,8 @@ if [ -f "$VD/boot/lib/appprof.sh" ] && . "$VD/boot/lib/appprof.sh"; then
 fi
 
 if [ -n "$STALE" ]; then
+    # Persist buffered battery detail rows before the stale unmount as well.
+    type bat_detail_flush >/dev/null 2>&1 && bat_detail_flush || true
     rm -rf "$W/kfb"
     sys_holders_kill
     storage_umount
@@ -194,6 +198,8 @@ wifi_ps_restore 2>/dev/null || true
 rm -f "$W/cmdline"
 
 # Release $SYS and detach loop device BEFORE restarting Nickel/udevadm so USB mass storage can mount cleanly.
+# Persist buffered battery detail rows while $SYS/data is still mounted.
+type bat_detail_flush >/dev/null 2>&1 && bat_detail_flush || true
 rm -rf "$W/kfb"
 sys_holders_kill
 storage_rc=0

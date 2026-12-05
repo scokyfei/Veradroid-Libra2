@@ -314,6 +314,8 @@ watchdog() {
     last_st_mtp=
     last_st_usb=
     last_st_ip=
+    last_st_wop=
+    last_st_wcc=
     last_bg_fg=
     last_ss=
     _wt=0
@@ -333,6 +335,7 @@ watchdog() {
         kobo_ext_power && cur_st_ext=1 || cur_st_ext=0
         if [ "$cur_st_ext" = 1 ] || [ -f "$W/frozen" ] || [ -f "$W/saver_frozen" ] || [ -f "$W/sleeping" ]; then
             bat_detail_previous=
+            [ -s "$W/bat-detail.buf" ] && type bat_detail_flush >/dev/null 2>&1 && bat_detail_flush || true
         fi
         cur_st_mtp=0
         cur_st_usb=0
@@ -411,9 +414,28 @@ watchdog() {
                     bgnice_tick
                 fi
             fi
-            cur_st_bat=$(kobo_battery 2>/dev/null)
-            if [ $((_wt % 2)) -eq 0 ] || [ -z "$last_st_ip" ]; then
-                cur_st_ip=$(kobo_wifi_ip 2>/dev/null)
+            kobo_battery_read; cur_st_bat=$_KB_CAP
+            _wop=down
+            { read -r _wop < /sys/class/net/wlan0/operstate; } 2>/dev/null || _wop=down
+            _wcc=
+            { read -r _wcc < /sys/class/net/wlan0/carrier_changes; } 2>/dev/null || _wcc=
+            _wcc_due=0
+            if [ -n "$_wcc" ]; then
+                [ $((_wt % 10)) -eq 0 ] && _wcc_due=1
+            else
+                [ $((_wt % 4)) -eq 0 ] && _wcc_due=1
+            fi
+            if [ "$_wop" != "$last_st_wop" ] ||
+                { [ -n "$_wcc" ] && [ "$_wcc" != "$last_st_wcc" ]; } ||
+                { [ "$_wop" != down ] && [ -z "$last_st_ip" ]; } ||
+                [ "$_wcc_due" = 1 ]; then
+                last_st_wop=$_wop
+                last_st_wcc=$_wcc
+                if [ "$_wop" = down ]; then
+                    cur_st_ip=
+                else
+                    cur_st_ip=$(kobo_wifi_ip 2>/dev/null)
+                fi
             else
                 cur_st_ip=$last_st_ip
             fi

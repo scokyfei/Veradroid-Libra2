@@ -42,12 +42,70 @@ bat_status_lines() { # status_write 调用
     return 0
 }
 
+# Drain buffered battery-detail rows into $SYS/data/.vd-battery-detail.log.
+# BusyBox ash subshells inherit the parent's $$, so use /proc/self/stat for a unique
+# per-process claim/rotation name. A mkdir lock serializes flush+rotation across
+# watchdog, sleep_watch and stop.sh. Returns 0 as a no-op when the buffer is empty,
+# the image is unmounted, or another process is already flushing.
+bat_detail_flush() {
+    local f file rot uid gid sz _bdf_pid _bdf_lock_pid _bdf_lock=0 _bdf_ready=1
+    # Any flush attempt (successful or not) starts a fresh row count; the caller's
+    # tick counter must not make us retry a fruitless flush on every 30s tick.
+    bat_detail_buf_n=0
+    { read -r _bdf_pid _ < /proc/self/stat; } 2>/dev/null || _bdf_pid=$$
+    case "$_bdf_pid" in ''|*[!0-9]*) _bdf_pid=$$ ;; esac
+    _bdf_lock_pid=$_bdf_pid
+    if type pid_lock_acquire >/dev/null 2>&1; then
+        pid_lock_acquire "$W/bat-detail.lock" 5 1 atomic-dir "$_bdf_lock_pid" || return 0
+        _bdf_lock=1
+    fi
+    f="$W/bat-detail.flush.$_bdf_pid"
+    if mv -f "$W/bat-detail.buf" "$f" 2>/dev/null && [ -s "$f" ] && [ -d "$SYS/data" ]; then
+        file="$SYS/data/.vd-battery-detail.log"
+        if [ "${bat_detail_file_ready:-0}" != 1 ] || [ ! -f "$file" ]; then
+            _bdf_ready=0
+            { read -r uid < "$W/verahome.uid"; } 2>/dev/null || uid=
+            case "$uid" in
+                ''|*[!0-9]*) ;;
+                *) [ "$uid" -gt 0 ] && _bdf_ready=1 ;;
+            esac
+            if [ "$_bdf_ready" = 1 ] &&
+                (umask 077; : >> "$file") && chown "0:$uid" "$file" && chmod 640 "$file"; then
+                bat_detail_file_ready=1
+            else
+                _bdf_ready=0
+            fi
+        fi
+        if [ "$_bdf_ready" = 1 ] && cat "$f" >> "$file" 2>/dev/null; then
+            rm -f "$f"
+            sz=$(wc -c < "$file" 2>/dev/null || echo 0)
+            set -- $sz; sz=${1:-0}
+            case "$sz" in ''|*[!0-9]*) sz=0 ;; esac
+            if [ "$sz" -gt 524288 ]; then
+                gid=$(stat -c %g "$file" 2>/dev/null || echo 0)
+                case "$gid" in ''|*[!0-9]*) gid=0 ;; esac
+                rot="$file.rot.$_bdf_pid"
+                if (umask 077; tail -c 262144 "$file" > "$rot") &&
+                    chown "0:$gid" "$rot" && chmod 640 "$rot"; then
+                    mv -f "$rot" "$file" || rm -f "$rot"
+                else
+                    rm -f "$rot"
+                fi
+            fi
+        fi
+    fi
+    rm -f "$f"
+    [ "$_bdf_lock" = 1 ] && pid_lock_release "$W/bat-detail.lock" "$_bdf_lock_pid"
+    return 0
+}
+
 # Libra 2's ricoh619 driver exposes RE_CAP (remaining mAh) as current_now.
 # Keep uninterrupted battery-only intervals, using a dash for a state that changed.
 bat_detail_tick() {
-    local now up capacity voltage light color flags wifi bt pkg step drain file uid
+    local now up capacity voltage light color flags wifi bt pkg step drain
     if [ "$1" != 0 ] || [ -f "$W/frozen" ] || [ -f "$W/saver_frozen" ] || [ -f "$W/sleeping" ]; then
         bat_detail_previous=
+        [ -s "$W/bat-detail.buf" ] && type bat_detail_flush >/dev/null 2>&1 && bat_detail_flush || true
         return 0
     fi
     if ! { read -r capacity < /sys/class/power_supply/mc13892_bat/current_now; } 2>/dev/null ||
@@ -98,19 +156,12 @@ bat_detail_tick() {
         voltage=$((($9 + voltage) / 2))
     fi
 
-    file="$SYS/data/.vd-battery-detail.log"
-    if [ "${bat_detail_file_ready:-0}" != 1 ]; then
-        { read -r uid < "$W/verahome.uid"; } 2>/dev/null || return 0
-        numeric "$uid" && [ "$uid" -gt 0 ] || return 0
-        (umask 077; : >> "$file") && chown "0:$uid" "$file" && chmod 640 "$file" || return 0
-        bat_detail_file_ready=1
-    fi
-    bat_detail_rows=$(( ${bat_detail_rows:-0} + 1 ))
-    if [ "$((bat_detail_rows % 64))" -eq 1 ] && [ "$(wc -c < "$file")" -gt 524288 ]; then
-        if (umask 077; tail -c 262144 "$file" > "$file.tmp") &&
-            chown "0:$(stat -c %g "$file")" "$file.tmp" && chmod 640 "$file.tmp"; then
-            mv -f "$file.tmp" "$file"
-        fi
-    fi
-    printf '%s %s %s %s %s %s %s %s %s\n' "$now" "$step" "$drain" "$light" "$color" "$wifi" "$bt" "$pkg" "$voltage" >> "$file"
+    # Buffer in tmpfs: one flush per ~5 minutes instead of a direct ext4 append every 30s.
+    # Create the 0600 buffer once; subsequent appends are pure shell builtins (no subshell).
+    [ -s "$W/bat-detail.buf" ] || bat_detail_buf_n=0
+    [ -f "$W/bat-detail.buf" ] || (umask 077; : >> "$W/bat-detail.buf")
+    printf '%s %s %s %s %s %s %s %s %s\n' "$now" "$step" "$drain" "$light" "$color" "$wifi" "$bt" "$pkg" "$voltage" >> "$W/bat-detail.buf"
+    bat_detail_buf_n=$(( ${bat_detail_buf_n:-0} + 1 ))
+    [ "$bat_detail_buf_n" -ge "${BAT_DETAIL_FLUSH_ROWS:-10}" ] && [ -r "$W/verahome.uid" ] && bat_detail_flush || true
+    return 0
 }

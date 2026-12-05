@@ -214,6 +214,134 @@ compile_scan() { # 所有还没编好的数据区应用排队
     [ -s $CQ ] && compile_kick
     return 0
 }
+# WeRead speed-profile refresh: charging + idle (mode=idle, >=120s) or while entering a
+# charging screensaver sleep (mode=sleep, idle skipped unless the reader stays foreground).
+# Serialized with $W/weread.prof.lock so watchdog and sleep_watch can never start two jobs.
+weread_prof_refresh_try() { # [idle|sleep]
+    local mode wp_cur wp_ref wp_st wp_now wp_last wp_csz wp_rsz _up _wpr_b _wpr_fg \
+        _wpr_ok _wpr_lock_t
+    mode=${1:-idle}
+    [ -f "$W/booted" ] || return 1
+    { read -r _wpr_b < "$W/booted"; } 2>/dev/null || return 1
+    case "$_wpr_b" in ''|*[!0-9]*) return 1 ;; esac
+    read -r _up _ < /proc/uptime 2>/dev/null || return 1
+    _up=${_up%%.*}
+    case "$_up" in ''|*[!0-9]*) return 1 ;; esac
+    [ $((_up - _wpr_b)) -ge 60 ] || return 1
+    [ -x "$VD/boot/weread-speed-profile.sh" ] || return 1
+    type kobo_is_charging >/dev/null 2>&1 && kobo_is_charging || return 1
+    _wpr_fg=
+    [ -f "$X/home/fg" ] && [ ! -L "$X/home/fg" ] && { read -r _wpr_fg < "$X/home/fg"; } 2>/dev/null || _wpr_fg=
+    if [ "$mode" = sleep ]; then
+        # Closing the cover while the reader is open must not force-stop the book:
+        # still require the normal >=120s idle timeout when WeRead is foreground.
+        if [ "$_wpr_fg" = com.tencent.weread.eink ]; then
+            [ "$(compile_idle_s)" -ge 120 ] || return 1
+        fi
+    else
+        [ "$(compile_idle_s)" -ge 120 ] || return 1
+    fi
+    # Serialize check-and-spawn. The lock stores its creation uptime in lock/t, so
+    # a stale lock is detected with the monotonic clock (immune to RTC/NTP jumps).
+    if ! mkdir "$W/weread.prof.lock" 2>/dev/null; then
+        alive "$W/weread.prof.pid" && return 1
+        _wpr_lock_t=
+        { read -r _wpr_lock_t < "$W/weread.prof.lock/t"; } 2>/dev/null || _wpr_lock_t=
+        case "$_wpr_lock_t" in ''|*[!0-9]*) _wpr_lock_t=0 ;; esac
+        [ $((_up - _wpr_lock_t)) -ge 30 ] || return 1
+        rm -rf "$W/weread.prof.lock" 2>/dev/null || true
+        mkdir "$W/weread.prof.lock" 2>/dev/null || return 1
+    fi
+    printf '%s\n' "$_up" > "$W/weread.prof.lock/t" 2>/dev/null || true
+    _wpr_ok=1
+    alive "$W/compile.pid" && _wpr_ok=0
+    alive "$W/weread.prof.pid" && _wpr_ok=0
+    if [ "$_wpr_ok" = 1 ]; then
+        wp_cur=$SYS/data/misc/profiles/cur/0/com.tencent.weread.eink/primary.prof
+        wp_ref=$SYS/data/misc/profiles/ref/com.tencent.weread.eink/primary.prof
+        wp_st=$SYS/data/local/tmp/kobo-weread-prof.stamp
+        wp_now=$(date +%s 2>/dev/null || echo 0)
+        if [ -L "$wp_st" ] || [ -d "$wp_st" ]; then rm -rf "$wp_st" 2>/dev/null; fi
+        wp_last=$(stat -c %Y "$wp_st" 2>/dev/null || echo 0)
+        wp_csz=$(wc -c < "$wp_cur" 2>/dev/null || echo 0)
+        wp_rsz=$(wc -c < "$wp_ref" 2>/dev/null || echo 0)
+        set -- $wp_csz; wp_csz=${1:-0}
+        set -- $wp_rsz; wp_rsz=${1:-0}
+        case "$wp_now" in ''|*[!0-9]*) wp_now=0 ;; esac
+        case "$wp_last" in ''|*[!0-9]*) wp_last=0 ;; esac
+        case "$wp_csz" in ''|*[!0-9]*) wp_csz=0 ;; esac
+        case "$wp_rsz" in ''|*[!0-9]*) wp_rsz=0 ;; esac
+        [ $((wp_now - wp_last)) -ge 86400 ] || _wpr_ok=0
+        [ "$wp_csz" -ge $((wp_rsz + 2048)) ] || _wpr_ok=0
+    fi
+    if [ "$_wpr_ok" != 1 ]; then
+        rm -rf "$W/weread.prof.lock" 2>/dev/null || true
+        return 1
+    fi
+    t "compile: charging+${mode} WeRead speed-profile refresh (cur=${wp_csz}B ref=${wp_rsz}B)"
+    (
+        _wpr_child=
+        _wpr_rc=0
+        trap 'rm -f "$W/weread.prof.pid"; rm -rf "$W/weread.prof.lock" 2>/dev/null || true' EXIT
+        trap '[ -n "$_wpr_child" ] && kill -TERM "$_wpr_child" 2>/dev/null; exit 143' TERM INT
+        nice -n 19 sh "$VD/boot/weread-speed-profile.sh" >>"$LOG" 2>&1 &
+        _wpr_child=$!
+        if wait "$_wpr_child"; then _wpr_rc=0; else _wpr_rc=$?; fi
+        if [ "$_wpr_rc" -eq 0 ]; then
+            wp_tmp=$(mktemp "$SYS/data/local/tmp/.wprof.XXXXXX" 2>/dev/null) || wp_tmp=
+            if [ -n "$wp_tmp" ]; then
+                if [ -L "$wp_st" ] || [ -d "$wp_st" ]; then rm -rf "$wp_st" 2>/dev/null; fi
+                mv -f "$wp_tmp" "$wp_st" 2>/dev/null || rm -f "$wp_tmp" 2>/dev/null
+            fi
+        fi
+        exit "$_wpr_rc"
+    ) </dev/null >>"$LOG" 2>&1 &
+    echo $! > "$W/weread.prof.pid"
+    return 0
+}
+
+# Abort a running refresh (charger unplugged / stop): kill the wrapper's children first,
+# then the wrapper itself, and drop the pid + lock so sleep_freeze_busy clears.
+weread_prof_abort() {
+    local p c i _wpa_c _wpa_p _wpa_l
+    p=
+    [ -r "$W/weread.prof.pid" ] && read -r p < "$W/weread.prof.pid" 2>/dev/null || p=
+    case "$p" in ''|*[!0-9]*) p= ;; esac
+    if [ -n "$p" ] && pid_alive "$p"; then
+        if command -v pgrep >/dev/null 2>&1; then
+            for c in $(pgrep -P "$p" 2>/dev/null); do kill -TERM "$c" 2>/dev/null || true; done
+        fi
+        kill -TERM "$p" 2>/dev/null || true
+        i=0
+        while [ "$i" -lt 5 ] && pid_alive "$p"; do
+            usleep 100000 2>/dev/null || sleep 0.1 2>/dev/null || sleep 1
+            i=$((i + 1))
+        done
+        if pid_alive "$p"; then
+            if command -v pgrep >/dev/null 2>&1; then
+                for c in $(pgrep -P "$p" 2>/dev/null); do kill -KILL "$c" 2>/dev/null || true; done
+            fi
+            kill -KILL "$p" 2>/dev/null || true
+        fi
+    fi
+    # The wrapper/child are host-side; a dex2oat already running inside Android would
+    # otherwise stay frozen mid-compile until the next wake. Scan /proc directly.
+    for _wpa_c in /proc/[0-9]*/cmdline; do
+        [ -r "$_wpa_c" ] || continue
+        _wpa_p=${_wpa_c#/proc/}
+        _wpa_p=${_wpa_p%/cmdline}
+        case "$_wpa_p" in ''|*[!0-9]*) continue ;; esac
+        [ "$_wpa_p" = "$$" ] && continue
+        _wpa_l=$(tr '\000' ' ' < "$_wpa_c" 2>/dev/null) || continue
+        case "$_wpa_l" in
+            *dex2oat*com.tencent.weread.eink*) kill -TERM "$_wpa_p" 2>/dev/null || true ;;
+        esac
+    done
+    rm -f "$W/weread.prof.pid"
+    rm -rf "$W/weread.prof.lock" 2>/dev/null || true
+    return 0
+}
+
 # packages.list 变了（装 / 卸 / 更新了应用）就扫一遍。看门狗每一轮调一次：只比较 mtime 和大小，几乎不花时间
 compile_watch() {
     # 开机完成（after_boot 写 $W/booted）一分钟以后才开始：别和用户打开的第一个应用抢 CPU
@@ -225,29 +353,7 @@ compile_watch() {
         rm -f $W/compile.retry_at; compile_kick
     fi
     # Charging + idle (>=120s): refresh WeRead speed-profile AOT when live JIT profile grew >=2KB (at most once/24h)
-    if [ -x "$VD/boot/weread-speed-profile.sh" ] && ! alive $W/compile.pid && ! alive $W/weread.prof.pid \
-        && type kobo_is_charging >/dev/null 2>&1 && kobo_is_charging \
-        && [ "$(compile_idle_s)" -ge 120 ]; then
-        wp_cur=$SYS/data/misc/profiles/cur/0/com.tencent.weread.eink/primary.prof
-        wp_ref=$SYS/data/misc/profiles/ref/com.tencent.weread.eink/primary.prof
-        wp_st=$SYS/data/local/tmp/kobo-weread-prof.stamp
-        wp_now=$(date +%s 2>/dev/null || echo 0)
-        if [ -L "$wp_st" ] || [ -d "$wp_st" ]; then rm -rf "$wp_st" 2>/dev/null; fi
-        wp_last=$(stat -c %Y "$wp_st" 2>/dev/null || echo 0)
-        wp_csz=$(wc -c < "$wp_cur" 2>/dev/null || echo 0)
-        wp_rsz=$(wc -c < "$wp_ref" 2>/dev/null || echo 0)
-        if [ $((wp_now - wp_last)) -ge 86400 ] && [ "$wp_csz" -ge $((wp_rsz + 2048)) ]; then
-            t "compile: charging+idle WeRead speed-profile refresh (cur=${wp_csz}B ref=${wp_rsz}B)"
-            ( nice -n 19 sh "$VD/boot/weread-speed-profile.sh" >>"$LOG" 2>&1 && {
-                  wp_tmp=$(mktemp "$SYS/data/local/tmp/.wprof.XXXXXX" 2>/dev/null) || wp_tmp=
-                  if [ -n "$wp_tmp" ]; then
-                      if [ -L "$wp_st" ] || [ -d "$wp_st" ]; then rm -rf "$wp_st" 2>/dev/null; fi
-                      mv -f "$wp_tmp" "$wp_st" 2>/dev/null || rm -f "$wp_tmp" 2>/dev/null
-                  fi
-              } || true; rm -f "$W/weread.prof.pid" ) </dev/null &
-            echo $! > "$W/weread.prof.pid"
-        fi
-    fi
+    weread_prof_refresh_try idle || true
     f=$SYS/data/system/packages.list
     s=$(stat -c '%Y %s' $f 2>/dev/null) || return 0
     [ "$s" = "$(cat $W/pkglist.stamp 2>/dev/null)" ] && return 0
