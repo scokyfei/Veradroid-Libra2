@@ -104,18 +104,22 @@ final class Stats {
         if (ms <= 0 && pages <= 0) return;
         long addMs = Math.max(0L, ms);
         int addPg = Math.max(0, pages);
-        SharedPreferences sp = p(c);
-        String d = day();
-        SharedPreferences.Editor ed = sp.edit()
-            .putLong("read." + d + ".ms", sp.getLong("read." + d + ".ms", 0) + addMs)
-            .putInt("read." + d + ".pages", sp.getInt("read." + d + ".pages", 0) + addPg)
-            .putLong("read.total.ms", sp.getLong("read.total.ms", 0) + addMs)
-            .putInt("read.total.pages", sp.getInt("read.total.pages", 0) + addPg);
-        if (pkg != null && pkg.length() > 0 && addMs > 0) {
-            String ak = "read.app." + pkg + ".ms";
-            ed.putLong(ak, sp.getLong(ak, 0) + addMs);
+        // Read-modify-write of the same prefs keys: two foreground readers / the reader + the
+        // tracker must not overwrite each other's increment.
+        synchronized (FG_LOCK) {
+            SharedPreferences sp = p(c);
+            String d = day();
+            SharedPreferences.Editor ed = sp.edit()
+                .putLong("read." + d + ".ms", sp.getLong("read." + d + ".ms", 0) + addMs)
+                .putInt("read." + d + ".pages", sp.getInt("read." + d + ".pages", 0) + addPg)
+                .putLong("read.total.ms", sp.getLong("read.total.ms", 0) + addMs)
+                .putInt("read.total.pages", sp.getInt("read.total.pages", 0) + addPg);
+            if (pkg != null && pkg.length() > 0 && addMs > 0) {
+                String ak = "read.app." + pkg + ".ms";
+                ed.putLong(ak, sp.getLong(ak, 0) + addMs);
+            }
+            ed.apply();
         }
-        ed.apply();
     }
 
     /** 第三方阅读应用前台有效时长跟踪（使用 uptimeMillis 自动跳过深度休眠，并检查宿主机休眠标记）。 */

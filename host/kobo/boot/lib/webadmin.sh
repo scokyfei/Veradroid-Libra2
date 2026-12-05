@@ -263,6 +263,11 @@ wa_libput() {
     while [ -e "$DOCS_DIR/$final" ] && [ $k -le 99 ]; do
         final="$base ($k)$ext"; k=$((k + 1))
     done
+    if [ -e "$DOCS_DIR/$final" ]; then
+        rm -f "$src"
+        echo "error=exists"
+        return 0
+    fi
     sz=$(stat -c %s "$src" 2>/dev/null)
     if cp "$src" "$DOCS_DIR/$final" 2>/dev/null; then
         rm -f "$src"

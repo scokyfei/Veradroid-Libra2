@@ -57,7 +57,8 @@ diag_save() {
     if kill -0 "$P" 2>/dev/null && [ ! -f $W/frozen ]; then
         # Full Android state: all logcat buffers (main/system/crash/events/
         # kernel/radio), every dumpsys service, props, settings, network.
-        adb_sh 'export PATH=/system/bin:/system/xbin; logcat -G 8M' >/dev/null 2>&1 || true
+        # Never raise the logcat buffer to 8 MB just before -d: evicted lines are gone and
+        # it only reserves 8 MB on a 512 MB device.
         adb_sh 'export PATH=/system/bin:/system/xbin; logcat -b all -d -v threadtime' > $d/android-logcat-all.txt 2>&1
         adb_sh 'export PATH=/system/bin:/system/xbin; logcat -b events -d -v threadtime' > $d/android-logcat-events.txt 2>&1
         adb_sh 'export PATH=/system/bin:/system/xbin; logcat -b crash -d -v threadtime' > $d/android-logcat-crash.txt 2>&1
@@ -298,6 +299,10 @@ host_oom_protect() {
     return 0
 }
 
+# settings.conf changes are detected by mtime + size + inode, never by -nt: vfat has 1 s
+# timestamp resolution and settings_conf_set replaces the file (new inode) in the same second.
+settings_seen_stamp() { stat -c '%Y %s %i' "$1" 2>/dev/null || stat -f '%m %z %i' "$1" 2>/dev/null || true; }
+
 watchdog() {
     # Poll every 10s while awake or running MTP, and every 60s otherwise.
     # Run the main loop every 30s awake or 60s frozen.
@@ -314,7 +319,7 @@ watchdog() {
     _wt=0
     _wd_elapsed=0
     rm -f "$W/ss.pid" 2>/dev/null || true
-    [ -f "$SYS/settings.conf" ] && touch -r "$SYS/settings.conf" "$W/settings.seen" 2>/dev/null || true
+    [ -f "$SYS/settings.conf" ] && settings_seen_stamp "$SYS/settings.conf" > "$W/settings.seen" 2>/dev/null || true
     while :; do
         _wd_interval=10
         if { [ -f "$W/saver_frozen" ] || [ -f "$W/frozen" ]; } &&
@@ -352,8 +357,12 @@ watchdog() {
             rm -f "$LOG.trim"
         fi
         pid_alive "$P" || { t "system exited"; sh "$VD/boot/stop.sh" >/dev/null 2>&1; break; }
-        if [ -f "$SYS/settings.conf" ] && { [ ! -f "$W/settings.seen" ] || [ "$SYS/settings.conf" -nt "$W/settings.seen" ]; }; then
-            touch -r "$SYS/settings.conf" "$W/settings.seen" 2>/dev/null || true
+        _sc_now=
+        [ -f "$SYS/settings.conf" ] && _sc_now=$(settings_seen_stamp "$SYS/settings.conf")
+        _sc_seen=
+        [ -f "$W/settings.seen" ] && read -r _sc_seen < "$W/settings.seen" 2>/dev/null || true
+        if [ -f "$SYS/settings.conf" ] && [ "$_sc_now" != "$_sc_seen" ]; then
+            printf '%s\n' "$_sc_now" > "$W/settings.seen" 2>/dev/null || true
             type settings_load >/dev/null 2>&1 && settings_load 2>/dev/null || true
         fi
         if [ $((_wt % 4)) -eq 0 ]; then

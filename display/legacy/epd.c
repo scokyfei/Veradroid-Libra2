@@ -741,6 +741,7 @@ static int lut_is_id = 0;                  /* 1 when lut[i] == i for all i (skip
 
 static void build_lut(double gamma)
 {
+    if (!isfinite(gamma)) gamma = 1.0;   /* NaN / inf from a bad SET or CLI argument must never reach pow() */
     if (gamma < 1.0) gamma = 1.0;
     if (gamma > 2.5) gamma = 2.5;
     if (g_lightf < 0 || g_lightf > 3) g_lightf = 0;
@@ -3282,6 +3283,8 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                    desktop, applied at once. lightf / darken missing = off (host scripts from before the filter). */
                 double gm; int dt, fe, iv, um = 0, st = settle_ms, lf = 0, dk = 0;
                 if (sscanf(line + 4, "%lf %d %d %d %d %d %d %d", &gm, &dt, &fe, &iv, &um, &st, &lf, &dk) >= 4) {
+                    /* A malformed / overflowed gamma ("nan", "inf") must keep the current curve, not poison the LUT. */
+                    if (!isfinite(gm)) gm = isfinite(g_gamma) ? g_gamma : 1.0;
                     /* Only what changes the picture itself (contrast curve, dither, invert, light filter, darken) needs the
                        whole screen redrawn. Switching apps sends SET with the app's own refresh mode / full-flash interval
                        (host appprof.sh): redrawing then put an extra full-screen update on top of the app's first frame. */

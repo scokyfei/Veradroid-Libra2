@@ -14,7 +14,9 @@ PROF=$SYS/data/misc/profiles/cur/0/$PKG/primary.prof
 REF_PROF=$SYS/data/misc/profiles/ref/$PKG/primary.prof
 
 # Flush any live in-memory ART JIT hot-method profile via SIGUSR1 before checking $PROF
-for wpid in $(ps | grep "com\.tencent\.weread\.eink" | grep -v grep | awk '{print $1}'); do
+# Exact process name only: com.tencent.weread.eink:seg is the isolated reader process and
+# must never receive SIGUSR1 (the ART profile flush is only valid for the main process).
+for wpid in $(ps | awk '$NF == "com.tencent.weread.eink" {print $1}'); do
     kill -USR1 "$wpid" 2>/dev/null || true
 done
 sleep 1

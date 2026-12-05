@@ -687,6 +687,40 @@ nocap_mount() {
     return 0
 }
 
+# Recursively clean one matched entry. A real directory is descended into with a shell
+# glob (never `rm -rf`/follow), while every symlink is unlinked and never traversed.
+wr_purge_entry() {
+    local _wrp_e=$1 _wrp_c
+    if [ -L "$_wrp_e" ]; then
+        rm -f "$_wrp_e" 2>/dev/null || true
+        return 0
+    fi
+    if [ -d "$_wrp_e" ]; then
+        for _wrp_c in "$_wrp_e"/* "$_wrp_e"/.[!.]* "$_wrp_e"/..?*; do
+            [ -e "$_wrp_c" ] || [ -L "$_wrp_c" ] || continue
+            wr_purge_entry "$_wrp_c"
+        done
+        rmdir "$_wrp_e" 2>/dev/null || true
+        return 0
+    fi
+    [ -f "$_wrp_e" ] && rm -f "$_wrp_e" 2>/dev/null || true
+}
+
+# Delete matched entries inside a WeRead-owned directory. safe_path_no_symlink() rejects a
+# symlinked path component, and wr_purge_entry() never descends through a symlink, so an
+# app-planted link can never make root delete outside WeRead's data dir.
+wr_purge_files() {
+    local _wrp_base=$1 _wrp_rel=$2 _wrp_pat=$3 _wrp_dir _wrp_f
+    case "$_wrp_rel" in ''|/*|..|../*|*/..|*/../*) return 0 ;; esac
+    safe_path_no_symlink "$_wrp_base" "$_wrp_rel" || return 0
+    _wrp_dir="$_wrp_base/$_wrp_rel"
+    [ -d "$_wrp_dir" ] && [ ! -L "$_wrp_dir" ] || return 0
+    for _wrp_f in "$_wrp_dir"/$_wrp_pat; do
+        [ -e "$_wrp_f" ] || [ -L "$_wrp_f" ] || continue
+        wr_purge_entry "$_wrp_f"
+    done
+}
+
 container_start() {
     # Reset oom_score_adj to 0 so restarted Android container never inherits -800 from watchdog/cmd.
     echo 0 > /proc/self/oom_score_adj 2>/dev/null || true
@@ -791,14 +825,22 @@ container_start() {
     appdata_owner_fix      # VeraHome / VeraIME 的数据目录属主要和 packages.list 一致，否则 installd 不让它有数据目录
     # Purge any cached WeRead self-update metadata (KVAppUpdate/KVAppUpdateFile), downloaded update APKs,
     # and queued telemetry/crash upload spools (BusReport / Bugly uploads / oversized bugly_db_).
-    rm -rf "$SYS"/data/data/com.tencent.weread.eink/databases/*/kv/KVAppUpdate* \
-           "$SYS"/data/data/com.tencent.weread.eink/databases/kv/KVAppUpdate* \
-           "$SYS"/data/data/com.tencent.weread.eink/cache/downloader/*.apk \
-           "$SYS"/data/data/com.tencent.weread.eink/files/BusReport/* \
-           "$SYS"/data/data/com.tencent.weread.eink/files/bugly_upload_file/* \
-           "$SYS"/data/data/com.tencent.weread.eink/files/bugly_upload_zip/* 2>/dev/null || true
+    # WeRead owns these dirs, so every path is symlink-checked and only regular files are unlinked.
+    wr_app=data/data/com.tencent.weread.eink
+    wr_purge_files "$SYS" "$wr_app/databases/kv" 'KVAppUpdate*'
+    for _wr_kv in "$SYS/$wr_app/databases"/*/kv; do
+        [ -d "$_wr_kv" ] && [ ! -L "$_wr_kv" ] || continue
+        _wr_rel=${_wr_kv#"$SYS/"}
+        wr_purge_files "$SYS" "$_wr_rel" 'KVAppUpdate*'
+    done
+    wr_purge_files "$SYS" "$wr_app/cache/downloader" '*.apk'
+    wr_purge_files "$SYS" "$wr_app/files/BusReport" '*'
+    wr_purge_files "$SYS" "$wr_app/files/bugly_upload_file" '*'
+    wr_purge_files "$SYS" "$wr_app/files/bugly_upload_zip" '*'
     bdb="$SYS/data/data/com.tencent.weread.eink/databases/bugly_db_"
-    if [ -f "$bdb" ] && [ "$(wc -c < "$bdb" 2>/dev/null || echo 0)" -gt 524288 ]; then
+    if [ -f "$bdb" ] && [ ! -L "$bdb" ] &&
+        safe_path_no_symlink "$SYS" "data/data/com.tencent.weread.eink/databases" &&
+        [ "$(wc -c < "$bdb" 2>/dev/null || echo 0)" -gt 524288 ]; then
         rm -f "$bdb" "${bdb}-journal" "${bdb}-wal" "${bdb}-shm" 2>/dev/null || true
     fi
     # Koboweread: extract WeRead's bundled 11.3 MB SourceHanSerifCN-Medium OTF once for mmap Typeface caching

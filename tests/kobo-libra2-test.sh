@@ -228,8 +228,10 @@ check_sleep_timeout() (
     printf '%s\n' SLEEP_TIMEOUT=300 > "$SYS/settings.conf"
     sleep_timeout_get > "$W/result"
     [ "$(cat "$W/result")" = 300 ] || exit 1
-    printf '%s\n' SLEEP_TIMEOUT=900 > "$SYS/settings.conf"
-    touch -t 200001010000 "$W/sleep.cfg.seen" || exit 1
+    # settings_conf_set replaces the file atomically: same second, same size, NEW inode.
+    # A plain -nt check (1 s vfat mtime) would keep the cached 300 here.
+    printf '%s\n' SLEEP_TIMEOUT=900 > "$SYS/settings.conf.tmp"
+    mv -f "$SYS/settings.conf.tmp" "$SYS/settings.conf"
     sleep_timeout_get > "$W/result"
     [ "$(cat "$W/result")" = 900 ]
 )
@@ -1631,7 +1633,8 @@ for needle in \
     'poll(pf, 3 + n_keydevs, pto)' \
     'keydevs[k].power_armed' \
     'keydevs[k].reopen_at' \
-    'pk_down[i].down |=' \
+    'int new_down[sizeof(pk_down) / sizeof(pk_down[0])] = {0};' \
+    'else if (!pk_down[i].down)' \
     'keydev_add(argv[++i])' \
     'for (int k = 0; k < n_keydevs; k++)' \
     'static void hall_cover_event(const char *kind, int closed)' \
@@ -5238,6 +5241,587 @@ if check_c_uninstall_barrier_restore; then
     ok "R3 uninstall.sh fixture: hard-barrier exit restores Nickel from cleanup() (framework_start) while keeping \$VD and shared \$W"
 else
     fail "R3 uninstall.sh fixture: cleanup() did not restore Nickel on barrier failure"
+fi
+
+# 16h. Batch D: remaining reliability & polish (R8-R15, M1-M23).
+#     VeraHome (R8/R9/R10/R11/R12, M4-M10, M14, M16), native (M11-M13),
+#     host shell/tooling (R13-R15, M2/M3/M15/M18-M23) and the true build->install E2E (M1).
+VH=$TOP/android/packages/VeraHome/src/com/veradroid/home
+D_TRANSFER=$VH/Transfer.java
+D_WEBFILES=$VH/WebFiles.java
+D_DL=$VH/Dl.java
+D_EPUB=$VH/Epub.java
+D_READER=$VH/ReaderActivity.java
+D_BLOCKSFILES=$VH/BlocksFiles.java
+D_SAVER=$VH/ScreensaverActivity.java
+D_STATS=$VH/Stats.java
+D_BLOCKSETTINGS=$VH/BlocksSettings.java
+D_WD=$TOP/host/kobo/boot/lib/watchdog.sh
+D_SLEEP=$TOP/host/kobo/boot/lib/sleep.sh
+D_CMD=$TOP/host/kobo/boot/lib/cmd.sh
+D_WEBADMIN=$TOP/host/kobo/boot/lib/webadmin.sh
+D_CONTAINER=$TOP/host/kobo/boot/lib/container.sh
+D_BUILDBIN=$TOP/tools/kobo/build-kobo-bin.sh
+D_DEPLOY=$TOP/tools/kobo/deploy-kobo.sh
+D_BOOTNODEBUG=$TOP/tools/kobo/compile-boot-nodebug.sh
+D_WRPROF=$TOP/tools/kobo/weread-speed-profile.sh
+D_WROPT=$TOP/tools/kobo/build-weread-opt.sh
+D_COMB=$TOP/host/kobo/boot/lib/common.sh
+bd_need() { grep -qF -- "$2" "$1" || fail "Batch D: $3 (missing in ${1#$TOP/})"; }
+bd_re()   { grep -qE -- "$2" "$1" || fail "Batch D: $3 (missing in ${1#$TOP/})"; }
+bd_none() { if grep -qF -- "$2" "$1"; then fail "Batch D: $3 (still in ${1#$TOP/})"; fi; }
+bd_fn()   { awk -v pat="$2" 'index($0, pat "(") {f=1} f{print} f&&/^    }$/{exit}' "$1"; }
+
+# -- R8 / M14 / M16: dedicated install/link executors, login body deadline, pre-auth per-IP cap, volatile secrets
+d_r8=1
+grep -qF 'installPool = Executors.newSingleThreadExecutor()' "$D_TRANSFER" || d_r8=0
+grep -qF 'linkPool = new ThreadPoolExecutor(2, 2, 30L, TimeUnit.SECONDS' "$D_TRANSFER" || d_r8=0
+grep -qF 'new LinkedBlockingQueue<Runnable>(32)' "$D_TRANSFER" || d_r8=0
+grep -qF 'installPool.execute(' "$D_TRANSFER" || d_r8=0
+grep -qF 'linkPool.execute(' "$D_TRANSFER" || d_r8=0
+grep -qF 'RejectedExecutionException' "$D_TRANSFER" || d_r8=0
+bd_need "$D_TRANSFER" 'LOGIN_DEADLINE_MS = 10000' 'login body total deadline missing'
+bd_need "$D_TRANSFER" 'MAX_UNAUTH_PER_IP = 4' 'pre-auth per-IP cap missing'
+bd_need "$D_TRANSFER" 'new ConnGate(MAX_CONN - 4, MAX_UNAUTH_PER_IP)' 'unauthenticated gate does not reserve 4 threads'
+d_accept=$(bd_fn "$D_TRANSFER" 'private void acceptLoop' || true)
+case "$d_accept" in *unauthGate*) d_r8=0 ;; esac
+d_handle=$(bd_fn "$D_TRANSFER" 'private void handle' || true)
+printf '%s\n' "$d_handle" | awk '/readHead\(/ {r=NR} /!authed\(r\)/ {a=NR} /unauthGate\.tryAcquire/ {u=NR} END { exit !(r && a && u && r < a && a < u) }' || d_r8=0
+case "$d_handle" in *'unauthHeld = false;'*) ;; *) d_r8=0 ;; esac
+case "$d_handle" in *'json(out, 429'*) ;; *) d_r8=0 ;; esac
+bd_need "$D_TRANSFER" 'BodyDeadline(in, s, LOGIN_DEADLINE_MS)' '/login body is not deadline-wrapped'
+d_arm=$(bd_fn "$D_TRANSFER" 'private void arm' || true)
+case "$d_arm" in *'Math.min(left, (long) Integer.MAX_VALUE)'*) ;; *) d_r8=0 ;; esac
+case "$d_arm" in *1000L*) d_r8=0 ;; esac
+bd_need "$D_TRANSFER" 'private volatile String pin' 'pin is not volatile'
+bd_need "$D_TRANSFER" 'private volatile String session' 'session is not volatile'
+bd_need "$D_TRANSFER" 'private volatile String csrf' 'csrf is not volatile'
+d_stop=$(bd_fn "$D_TRANSFER" 'synchronized void stop' || true)
+case "$d_stop" in *shutdown*) d_r8=0 ;; esac
+[ "$d_r8" = 1 ] && ok "R8/M14/M16: install/link executors separated and restart-safe, /login 10 s body deadline, 4 pre-auth conns/IP, volatile pin/session/csrf" \
+    || fail "R8/M14/M16: executor separation, login deadline, pre-auth cap or volatile secrets missing"
+
+# -- R9: /api/theme/reset must reach Transfer's Theme.reset() route
+bd_need "$D_WEBFILES" 'p.equals("/api/theme/icon/clear") || p.equals("/api/theme/reset")' 'WebFiles still swallows /api/theme/reset'
+
+# -- R10: forceSingle preserves existing .seg progress and runs missing pieces sequentially
+d_r10=1
+grep -qF 'int maxWorkers = planned > 1 && segs == 1 ? 1 : n;' "$D_DL" || d_r10=0
+grep -qF 'awaitSegments(ts, maxWorkers' "$D_DL" || d_r10=0
+grep -qF 'private static void joinFinished(Thread t, boolean[] interrupted)' "$D_DL" || d_r10=0
+[ "$(grep -cF 'joinFinished(t, interrupted);' "$D_DL")" -ge 2 ] || d_r10=0
+grep -qF 'if (fallback200[0])' "$D_DL" || d_r10=0
+if grep -qF 'if (planned > 1 && segs == 1) { clear(out); planned = 0; }' "$D_DL"; then d_r10=0; fi
+[ "$d_r10" = 1 ] && ok "R10: Dl forceSingle resumes the existing .seg plan with maxWorkers=1 (clear only on HTTP 200 fallback / size change / >MAX_SEGS)" \
+    || fail "R10: Dl still clears .seg progress on forceSingle or lost the sequential path"
+
+# -- R11 / R12: bounded EPUB memory and no internal sentinel leakage
+bd_need "$D_EPUB" 'MAX_CHARS = 16_000_000' 'Epub.MAX_CHARS is not 16M'
+bd_need "$D_EPUB" 'MAX_ENTRY = 3 * 1024 * 1024' 'Epub.MAX_ENTRY is not 3 MB'
+bd_need "$D_EPUB" 'cp == MK || cp == MK_END || cp == 0xFFFC' 'Epub numeric entities still emit internal sentinels'
+
+# -- M4 / M7 / M8: reader clock, opening release, provisional intra-chapter links
+d_reader=1
+grep -qF 'SystemClock.uptimeMillis() - readStarted' "$D_READER" || d_reader=0
+if grep -qF 'SystemClock.elapsedRealtime() - readStarted' "$D_READER"; then d_reader=0; fi
+bd_need "$D_READER" 'else showProv(ch, provIndex, off);' 'provisional intra-chapter link still silently ignored'
+d_ondestroy=$(bd_fn "$D_READER" 'protected void onDestroy' || true)
+case "$d_ondestroy" in *'if (!framed) opening = false;'*) ;; *) d_reader=0 ;; esac
+grep -qF 'if (path == null) { opening = false; finish(); return; }' "$D_READER" || d_reader=0
+[ "$d_reader" = 1 ] && ok "M4/M7/M8: reader uses uptimeMillis durations, opening=false on early finish/onDestroy, provisional link jump fixed" \
+    || fail "M4/M7/M8: reader clock, opening release or provisional link jump still wrong"
+
+# -- M5 / M6: bookmark chapter entry + stale p:/t:/st:/fl: cleanup
+d_bm=1
+d_openat=$(bd_fn "$D_BLOCKSFILES" 'private void openAt' || true)
+for d_key in '.remove("p:" + b.path)' '.remove("t:" + b.path)' '.remove("st:" + b.path)' '.remove("fl:" + b.path)'; do
+    case "$d_openat" in *"$d_key"*) ;; *) d_bm=0 ;; esac
+done
+grep -qF 'bookmarkEntryEncode(chapters.get(p.chapter).entry)' "$D_READER" || d_bm=0
+grep -qF "sep2 = key.indexOf(':', sep + 1)" "$D_READER" || d_bm=0
+grep -qF 'entry.equals(chapters.get(i).entry)' "$D_READER" || d_bm=0
+grep -qF 'ReaderActivity.bookmarkEntryDecode(f[2])' "$D_BLOCKSFILES" || d_bm=0
+grep -qF 'f.length >= 3' "$D_BLOCKSFILES" || d_bm=0
+grep -qF 'final boolean fresh = !(p.contains("p:" + path) || p.contains("c:" + path) || p.contains("o:" + path));' "$D_READER" || d_bm=0
+grep -qF 'else if (hasPos) {' "$D_READER" || d_bm=0
+grep -qF 'if (c0 >= 0 && c0 < all.size()) { first = all.get(c0); firstIdx = c0; from = o0; }' "$D_READER" || d_bm=0
+case "$d_openat" in *'.remove("e:" + b.path)'*) ;; *) d_bm=0 ;; esac
+[ "$d_bm" = 1 ] && ok "M5/M6: openAt clears stale p/t/st/fl and bookmarks carry <chapter>:<offset>:<entry> with old-format fallback" \
+    || fail "M5/M6: stale footer prefs or chapter-entry bookmarks missing"
+
+# -- M9 / M10: RGB_565 previews + recycled grid bitmaps, synchronized stats RMW
+d_mem=1
+grep -qF 'Bitmap.Config.RGB_565' "$D_SAVER" || d_mem=0
+grep -qF 'bm.recycle(); bm = gray;' "$D_SAVER" || d_mem=0
+grep -qF 'gridThumbs' "$D_SAVER" || d_mem=0
+grep -qF 'recycleThumbs();' "$D_SAVER" || d_mem=0
+d_addapp=$(bd_fn "$D_STATS" 'static void addAppReading' || true)
+case "$d_addapp" in *'synchronized (FG_LOCK)'*) ;; *) d_mem=0 ;; esac
+[ "$d_mem" = 1 ] && ok "M9/M10: screensaver previews are RGB_565 with recycled grid bitmaps, Stats.addAppReading is under FG_LOCK" \
+    || fail "M9/M10: preview RAM/recycle or Stats race still present"
+
+# -- M11 / M12 / M13: native fixes
+d_native=1
+d_resync=$(awk '/^static void keydev_resync_pk\(void\)/{f=1} f{print} f&&/^}$/{exit}' "$TOP/input/legacy/vinput.c")
+case "$d_resync" in *'int new_down[sizeof(pk_down) / sizeof(pk_down[0])] = {0};'*) ;; *) d_native=0 ;; esac
+case "$d_resync" in *'memset(&pk_down[i], 0, sizeof(pk_down[i]));'*) ;; *) d_native=0 ;; esac
+case "$d_resync" in *'memset(pk_down, 0, sizeof(pk_down));'*) d_native=0 ;; esac
+grep -qF 'ioctl(fd, EVIOCGRAB, 0);' "$TOP/bluetooth/vdbtkeys.c" || d_native=0
+grep -qF 'dev_close(dv, "keyboard clone failed");' "$TOP/bluetooth/vdbtkeys.c" || d_native=0
+grep -qF '#include <math.h>' "$TOP/display/legacy/epd.c" || d_native=0
+grep -qF 'if (!isfinite(gamma)) gamma = 1.0;' "$TOP/display/legacy/epd.c" || d_native=0
+grep -qF 'if (!isfinite(gm)) gm = isfinite(g_gamma) ? g_gamma : 1.0;' "$TOP/display/legacy/epd.c" || d_native=0
+[ "$d_native" = 1 ] && ok "M11/M12/M13: vinput preserves held-key deadlines, vdbtkeys ungrabs on clone failure, epd rejects non-finite gamma" \
+    || fail "M11/M12/M13: native resync/grab/gamma fix missing"
+
+# -- R15 / M2: no 8 MB logcat bump; stat-keyed settings/sleep reload
+d_wd=1
+if grep -qF 'logcat -G 8M' "$D_WD"; then d_wd=0; fi
+grep -qF "stat -c '%Y %s %i'" "$D_WD" || d_wd=0
+if grep -qF -- '"$SYS/settings.conf" -nt "$W/settings.seen"' "$D_WD"; then d_wd=0; fi
+grep -qF 'sleep_cfg_stamp()' "$D_SLEEP" || d_wd=0
+if grep -qF -- '"$SYS/settings.conf" -nt "$W/sleep.cfg.seen"' "$D_SLEEP"; then d_wd=0; fi
+[ "$d_wd" = 1 ] && ok "R15/M2: watchdog no longer raises logcat to 8 MB; settings/sleep reload uses stat %Y %s %i stamps" \
+    || fail "R15/M2: logcat -G 8M or mtime -nt comparison still present"
+
+# -- M3: pid lock + EXIT/INT/TERM release around wrmaint
+d_m3=1
+grep -qF 'pid_lock_acquire "$_lock" 2 1' "$D_CMD" || d_m3=0
+grep -qF 'wrmaint_result "$_job" "$_request" busy' "$D_CMD" || d_m3=0
+grep -qF '_done=0' "$D_CMD" || d_m3=0
+grep -qF '_done=1' "$D_CMD" || d_m3=0
+grep -qF '[ "$_done" = 1 ] || wrmaint_result "$_job" "$_request" failed' "$D_CMD" || d_m3=0
+grep -qF 'pid_lock_release "$_lock" "$_lock_pid"' "$D_CMD" || d_m3=0
+grep -qF "trap 'exit 143' TERM" "$D_CMD" || d_m3=0
+grep -qF "trap 'exit 130' INT" "$D_CMD" || d_m3=0
+grep -qF '"busy".equals(state)' "$D_BLOCKSETTINGS" || d_m3=0
+grep -qF 'else if ("running".equals(result.get("state")))' "$D_BLOCKSETTINGS" || d_m3=0
+grep -qF '维护任务正在后台运行，请稍后再试' "$D_BLOCKSETTINGS" || d_m3=0
+if grep -qF 'mkdir "$_lock" 2>/dev/null' "$D_CMD"; then d_m3=0; fi
+[ "$d_m3" = 1 ] && ok "M3: cmd.sh wrmaint uses pid_lock_acquire/release with a busy receipt and EXIT/INT/TERM cleanup" \
+    || fail "M3: cmd.sh wrmaint still uses a bare mkdir lock or has no signal cleanup"
+
+# -- M15: never overwrite the (99) name
+d_m15=1
+grep -qF 'if [ -e "$DOCS_DIR/$final" ]; then' "$D_WEBADMIN" || d_m15=0
+grep -qF 'echo "error=exists"' "$D_WEBADMIN" || d_m15=0
+[ "$d_m15" = 1 ] && ok "M15: webadmin libput refuses to overwrite the 99th dedup name (error=exists)" \
+    || fail "M15: webadmin still silently overwrites the 99th uploaded name"
+
+# -- M18: symlink-safe WeRead cache purge
+d_m18=1
+grep -qF 'wr_purge_files()' "$D_CONTAINER" || d_m18=0
+grep -qF 'safe_path_no_symlink "$_wrp_base" "$_wrp_rel"' "$D_CONTAINER" || d_m18=0
+grep -qF 'wr_purge_entry()' "$D_CONTAINER" || d_m18=0
+grep -qF 'rmdir "$_wrp_e"' "$D_CONTAINER" || d_m18=0
+grep -qF 'wr_purge_files "$SYS" "$wr_app/cache/downloader" ' "$D_CONTAINER" || d_m18=0
+grep -qF 'for _wr_kv in "$SYS/$wr_app/databases"/*/kv; do' "$D_CONTAINER" || d_m18=0
+if grep -qF 'for _wr_kv in "$SYS/data/$wr_app/databases"' "$D_CONTAINER"; then d_m18=0; fi
+if grep -qF 'rm -rf "$SYS"/data/data/com.tencent.weread.eink' "$D_CONTAINER"; then d_m18=0; fi
+grep -qF 'wr_purge_files "$SYS" "data/data/com.tencent.weread.eink/files/BusReport"' "$D_CMD" || d_m18=0
+[ "$d_m18" = 1 ] && ok "M18: WeRead purge is symlink-guarded and unlinks only regular files inside each target dir" \
+    || fail "M18: WeRead purge still follows a planted symlink or uses root rm -rf"
+
+# -- R13 / M19: build-release allowlist + untracked-file refusal
+d_r13=1
+grep -qF 'umtprd|e2fsck|mke2fs|resize2fs) echo "$LEGACY_DIR/bin/$name"' "$BR" || d_r13=0
+if grep -qF 'fbink|umtprd' "$BR"; then d_r13=0; fi
+grep -qF 'ALLOW_DIRTY' "$BR" || d_r13=0
+grep -qF 'status --porcelain --ignored -- host/kobo/boot host/kobo/models host/kobo/koplugin host/kobo/nm' "$BR" || d_r13=0
+grep -qF '$1 == "??" || $1 == "!!"' "$BR" || d_r13=0
+[ "$d_r13" = 1 ] && ok "R13/M19: legacy bin allowlist is only umtprd/e2fsck/mke2fs/resize2fs; untracked/ignored Kobo files abort release builds" \
+    || fail "R13/M19: build-release still falls back to arbitrary PW6 binaries or ignores untracked/ignored files"
+
+# -- M23 / R13: quoted cc_arm, clean outputs, REQUIRE_SO guard
+d_m23=1
+grep -qF 'cc_arm() { "$ZIG" cc -target arm-linux-musleabihf -mcpu=cortex_a9 -mfpu=neon -static -O2 -Wall "$@"; }' "$D_BUILDBIN" || d_m23=0
+grep -qF '__ARM_NEON' "$D_BUILDBIN" || d_m23=0
+grep -qF '#error NEON missing' "$D_BUILDBIN" || d_m23=0
+if grep -qF '$CC' "$D_BUILDBIN"; then d_m23=0; fi
+grep -qF 'CLEAN_OUT' "$D_BUILDBIN" || d_m23=0
+grep -qF 'rm -f "$OUT/veradroid-epd"' "$D_BUILDBIN" || d_m23=0
+grep -qF 'REQUIRE_SO' "$D_BUILDBIN" || d_m23=0
+grep -qF 'refusing CLEAN_OUT=1 outside' "$D_BUILDBIN" || d_m23=0
+[ "$d_m23" = 1 ] && ok "M23/R13: build-kobo-bin uses quoted cc_arm(), removes stale outputs/CLEAN_OUT and fails on REQUIRE_SO without BIONIC_LIBC" \
+    || fail "M23/R13: build-kobo-bin still word-splits \$CC or keeps stale outputs"
+
+# -- R14: only the optional NickelMenu copy is error-tolerant and paths are quoted
+d_r14=1
+grep -qF '{ [ ! -d /mnt/onboard/.adds/nm ] || cp -f \"$REMOTE_VD/nm/veradroid_libra2_dev\"' "$D_DEPLOY" || d_r14=0
+grep -qF 'chmod 755 \"$REMOTE_VD/bin/\"* \"$REMOTE_VD/boot/\"*.sh' "$D_DEPLOY" || d_r14=0
+if grep -qF '|| true && chmod' "$D_DEPLOY"; then d_r14=0; fi
+[ "$d_r14" = 1 ] && ok "R14: deploy-kobo.sh only tolerates a missing NickelMenu dir; tar/cp/chmod failures are no longer swallowed" \
+    || fail "R14: deploy-kobo.sh still wraps the whole remote command in || true"
+
+# -- M20 / M21: offline chroot dex2oat and space-separated --base= extraction
+d_m20=1
+grep -qF 'chroot "$R" /system/bin/dex2oat "$@"' "$D_BOOTNODEBUG" || d_m20=0
+grep -qF 'DEX2OAT_MODE=chroot' "$D_BOOTNODEBUG" || d_m20=0
+grep -qF 'offline root $R has no executable /system/bin/dex2oat' "$D_BOOTNODEBUG" || d_m20=0
+grep -qF 'mount -t proc proc "$R/proc"' "$D_BOOTNODEBUG" || d_m20=0
+grep -qF 'mount --bind /dev "$R/dev"' "$D_BOOTNODEBUG" || d_m20=0
+grep -qF 'mount --bind "$SYS/data" "$R/data"' "$D_BOOTNODEBUG" || d_m20=0
+grep -qF 'MOUNTED_DATA' "$D_BOOTNODEBUG" || d_m20=0
+grep -qF 'umount "$R/data"' "$D_BOOTNODEBUG" || d_m20=0
+grep -qF '"$R$SRC_DIR/$sj.jar"' "$D_BOOTNODEBUG" || d_m20=0
+grep -qF 'offline_mount_cleanup()' "$D_BOOTNODEBUG" || d_m20=0
+grep -qF 'offline_mount_cleanup; rm -rf "$OUT_NEW"' "$D_BOOTNODEBUG" || d_m20=0
+grep -qF "tr '\\0 ' '\\n\\n'" "$D_BOOTNODEBUG" || d_m20=0
+[ "$d_m20" = 1 ] && ok "M20/M21: offline compile-boot-nodebug chroots to dex2oat (or fails clearly) and splits space-separated cmdlines for --base=" \
+    || fail "M20/M21: offline dex2oat path or --base= extraction still wrong"
+
+# -- M20/R3 behavioural: offline chroot cleanup unmounts only the mounts it created
+check_d_offline_umount() (
+    set +eu
+    BD=$T/bd-umount; rm -rf "$BD"; mkdir -p "$BD/r" || exit 1
+    R=$BD/r
+    eval "$(awk '/^offline_mount_cleanup\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$D_BOOTNODEBUG")"
+    umount() { printf '%s\n' "$1" >> "$BD/umounts"; return 0; }
+    : > "$BD/umounts"
+    MOUNTED_DATA=1; MOUNTED_DEV=0; MOUNTED_PROC=1
+    offline_mount_cleanup
+    grep -qx "$R/data" "$BD/umounts" || exit 1
+    grep -qx "$R/proc" "$BD/umounts" || exit 1
+    grep -qx "$R/dev" "$BD/umounts" && exit 1
+    : > "$BD/umounts"
+    MOUNTED_DATA=0; MOUNTED_DEV=1; MOUNTED_PROC=0
+    offline_mount_cleanup
+    grep -qx "$R/dev" "$BD/umounts" || exit 1
+    grep -qx "$R/data" "$BD/umounts" && exit 1
+    grep -qx "$R/proc" "$BD/umounts" && exit 1
+    exit 0
+)
+if check_d_offline_umount; then
+    ok "M20 fixture: offline chroot cleanup unmounts only data/dev/proc mounts it created"
+else
+    fail "M20 fixture: offline chroot cleanup unmounts a pre-existing mount or misses its own"
+fi
+
+# -- M22 / M23: exact WeRead process match and Android-7.1 javac/D8
+d_m22=1
+grep -qF '$NF == "com.tencent.weread.eink"' "$D_WRPROF" || d_m22=0
+if grep -qF 'grep "com\.tencent\.weread\.eink"' "$D_WRPROF"; then d_m22=0; fi
+grep -qF -- '-source 1.8 -target 1.8 -bootclasspath "$ANDROID_JAR"' "$D_WROPT" || d_m22=0
+grep -qF 'D8 --release --min-api 25' "$D_WROPT" || d_m22=0
+[ "$d_m22" = 1 ] && ok "M22/M23: SIGUSR1 matches only the exact WeRead process; build-weread-opt uses Android bootclasspath + D8 --release" \
+    || fail "M22/M23: :seg can still receive SIGUSR1 or javac/D8 target the wrong runtime"
+
+# -- R13 behavioural: arbitrary binaries may not silently come from the PW6 LEGACY_DIR
+check_d_find_bin() (
+    set +eu
+    BD=$T/bd-findbin; rm -rf "$BD"
+    mkdir -p "$BD/bin" "$BD/extra" "$BD/legacy/bin" || exit 1
+    : > "$BD/legacy/bin/fbink"; : > "$BD/legacy/bin/umtprd"; : > "$BD/legacy/bin/veradroid-epd"
+    BIN_DIR=$BD/bin; EXTRA_BIN_DIR=$BD/extra; LEGACY_DIR=$BD/legacy
+    eval "$(awk '/^find_bin\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$BR")"
+    [ "$(find_bin umtprd)" = "$BD/legacy/bin/umtprd" ] || exit 1
+    find_bin fbink >/dev/null 2>&1 && exit 1
+    find_bin veradroid-epd >/dev/null 2>&1 && exit 1
+    exit 0
+)
+if check_d_find_bin; then
+    ok "R13 fixture: find_bin allows umtprd from LEGACY_DIR but rejects fbink/veradroid-epd"
+else
+    fail "R13 fixture: find_bin accepted a Kobo-specific binary from LEGACY_DIR"
+fi
+
+# -- M23 nit behavioural: CLEAN_OUT may delete only below $TOP/build
+check_d_clean_guard() (
+    set +eu
+    BD=$T/bd-clean; rm -rf "$BD"; mkdir -p "$BD/fbink" || exit 1
+    : > "$BD/fbink/fbink.c"
+    printf '#!/bin/sh\nexit 0\n' > "$BD/true"; chmod 755 "$BD/true"
+    TRUECMD=$BD/true
+    CLEAN_OUT=1 ZIG=$TRUECMD FBINK_DIR=$BD/fbink \
+        sh "$D_BUILDBIN" "$BD/outside" >"$BD/out" 2>"$BD/err"
+    [ $? -eq 2 ] || exit 1
+    grep -q 'refusing CLEAN_OUT=1 outside' "$BD/err" || exit 1
+    [ ! -e "$BD/outside" ] || exit 1
+    CLEAN_OUT=1 ZIG=$TRUECMD FBINK_DIR=$BD/fbink \
+        sh "$D_BUILDBIN" "$TOP/build" >"$BD/out2" 2>"$BD/err2"
+    [ $? -eq 2 ] || exit 1
+    grep -q 'refusing CLEAN_OUT=1 outside' "$BD/err2" || exit 1
+    exit 0
+)
+if check_d_clean_guard; then
+    ok "M23 fixture: CLEAN_OUT=1 refuses paths outside \$TOP/build (and build/ itself)"
+else
+    fail "M23 fixture: CLEAN_OUT=1 can delete outside \$TOP/build"
+fi
+
+# -- M19 behavioural: untracked files abort before staging, ALLOW_DIRTY=1 bypasses
+check_d_dirty() (
+    set +eu
+    BD=$T/bd-dirty; rm -rf "$BD"; mkdir -p "$BD/fakebin" || exit 1
+    export BD
+    cat > "$BD/fakebin/git" <<'GEOF'
+#!/bin/sh
+[ "$1" = "-C" ] && shift 2
+case "$1" in
+    rev-parse) exit 0 ;;
+    status) cat "$BD/status" 2>/dev/null ;;
+esac
+exit 0
+GEOF
+    chmod 755 "$BD/fakebin/git" || exit 1
+    printf '?? host/kobo/boot/scratch.tmp\n' > "$BD/status"
+    PATH=$BD/fakebin:$PATH ALLOW_DEV=1 sh "$BR" >"$BD/out" 2>"$BD/err" && exit 1
+    grep -q 'refusing to package untracked or gitignored files' "$BD/err" || exit 1
+    printf '!! host/kobo/boot/scratch.log\n' > "$BD/status"
+    PATH=$BD/fakebin:$PATH ALLOW_DEV=1 sh "$BR" >"$BD/out-ignored" 2>"$BD/err-ignored" && exit 1
+    grep -q 'refusing to package untracked or gitignored files' "$BD/err-ignored" || exit 1
+    PATH=$BD/fakebin:$PATH ALLOW_DEV=1 ALLOW_DIRTY=1 sh "$BR" >"$BD/out2" 2>"$BD/err2" && exit 1
+    grep -q 'LEGACY_DIR' "$BD/err2" || exit 1
+    grep -q 'refusing to package' "$BD/err2" && exit 1
+    exit 0
+)
+if check_d_dirty; then
+    ok "M19 fixture: untracked AND gitignored Kobo files abort release staging; ALLOW_DIRTY=1 bypasses"
+else
+    fail "M19 fixture: untracked-file refusal or ALLOW_DIRTY bypass is broken"
+fi
+
+# -- M3 behavioural: contention writes busy and the lock is released on subshell exit
+check_d_wrmaint_lock() (
+    set +eu
+    BD=$T/bd-wrmaint; rm -rf "$BD"; mkdir -p "$BD/w" "$BD/x/ctl" || exit 1
+    W=$BD/w; X=$BD/x
+    eval "$(awk '/^wrmaint_cmd\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$D_CMD")"
+    eval "$(awk '/^pid_lock_acquire\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$D_COMB")"
+    eval "$(awk '/^pid_lock_release\(\) \(/{f=1} f{print} f&&/^\)$/{exit}' "$D_COMB")"
+    wrmaint_result() {
+        printf 'request=%s\nstate=%s\n' "$2" "$3" > "$X/ctl/wrmaint.$1.result"
+        cp "$X/ctl/wrmaint.$1.result" "$BD/result"
+    }
+    put_result() {
+        printf 'request=%s\nstate=%s\n' "$1" "$2" > "$X/ctl/wrmaint.wal.result"
+        cp "$X/ctl/wrmaint.wal.result" "$BD/result"
+    }
+    wrmaint_status() { :; }
+    wrmaint_clean() { :; }
+    wrmaint_profile() { :; }
+    numeric() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; }
+    # macOS has no /proc/PID/stat; use kill -0 so the live-contention assertion is meaningful here.
+    pid_alive() { case "$1" in ''|0|*[!0-9]*) return 1 ;; esac; kill -0 "$1" 2>/dev/null; }
+    sleep 300 & holder=$!
+    mkdir -p "$W/wrmaint.wal.lock" || exit 1
+    printf '%s\n' "$holder" > "$W/wrmaint.wal.lock/pid" || exit 1
+    # Contention must never clobber the active worker's running receipt.
+    put_result 7 running
+    wrmaint_cmd "wal 7" || exit 1
+    grep -q '^request=7$' "$BD/result" || exit 1
+    grep -q '^state=running$' "$BD/result" || exit 1
+    # ...but a finished/stale result is replaced by busy.
+    put_result 7 complete
+    wrmaint_cmd "wal 8" || exit 1
+    [ "$(cat "$BD/result")" = "request=8
+state=busy" ] || exit 1
+    kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+    rm -rf "$W/wrmaint.wal.lock"
+    ( wrmaint_cmd "wal 9" ) >/dev/null 2>&1
+    [ ! -e "$W/wrmaint.wal.lock" ] || exit 1
+    # A crashed worker leaves a lock whose pid is dead: retry >= 2 must reclaim it
+    # on the first call instead of reporting busy until the web UI times out.
+    sh -c 'exit 0' & stale=$!
+    wait "$stale" 2>/dev/null
+    mkdir -p "$W/wrmaint.wal.lock" || exit 1
+    printf '%s\n' "$stale" > "$W/wrmaint.wal.lock/pid" || exit 1
+    ( wrmaint_cmd "wal 10" ) >/dev/null 2>&1
+    [ "$(cat "$BD/result")" != busy ] || exit 1
+    [ ! -e "$W/wrmaint.wal.lock" ] || exit 1
+    # TERM before the final receipt: EXIT trap must publish failed and release the lock.
+    wrmaint_clean() { while :; do sleep 0.2; done; }
+    ( wrmaint_cmd "wal 11" ) & worker=$!
+    i=0
+    while ! grep -q '^state=running$' "$BD/result" 2>/dev/null; do
+        i=$((i + 1)); [ "$i" -lt 50 ] || exit 1
+        sleep 0.1
+    done
+    kill -TERM "$worker" 2>/dev/null
+    wait "$worker" 2>/dev/null
+    grep -q '^state=failed$' "$BD/result" || exit 1
+    [ ! -e "$W/wrmaint.wal.lock" ] || exit 1
+    exit 0
+)
+if check_d_wrmaint_lock; then
+    ok "M3 fixture: busy/running contention, stale-lock reclaim, and TERM-kill failed receipt + lock release"
+else
+    fail "M3 fixture: wrmaint contention, stale reclaim, TERM failed receipt or lock release is broken"
+fi
+
+# -- M18 behavioural: symlinked WeRead dir/file cannot escape the purge
+check_d_purge() (
+    set +eu
+    BD=$(CDPATH= cd -- "$T" && pwd -P)/bd-purge; rm -rf "$BD"
+    mkdir -p "$BD/sys/data/data/com.tencent.weread.eink/cache/downloader" "$BD/out" || exit 1
+    SYS=$BD/sys
+    eval "$(awk '/^wr_purge_entry\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$D_CONTAINER")"
+    eval "$(awk '/^wr_purge_files\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$D_CONTAINER")"
+    . "$D_COMB" || exit 1
+    : > "$BD/sys/data/data/com.tencent.weread.eink/cache/downloader/a.apk"
+    ln -s "$BD/out" "$BD/sys/data/data/com.tencent.weread.eink/cache/downloader/evil.apk"
+    : > "$BD/out/keep"
+    wr_purge_files "$SYS" "data/data/com.tencent.weread.eink/cache/downloader" '*.apk'
+    [ ! -e "$BD/sys/data/data/com.tencent.weread.eink/cache/downloader/a.apk" ] || exit 1
+    [ -f "$BD/out/keep" ] || exit 1
+    rm -rf "$BD/sys/data/data/com.tencent.weread.eink/cache"
+    ln -s "$BD/out" "$BD/sys/data/data/com.tencent.weread.eink/cache"
+    : > "$BD/out/victim.apk"
+    wr_purge_files "$SYS" "data/data/com.tencent.weread.eink/cache/downloader" '*.apk'
+    [ -f "$BD/out/victim.apk" ] || exit 1
+    # Per-account WeRead KV store must be purged without a doubled data/data path.
+    mkdir -p "$BD/sys/data/data/com.tencent.weread.eink/databases/12345/kv" || exit 1
+    : > "$BD/sys/data/data/com.tencent.weread.eink/databases/12345/kv/KVAppUpdate"
+    wr_purge_files "$SYS" "data/data/com.tencent.weread.eink/databases/12345/kv" 'KVAppUpdate*'
+    [ ! -e "$BD/sys/data/data/com.tencent.weread.eink/databases/12345/kv/KVAppUpdate" ] || exit 1
+    # Run the real container_start block (not a copy): a doubled data/data prefix
+    # made this glob miss the per-account KV stores entirely.
+    : > "$BD/sys/data/data/com.tencent.weread.eink/databases/12345/kv/KVAppUpdate"
+    eval "$(awk '/^    wr_app=data\/data\/com.tencent.weread.eink$/{f=1} f{print} f&&/^    done$/{exit}' "$D_CONTAINER")"
+    [ ! -e "$BD/sys/data/data/com.tencent.weread.eink/databases/12345/kv/KVAppUpdate" ] || exit 1
+    # Real nested dirs are emptied and rmdir'd; a symlinked subdir is unlinked, never followed.
+    WRD=$BD/sys/data/data/com.tencent.weread.eink
+    mkdir -p "$WRD/files/BusReport/backup/rep1" "$BD/out2" || exit 1
+    : > "$WRD/files/BusReport/backup/rep1/report.txt"
+    ln -s "$BD/out2" "$WRD/files/BusReport/evil"
+    : > "$BD/out2/keep"
+    wr_purge_files "$SYS" "data/data/com.tencent.weread.eink/files/BusReport" '*'
+    [ ! -e "$WRD/files/BusReport/backup/rep1/report.txt" ] || exit 1
+    [ ! -d "$WRD/files/BusReport/backup/rep1" ] || exit 1
+    [ ! -e "$WRD/files/BusReport/evil" ] || exit 1
+    [ -f "$BD/out2/keep" ] || exit 1
+    # wrmaint_clean must use the same safe helper for its WeRead spool dirs.
+    eval "$(awk '/^wrmaint_clean\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$D_CMD")"
+    t() { :; }
+    adb_sh() { return 0; }
+    rm -f "$WRD/cache"   # the earlier symlink fixture must not shadow the real cache dir
+    mkdir -p "$WRD/files/log" "$WRD/cache/downloader" || exit 1
+    : > "$WRD/files/log/old.log"
+    : > "$WRD/cache/downloader/a.zip"
+    wrmaint_clean || exit 1
+    [ ! -e "$WRD/files/log/old.log" ] || exit 1
+    [ ! -e "$WRD/cache/downloader/a.zip" ] || exit 1
+    exit 0
+)
+if check_d_purge; then
+    ok "M18 fixture: nested BusReport dirs purged, symlinks never followed, wrmaint_clean safe"
+else
+    fail "M18 fixture: WeRead purge followed a planted symlink outside the data dir"
+fi
+
+# -- M21 behavioural: NUL and space separated boot.oat cmdlines both yield --base=
+check_d_base() (
+    set +eu
+    BD=$T/bd-base; rm -rf "$BD"; mkdir -p "$BD" || exit 1
+    printf '\0--base=0x11111111\0--instruction-set=arm\0' > "$BD/oat-nul"
+    printf ' --base=0x22222222 --instruction-set=arm' > "$BD/oat-space"
+    get_base() { dd if="$1" bs=8192 count=1 2>/dev/null | tr '\0 ' '\n\n' | grep -a '^--base=' | head -n 1; }
+    [ "$(get_base "$BD/oat-nul")" = '--base=0x11111111' ] || exit 1
+    [ "$(get_base "$BD/oat-space")" = '--base=0x22222222' ] || exit 1
+    exit 0
+)
+if check_d_base; then
+    ok "M21 fixture: NUL- and space-separated boot.oat cmdlines both extract --base="
+else
+    fail "M21 fixture: space-separated boot.oat cmdline does not yield --base="
+fi
+
+# -- R12 JVM: numeric internal sentinels become spaces in visible text
+D_JAVAC=${JAVAC:-}
+if [ -z "$D_JAVAC" ] || ! "$D_JAVAC" -version >/dev/null 2>&1; then
+    D_JAVAC=$TOP/build/tools/jdk17/Contents/Home/bin/javac
+fi
+D_JAVA=${JAVA:-}
+if [ -z "$D_JAVA" ] || ! "$D_JAVA" -version >/dev/null 2>&1; then
+    D_JAVA=$TOP/build/tools/jdk17/Contents/Home/bin/java
+fi
+if [ -x "$D_JAVAC" ] && [ -x "$D_JAVA" ]; then
+    check_d_epub_entities() (
+        set +eu
+        BD=$T/bd-epub; rm -rf "$BD"; mkdir -p "$BD/com/veradroid/home" || exit 1
+        cat > "$BD/com/veradroid/home/EpubEntityT.java" <<'JEOF'
+package com.veradroid.home;
+public class EpubEntityT {
+    public static void main(String[] a) {
+        String s = Epub.htmlToText("a&#xE000;b&#xE001;c&#xFFFC;d");
+        if (!"a b c d".equals(s)) { System.err.println("got: " + s); System.exit(1); }
+    }
+}
+JEOF
+        "$D_JAVAC" -encoding UTF-8 -nowarn -d "$BD" "$D_EPUB" "$VH/Mobi.java" "$BD/com/veradroid/home/EpubEntityT.java" 2>"$BD/javac.err" || exit 1
+        "$D_JAVA" -cp "$BD" com.veradroid.home.EpubEntityT 2>"$BD/run.err" || exit 1
+        exit 0
+    )
+    if check_d_epub_entities; then
+        ok "R12 JVM: &#xE000;/&#xE001;/&#xFFFC; decode to spaces, never to internal sentinels"
+    else
+        fail "R12 JVM: numeric internal sentinel was emitted into visible EPUB text"
+    fi
+else
+    ok "R12 JVM skipped (host javac/java not available)"
+fi
+
+# -- M1: true release build -> localupdate install (1.3.0-dev -> 1.3.0) -> same-version skip (3)
+if [ -n "${A_ZIG:-}" ] && [ -x "${A_ZIG:-/nonexistent}" ] && [ -x "${A:-/nonexistent}/vdsign-host" ] &&
+    [ -f "${A:-/nonexistent}/key1" ] && command -v zip >/dev/null 2>&1 && command -v unzip >/dev/null 2>&1 &&
+    command -v sha256sum >/dev/null 2>&1; then
+    check_d_release_e2e() (
+        set +eu
+        BD=$T/bd-release; rm -rf "$BD"
+        R=$BD/repo
+        mkdir -p "$R/tools/kobo" "$R/host/kobo/boot" "$R/host/kobo/models" "$R/host/kobo/koplugin" "$R/host/kobo/nm" || exit 1
+        cp "$BR" "$R/tools/kobo/" || exit 1
+        cp "$TOP/tools/kobo/weread-speed-profile.sh" "$TOP/tools/kobo/compile-boot-nodebug.sh" "$R/tools/kobo/" || exit 1
+        cp "$TOP/host/kobo/VERSION" "$TOP/host/kobo/install.sh" "$TOP/host/kobo/launch.sh" "$R/host/kobo/" || exit 1
+        cp -a "$TOP/host/kobo/boot/." "$R/host/kobo/boot/" || exit 1
+        cp -a "$TOP/host/kobo/models/." "$R/host/kobo/models/" || exit 1
+        cp -a "$TOP/host/kobo/koplugin/." "$R/host/kobo/koplugin/" || exit 1
+        cp -a "$TOP/host/kobo/nm/." "$R/host/kobo/nm/" || exit 1
+        printf '1.3.0-kobo-libra2\n' > "$R/host/kobo/VERSION" || exit 1
+        cp "$A/key1.pub" "$R/host/kobo/boot/release.pub" || exit 1
+        B=$BD/bin; mkdir -p "$B" || exit 1
+        req=$(awk '/^REQ_BINS="$/,/^"$/' "$R/tools/kobo/build-release.sh" | sed '1d;$d') || exit 1
+        for x in $req; do printf 'stub\n' > "$B/$x" || exit 1; done
+        cp "$A/vdsign-host" "$B/vdsign" || exit 1
+        chmod 755 "$B"/* 2>/dev/null
+        L=$BD/legacy; mkdir -p "$L/user0" "$L/fonts" "$L/bin" "$BD/empty" || exit 1
+        tar -czf "$L/rootfs.tar.gz" -C "$BD/empty" . || exit 1
+        printf '<settings/>\n' > "$L/user0.xml"; printf '<settings/>\n' > "$L/user0/settings.xml"
+        K=$BD/kmod; mkdir -p "$K/4.1.15-00868-g58a2758be07" || exit 1
+        : > "$K/4.1.15-00868-g58a2758be07/x.ko"
+        ALLOW_DEV=1 ALLOW_DIRTY=1 SIGN_KEY="$A/key1" VDSIGN_HOST="$A/vdsign-host" \
+            BIN_DIR="$B" LEGACY_DIR="$L" KMOD_DIR="$K" \
+            sh "$R/tools/kobo/build-release.sh" "$BD/dist" >"$BD/build.log" 2>&1 || exit 1
+        [ -f "$BD/dist/Veradroid-Libra2-1.3.0-upgrade.zip" ] || exit 1
+        VD=$BD/vd; mkdir -p "$VD/boot" "$VD/bin" "$VD/update" "$VD/logs" "$BD/w" || exit 1
+        cp -a "$R/host/kobo/boot/." "$VD/boot/" || exit 1
+        printf '1.3.0-dev-kobo-libra2\n' > "$VD/VERSION" || exit 1
+        cp "$A/vdsign-host" "$VD/bin/vdsign"; chmod 755 "$VD/bin/vdsign" || exit 1
+        sed "s#^W=/tmp/veradroid#W=$BD/w#" "$VD/boot/lib/localupdate.sh" > "$BD/localupdate-run.sh" || exit 1
+        cat > "$BD/run-localupdate.sh" <<'LEOF'
+#!/bin/sh
+BD=$1; shift
+stat() { if [ "$1" = "-c" ] && [ "$2" = "%s" ]; then wc -c < "$3" | tr -d ' '; else command stat "$@"; fi; }
+. "$BD/localupdate-run.sh"
+LEOF
+        chmod 755 "$BD/run-localupdate.sh"
+        cp "$BD/dist/Veradroid-Libra2-1.3.0-upgrade.zip" "$VD/update/" || exit 1
+        ( cd "$BD" && VD="$VD" sh "$BD/run-localupdate.sh" "$BD" install --quiet ) >/dev/null 2>&1 || exit 1
+        [ "$(cat "$VD/VERSION")" = '1.3.0-kobo-libra2' ] || exit 1
+        grep -q '^result=ok$' "$VD/update/result.txt" 2>/dev/null || exit 1
+        cp "$BD/dist/Veradroid-Libra2-1.3.0-upgrade.zip" "$VD/update/" || exit 1
+        ( cd "$BD" && VD="$VD" sh "$BD/run-localupdate.sh" "$BD" install --quiet ) >/dev/null 2>&1
+        [ $? -eq 3 ] || exit 1
+        grep -q '^result=skipped$' "$VD/update/result.txt" 2>/dev/null || exit 1
+        exit 0
+    )
+    if check_d_release_e2e; then
+        ok "M1 E2E: build-release.sh produces a signed 1.3.0 package that upgrades 1.3.0-dev; re-running it skips with exit 3"
+    else
+        fail "M1 E2E: signed build-release package did not install or same-version re-run did not skip (rc/3)"
+    fi
+else
+    ok "M1 E2E skipped (Zig/vdsign/zip/unzip/sha256sum not available)"
 fi
 
 # 9. Development version bump: only the -kobo-* platform suffix is stripped and the

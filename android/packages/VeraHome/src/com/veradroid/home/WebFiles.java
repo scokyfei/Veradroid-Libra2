@@ -87,7 +87,7 @@ final class WebFiles {
         String p = r.path;
         if (!(p.equals("/api/fs/move") || p.equals("/api/fs/mkdirp") || p.equals("/api/fs/text") || p.startsWith("/api/theme/")
             || p.equals("/api/app/compile"))) return false;
-        if (p.equals("/api/theme/icon/clear")) return false;   // WebAdmin
+        if (p.equals("/api/theme/icon/clear") || p.equals("/api/theme/reset")) return false;   // WebAdmin / Transfer
         JSONObject b;
         try { b = new JSONObject(new String(t.body(r, in, p.equals("/api/fs/text") ? TEXT_MAX * 6 + 4096 : 16384), "UTF-8")); }
         catch (Exception e) { Transfer.json(out, 200, Transfer.obj("ok", false, "msg", "请求太大或格式不对")); return true; }

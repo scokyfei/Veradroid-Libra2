@@ -797,11 +797,19 @@ final class BlocksFiles {
     private void openAt(Lib.Book b, String mark) {
         android.content.SharedPreferences.Editor e = Store.prefs(a, "reader").edit();
         try {
-            if (b.path.toLowerCase(Locale.US).endsWith(".pdf")) e.putInt("p:" + b.path, Integer.parseInt(mark));
-            else {
+            if (b.path.toLowerCase(Locale.US).endsWith(".pdf")) {
+                // p: is the bookmark page; t:/st:/fl: belong to the old position and would show a stale footer.
+                e.putInt("p:" + b.path, Integer.parseInt(mark))
+                    .remove("t:" + b.path).remove("st:" + b.path).remove("fl:" + b.path);
+            } else {
                 String[] f = mark.split(":");
                 e.putInt("c:" + b.path, Integer.parseInt(f[0])).putInt("o:" + b.path, Integer.parseInt(f[1]))
-                    .remove("e:" + b.path).remove("fl:" + b.path);   // 记下的 EPUB 章文件名是旧位置的：不要它，先读整本
+                    .remove("p:" + b.path).remove("t:" + b.path).remove("st:" + b.path)
+                    .remove("fl:" + b.path).remove("e:" + b.path);
+                // New bookmarks carry the chapter entry filename: use it instead of relying on the
+                // chapter index (spine order may differ). Old <chapter>:<offset> bookmarks keep working.
+                if (f.length >= 3 && f[2].length() > 0)
+                    e.putString("e:" + b.path, ReaderActivity.bookmarkEntryDecode(f[2]));
             }
         } catch (Throwable ignored) { }
         e.commit();

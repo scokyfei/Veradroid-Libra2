@@ -39,6 +39,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Wireless file transfer: a small web server inside the system. A phone or computer on the same Wi-Fi opens
@@ -106,10 +110,20 @@ final class Transfer {
     static final int MAX_CONN = 16, MAX_CONN_PER_IP = 10;
     /** A request head must arrive within HEAD_DEADLINE_MS in total and no read may stall for more than HEAD_READ_MS (slow-drip clients). */
     static final int HEAD_READ_MS = 10000, HEAD_DEADLINE_MS = 20000, BODY_READ_MS = 60000;
+    /** Pre-auth requests are capped per address too: a slow LAN client must never occupy all MAX_CONN workers before login. */
+    static final int MAX_UNAUTH_PER_IP = 4;
+    /** The whole /login body has to arrive within this deadline (a shrinking SO_TIMEOUT enforces the total, not just each read). */
+    static final int LOGIN_DEADLINE_MS = 10000;
     private final ExecutorService pool = Executors.newFixedThreadPool(MAX_CONN);
+    /** APK installs are serialized here, never on an HTTP worker: the host may need 30 minutes for one big app. */
+    private final ExecutorService installPool = Executors.newSingleThreadExecutor();
+    /** URL downloads: two at a time, a short bounded queue, and a clear "busy" refusal instead of blocking HTTP workers. */
+    private final ThreadPoolExecutor linkPool = new ThreadPoolExecutor(2, 2, 30L, TimeUnit.SECONDS,
+        new LinkedBlockingQueue<Runnable>(32));
     private static final long SPACE_RESERVE = 64L << 20;
     private static final Object PUBLISH_LOCK = new Object();
     private final ConnGate gate = new ConnGate(MAX_CONN, MAX_CONN_PER_IP);
+    private final ConnGate unauthGate = new ConnGate(MAX_CONN - 4, MAX_UNAUTH_PER_IP);
     private final SecureRandom rnd = new SecureRandom();
     private volatile ServerSocket server;
     private Thread acceptThread;
@@ -117,9 +131,10 @@ final class Transfer {
     private volatile boolean running;
     private int port = PORT;
     private String lastError = "";
-    private String pin = "";
-    private String session = "";
-    private String csrf = "";      // 每个会话一个：所有 POST 都要在 X-VD-Token 头里带上（别的网站拿不到它，没法替你点删除）
+    // PIN / session / CSRF are read by request threads while login or a PIN rotation writes them.
+    private volatile String pin = "";
+    private volatile String session = "";
+    private volatile String csrf = "";      // 每个会话一个：所有 POST 都要在 X-VD-Token 头里带上（别的网站拿不到它，没法替你点删除）
     private WebAdmin admin;
     private long idleMs = 30 * 60 * 1000L;
     private volatile long lastUse;
@@ -269,6 +284,9 @@ final class Transfer {
     synchronized void stop() {
         if (!running) return;
         running = false;
+        // The executors are deliberately NOT shut down: start() may be called again right after stop(),
+        // and an install already handed to the host must still get its result. Session sockets are closed
+        // below instead; queued link downloads keep their place for the next session.
         ServerSocket ss = server;
         server = null;
         Set<Socket> socks = sessionSockets;
@@ -333,6 +351,8 @@ final class Transfer {
     }
 
     private void handle(Socket s, Set<Socket> socks) {
+        boolean unauthHeld = false;
+        String ip = s.getInetAddress() == null ? "?" : s.getInetAddress().getHostAddress();
         try {
             s.setSoTimeout(HEAD_READ_MS);
             InputStream in = new BufferedInputStream(s.getInputStream(), 65536);
@@ -340,17 +360,56 @@ final class Transfer {
             Req r = readHead(in, System.nanoTime() + HEAD_DEADLINE_MS * 1000000L);
             if (r == null) return;
             s.setSoTimeout(BODY_READ_MS);
-            r.ip = s.getInetAddress().getHostAddress();
-            route(r, in, out);
+            r.ip = ip;
+            // The session cookie is in the head, so only now do we know this is really unauthenticated.
+            // Capping before readHead() used to reject a logged-in browser opening 6+ parallel requests.
+            if (!authed(r)) {
+                if (!unauthGate.tryAcquire(ip)) {
+                    String msg = "未登录请求太多，请稍后再试";
+                    if (r.path.startsWith("/api/") || r.path.equals("/login"))
+                        json(out, 429, obj("ok", false, "msg", msg));
+                    else
+                        send(out, 429, "text/plain; charset=utf-8", msg.getBytes("UTF-8"), null);
+                    return;
+                }
+                unauthHeld = true;
+            }
+            boolean login = r.method.equals("POST") && r.path.equals("/login");
+            route(r, login ? new BodyDeadline(in, s, LOGIN_DEADLINE_MS) : in, out);
             out.flush();
         } catch (java.net.SocketTimeoutException ignored) {
             // Close stalled connections.
         } catch (Throwable e) {
             android.util.Log.e("Transfer", "request failed", e);
         } finally {
+            if (unauthHeld) unauthGate.release(ip);
             if (socks != null) socks.remove(s);
             closeSocket(s);
         }
+    }
+
+    /** Bounds a pre-auth body read by a total uptime deadline, shrinking SO_TIMEOUT before each blocking read. */
+    private static final class BodyDeadline extends InputStream {
+        private final InputStream in;
+        private final Socket socket;
+        private final long deadline;
+
+        BodyDeadline(InputStream in, Socket socket, int ms) {
+            this.in = in;
+            this.socket = socket;
+            this.deadline = android.os.SystemClock.uptimeMillis() + ms;
+        }
+
+        private void arm() throws IOException {
+            long left = deadline - android.os.SystemClock.uptimeMillis();
+            if (left <= 0) throw new java.net.SocketTimeoutException("request body deadline");
+            socket.setSoTimeout((int) Math.min(left, (long) Integer.MAX_VALUE));
+        }
+
+        @Override public int read() throws IOException { arm(); return in.read(); }
+        @Override public int read(byte[] b, int off, int len) throws IOException { arm(); return in.read(b, off, len); }
+        @Override public int available() throws IOException { return in.available(); }
+        @Override public void close() throws IOException { in.close(); }
     }
 
     private Req readHead(InputStream in, long deadlineNanos) throws IOException {
@@ -828,7 +887,7 @@ final class Transfer {
     }
 
     private void install(final File apk, final Task t) {
-        pool.execute(new Runnable() {
+        installPool.execute(new Runnable() {
             @Override public void run() {
                 synchronized (installLock) {
                     t.kind = "install"; t.state = "running"; t.msg = "正在安装…（大应用可能要好几分钟）";
@@ -1098,14 +1157,20 @@ final class Transfer {
 
     private JSONObject importLink(final String url, final String to) {
         final Task t = newTask("download", url.length() > 60 ? url.substring(0, 60) + "…" : url);
-        pool.execute(new Runnable() {
-            @Override public void run() {
-                try {
-                    File f = Cloud.download(url, null, tmpDir(), null, progress(t));
-                    finishDownload(f, to, t);
-                } catch (Exception e) { t.state = "error"; t.msg = String.valueOf(e.getMessage()); }
-            }
-        });
+        try {
+            linkPool.execute(new Runnable() {
+                @Override public void run() {
+                    try {
+                        File f = Cloud.download(url, null, tmpDir(), null, progress(t));
+                        finishDownload(f, to, t);
+                    } catch (Exception e) { t.state = "error"; t.msg = String.valueOf(e.getMessage()); }
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            t.state = "error";
+            t.msg = "下载任务太多（最多排队 32 个），请稍后再试";
+            return obj("ok", false, "msg", t.msg, "task", t.id);
+        }
         return obj("ok", true, "task", t.id);
     }
 

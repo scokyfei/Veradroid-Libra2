@@ -162,8 +162,15 @@ kobo_hall_wakeup_sync() {
     kobo_hall_wakeup_set "$_hs"
 }
 
+# mtime + size + inode: settings_conf_set replaces settings.conf atomically, and vfat's
+# 1 s mtime resolution alone would miss two changes in the same second.
+sleep_cfg_stamp() { stat -c '%Y %s %i' "$SYS/settings.conf" 2>/dev/null || stat -f '%m %z %i' "$SYS/settings.conf" 2>/dev/null || true; }
+
 sleep_timeout_get() {
-    if [ -n "${_ST_CACHED:-}" ] && [ -f "$W/sleep.cfg.seen" ] && [ ! "$SYS/settings.conf" -nt "$W/sleep.cfg.seen" ]; then
+    _cfg_now=$(sleep_cfg_stamp)
+    _cfg_seen=
+    [ -f "$W/sleep.cfg.seen" ] && read -r _cfg_seen < "$W/sleep.cfg.seen" 2>/dev/null || true
+    if [ -n "${_ST_CACHED:-}" ] && [ -f "$W/sleep.cfg.seen" ] && [ "$_cfg_now" = "$_cfg_seen" ]; then
         echo "$_ST_CACHED"
         return 0
     fi
@@ -172,7 +179,7 @@ sleep_timeout_get() {
         while IFS='=' read -r _sk _sv; do
             [ "$_sk" = SLEEP_TIMEOUT ] && _to=$_sv
         done < "$SYS/settings.conf" 2>/dev/null
-        touch -r "$SYS/settings.conf" "$W/sleep.cfg.seen" 2>/dev/null || true
+        printf '%s\n' "$_cfg_now" > "$W/sleep.cfg.seen" 2>/dev/null || true
     fi
     case "$_to" in
         ''|*[!0-9]*) _to=${SLEEP_TIMEOUT:-600} ;;

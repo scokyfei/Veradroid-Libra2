@@ -74,10 +74,10 @@ final class Epub {
         int totalSpine, loadedChapters;
     }
 
-    /** 全书最多读多少字（UTF-16 字符）：1600 万字 ≈ 32 MB 内存。以前 600 万字、120 个文件。 */
-    static final long MAX_CHARS = 16L * 1024 * 1024;
-    /** 单个文件最多读多少字节（几章合在一个文件里的书一个文件就有几 MB）。以前 2 MB。 */
-    static final int MAX_ENTRY = 8 * 1024 * 1024;
+    /** 全书最多读多少字（UTF-16 字符）：1600 万字（长中文网文 600–1500 万字不能截断）。 */
+    static final long MAX_CHARS = 16_000_000;
+    /** 单个文件最多读多少字节：3 MB。一章就撑到 80–100 MB 的巨型 EPUB 会 OOM 常驻的 VeraHome（以前 8 MB）。 */
+    static final int MAX_ENTRY = 3 * 1024 * 1024;
 
     static final int PAT_VOLUME = 10, PAT_CHAPTER = 11;
 
@@ -1386,7 +1386,9 @@ final class Epub {
             while (m.find()) {
                 try {
                     int cp = Integer.parseInt(m.group(2), m.group(1).length() > 0 ? 16 : 10);
-                    if (cp <= 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+                    if (cp == MK || cp == MK_END || cp == 0xFFFC) {
+                        m.appendReplacement(sb, " ");   // never leak internal link/image sentinels into visible text
+                    } else if (cp <= 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
                         m.appendReplacement(sb, "");
                     } else {
                         m.appendReplacement(sb, Matcher.quoteReplacement(new String(Character.toChars(cp))));

@@ -48,6 +48,20 @@ case "$VER" in
 esac
 BUILD_DATE=$(date '+%Y-%m-%d')
 
+# Never package untracked or gitignored scratch files from the tracked Kobo trees: they
+# would silently leak into a release zip. ALLOW_DIRTY=1 is the explicit dev/test override.
+if [ "${ALLOW_DIRTY:-0}" != 1 ] && command -v git >/dev/null 2>&1 &&
+    git -C "$TOP" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    dirty_untracked=
+    dirty_untracked=$(git -C "$TOP" status --porcelain --ignored -- host/kobo/boot host/kobo/models host/kobo/koplugin host/kobo/nm 2>/dev/null | awk '$1 == "??" || $1 == "!!"') || dirty_untracked=
+    if [ -n "$dirty_untracked" ]; then
+        echo "build-release: refusing to package untracked or gitignored files under host/kobo/{boot,models,koplugin,nm}:" >&2
+        printf '%s\n' "$dirty_untracked" >&2
+        echo "  move scratch files out of the release tree, or set ALLOW_DIRTY=1 for a deliberate dev build." >&2
+        exit 2
+    fi
+fi
+
 [ -n "$LEGACY_DIR" ] && [ -f "$LEGACY_DIR/rootfs.tar.gz" ] || {
     echo "build-release: set LEGACY_DIR to clean legacy bundle containing rootfs.tar.gz" >&2
     exit 2
@@ -57,6 +71,9 @@ BUILD_DATE=$(date '+%Y-%m-%d')
     exit 2
 }
 
+# Only these genuinely platform-neutral ARMv7 static host tools may come from the legacy
+# payload. Every Kobo-specific binary (fbink, fbdepth, fbink-img, veradroid-epd, ...) must
+# be built for the Kobo in BIN_DIR / EXTRA_BIN_DIR; a PW6 fallback would boot the wrong ABI.
 find_bin() {
     name=$1
     if [ -f "$BIN_DIR/$name" ]; then
@@ -64,7 +81,10 @@ find_bin() {
     elif [ -n "$EXTRA_BIN_DIR" ] && [ -f "$EXTRA_BIN_DIR/$name" ]; then
         echo "$EXTRA_BIN_DIR/$name"
     elif [ -f "$LEGACY_DIR/bin/$name" ]; then
-        echo "$LEGACY_DIR/bin/$name"
+        case "$name" in
+            umtprd|e2fsck|mke2fs|resize2fs) echo "$LEGACY_DIR/bin/$name" ;;
+            *) return 1 ;;
+        esac
     else
         return 1
     fi
@@ -371,7 +391,9 @@ audit_stage() {
         exit 10
     fi
 
-    personal_pat='192\.168\.[0-9]+\.[0-9]+|/Users/[^/[:space:]]+|/home/[^/[:space:]]+'
+    # A real absolute /Users/... or /home/... path is personal data, but the release's own
+    # shell variable "$X/home/..." is not: only match when the slash is not part of $X.
+    personal_pat='192\.168\.[0-9]+\.[0-9]+|(^|[^$[:alnum:]_])/Users/[^/[:space:]]+|(^|[^$[:alnum:]_])/home/[^/[:space:]]+'
     [ -n "${AUDIT_EXTRA_PATTERNS:-}" ] && personal_pat="${personal_pat}|${AUDIT_EXTRA_PATTERNS}"
     personal_hits=$(grep -rnI -E "$personal_pat" \
         "$vd/boot" \

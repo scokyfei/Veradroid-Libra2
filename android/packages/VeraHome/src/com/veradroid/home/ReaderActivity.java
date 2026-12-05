@@ -120,7 +120,7 @@ public class ReaderActivity extends Activity {
         getWindow().setFormat(android.graphics.PixelFormat.OPAQUE);
         openedAt = SystemClock.uptimeMillis();
         path = getIntent().getStringExtra("path");
-        if (path == null) { finish(); return; }
+        if (path == null) { opening = false; finish(); return; }
         // 同一个文件的几种写法（/sdcard、/storage/emulated/0）都记在 /data/media/0 下面：进度和书库里的书对得上
         for (String pre : new String[] { "/sdcard/", "/storage/emulated/0/", "/storage/self/primary/" })
             if (path.startsWith(pre)) { path = "/data/media/0/" + path.substring(pre.length()); break; }
@@ -367,10 +367,12 @@ public class ReaderActivity extends Activity {
         final Runnable background = bgMode == 3 && !isPdfExt() ? prepareImageBackground() : null;
         final Geometry g = isPdfExt() ? null : geometry();
         final SharedPreferences p = prefs();
-        final boolean hasPos = p.contains("c:" + path);
+        final boolean hasPos = p.contains("c:" + path) || p.contains("o:" + path);
         final int c0 = p.getInt("c:" + path, 0), o0 = p.getInt("o:" + path, 0);
         final String entry0 = p.getString("e:" + path, null);
-        final boolean fresh = !p.contains("p:" + path);          // 没打开过：从头排第一页
+        // 没打开过：从头排第一页。c:/o: 也可能是书签打开的（旧书签没有 e:，也没有 p:），
+        // 不能把它当成新书从第一章开始。
+        final boolean fresh = !(p.contains("p:" + path) || p.contains("c:" + path) || p.contains("o:" + path));
         final String savedSig = p.getString("st:" + path, ""), savedLeft = p.getString("fl:" + path, "");
         final int savedPg = p.getInt("p:" + path, 0), savedTotal = p.getInt("t:" + path, 0);
         final int gen = pagGen.incrementAndGet();
@@ -406,7 +408,14 @@ public class ReaderActivity extends Activity {
                     int firstIdx = 0, from = 0;
                     if ("epub".equals(ext)) {
                         if (hasPos && entry0 != null) { first = Epub.loadChapter(f, entry0); firstIdx = c0; from = o0; }
-                        else if (fresh) {
+                        else if (hasPos) {
+                            // Old <chapter>:<offset> bookmark (no entry filename, and BlocksFiles removed p:):
+                            // open the whole book once and start at the saved chapter/offset, never at page 1.
+                            epub = loadBook(f);
+                            all = epub.chapters;
+                            bookToc = epub.toc;
+                            if (c0 >= 0 && c0 < all.size()) { first = all.get(c0); firstIdx = c0; from = o0; }
+                        } else if (fresh) {
                             first = Epub.firstChapter(f);
                             if (first == null) {
                                 epub = loadBook(f);
@@ -890,7 +899,7 @@ public class ReaderActivity extends Activity {
             int remain = Math.max(0, end - page - 1);
             left = remain == 0 ? "本章最后一页" : "本章还剩 " + remain + " 页";
             leftBase = left;
-            long spent = readStarted > 0 ? SystemClock.elapsedRealtime() - readStarted : 0;
+            long spent = readStarted > 0 ? SystemClock.uptimeMillis() - readStarted : 0;
             if (remain > 0 && readPages >= 5 && spent > 0) {
                 long mins = Math.round(remain * (spent / (double) readPages) / 60000.0);
                 if (mins >= 1 && mins < 600) left += "，约 " + mins + " 分钟";
@@ -916,19 +925,43 @@ public class ReaderActivity extends Activity {
         return out;
     }
 
+    static String bookmarkEntryEncode(String entry) {
+        if (entry == null) return "";
+        try { return java.net.URLEncoder.encode(entry, "UTF-8"); }
+        catch (Exception e) { return entry.replace("%", "%25").replace(";", "%3B").replace(":", "%3A"); }
+    }
+
+    static String bookmarkEntryDecode(String entry) {
+        if (entry == null) return "";
+        try { return java.net.URLDecoder.decode(entry, "UTF-8"); }
+        catch (Exception e) { return entry; }
+    }
+
     private String bookmarkKey() {
         if (isPdf) return String.valueOf(page);
         if (pages.isEmpty()) return null;
         Page p = pages.get(Math.max(0, Math.min(pages.size() - 1, page)));
-        return p.chapter + ":" + p.start;
+        // New format keeps the EPUB entry file too, so a bookmark still lands on the same chapter
+        // when the spine/chapter order differs in a later edition: <chapter>:<offset>:<entry>.
+        String key = p.chapter + ":" + p.start;
+        if (p.chapter >= 0 && p.chapter < chapters.size() && chapters.get(p.chapter).entry != null)
+            key += ":" + bookmarkEntryEncode(chapters.get(p.chapter).entry);
+        return key;
     }
 
+    /** Parse old <chapter>:<offset> and new <chapter>:<offset>:<entry>; match the entry first, then the index. */
     private int[] bookmarkPosition(String key) {
         int sep = key.indexOf(':');
         if (sep < 0) return null;
+        int sep2 = key.indexOf(':', sep + 1);
         try {
             int ch = Integer.parseInt(key.substring(0, sep));
-            int off = Integer.parseInt(key.substring(sep + 1));
+            int off = Integer.parseInt(key.substring(sep + 1, sep2 < 0 ? key.length() : sep2));
+            if (sep2 >= 0 && sep2 + 1 < key.length()) {
+                String entry = bookmarkEntryDecode(key.substring(sep2 + 1));
+                for (int i = 0; i < chapters.size(); i++)
+                    if (entry.equals(chapters.get(i).entry)) { ch = i; break; }
+            }
             return ch >= 0 && off >= 0 ? new int[] { ch, off } : null;
         } catch (NumberFormatException e) { return null; }
     }
@@ -1151,7 +1184,8 @@ public class ReaderActivity extends Activity {
             int[] info = frag.length() > 0 ? ch.ids.get(frag) : null;
             int off = info == null ? 0 : info[0];
             if (n != null) showNote(n, ci, off);
-            else jumpTo(ci, off);
+            else if (ci >= 0) jumpTo(ci, off);
+            else showProv(ch, provIndex, off);   // the provisionally shown chapter (ci < 0): jumpTo() would silently do nothing
             return;
         }
         // 注释文件不在正文顺序里（或者整本还没读完）：单独读那一个文件，只弹出注释
@@ -1882,6 +1916,10 @@ public class ReaderActivity extends Activity {
 
     @Override protected void onDestroy() {
         readers.remove(this);
+        // The launcher suppresses the status bar until frameShown(); a reader closed before its first
+        // frame must release that hold here, but a backgrounded framed Reader A must not clear the
+        // flag for a newly launched Reader B that is still opening.
+        if (!framed) opening = false;
         destroyed = true;
         pagGen.incrementAndGet();
         paginationWorker.shutdownNow();

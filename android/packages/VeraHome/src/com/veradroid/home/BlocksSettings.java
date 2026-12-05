@@ -998,6 +998,10 @@ final class BlocksSettings {
                 Map<String, String> result = HostLink.kv(resultPath);
                 if (request.equals(result.get("request"))) {
                     String state = result.get("state");
+                    if ("busy".equals(state)) {
+                        status.setText("维护任务正在后台运行，请稍后再试");
+                        return;
+                    }
                     if ("complete".equals(state) || "failed".equals(state)) {
                         status.setText(progress + ("complete".equals(state) ? "已完成！" : "执行未完成，请重试。"));
                         readStatus.run();
@@ -1007,6 +1011,10 @@ final class BlocksSettings {
                         status.setText(progress + "等待超时，请关闭后检查状态或重试。");
                         return;
                     }
+                } else if ("running".equals(result.get("state"))) {
+                    // Another request owns the active run: never spin until the 60/300 s deadline.
+                    status.setText("维护任务正在后台运行，请稍后再试");
+                    return;
                 } else if (android.os.SystemClock.uptimeMillis() >= ackDeadline) {
                     status.setText(progress + "未收到任务确认，请重试。");
                     return;

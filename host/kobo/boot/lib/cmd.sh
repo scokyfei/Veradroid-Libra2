@@ -716,11 +716,12 @@ wrmaint_status() {
 wrmaint_clean() {
     _wr="$SYS/data/data/com.tencent.weread.eink"
     [ -d "$_wr" ] || return 1
-    rm -rf "$_wr/files/log"/* \
-           "$_wr/files/logs"/* \
-           "$_wr/files/BusReport"/* \
-           "$_wr/files"/wr.log.* \
-           "$_wr/cache/downloader"/*.zip || return 1
+    type wr_purge_files >/dev/null 2>&1 || { t "wrmaint: wr_purge_files missing"; return 1; }
+    wr_purge_files "$SYS" "data/data/com.tencent.weread.eink/files/log" '*'
+    wr_purge_files "$SYS" "data/data/com.tencent.weread.eink/files/logs" '*'
+    wr_purge_files "$SYS" "data/data/com.tencent.weread.eink/files/BusReport" '*'
+    wr_purge_files "$SYS" "data/data/com.tencent.weread.eink/files" 'wr.log.*'
+    wr_purge_files "$SYS" "data/data/com.tencent.weread.eink/cache/downloader" '*.zip'
     adb_sh '
         failed=0
         for f in /data/data/com.tencent.weread.eink/databases/WRAccount \
@@ -764,8 +765,20 @@ wrmaint_cmd() {
     [ "$_request" != "$1" ] || _request=0
     numeric "$_request" || return 1
     _lock="$W/wrmaint.$_job.lock"
-    mkdir "$_lock" 2>/dev/null || return 1
-    trap 'rmdir "$_lock"' EXIT
+    if ! pid_lock_acquire "$_lock" 2 1; then
+        # Never clobber the active worker's request=/state=running receipt; only write busy
+        # when the existing file is not already an active run of this job.
+        _active_state=$(sed -n 's/^state=//p' "$X/ctl/wrmaint.$_job.result" 2>/dev/null | tail -n 1)
+        [ "$_active_state" = running ] || wrmaint_result "$_job" "$_request" busy
+        return 0
+    fi
+    _lock_pid=$(cat "$_lock/pid" 2>/dev/null) || _lock_pid=
+    _done=0
+    # A TERM/INT-killed worker must exit AND release the lock; if it dies before publishing the
+    # final state, the EXIT trap writes failed first so the web UI never stays on "running".
+    trap '[ "$_done" = 1 ] || wrmaint_result "$_job" "$_request" failed; pid_lock_release "$_lock" "$_lock_pid"' EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
     wrmaint_result "$_job" "$_request" running || return 1
     _state=failed
     case "$_job" in
@@ -773,7 +786,7 @@ wrmaint_cmd() {
         profile) wrmaint_profile && _state=complete ;;
     esac
     wrmaint_status || true
-    wrmaint_result "$_job" "$_request" "$_state"
+    if wrmaint_result "$_job" "$_request" "$_state"; then _done=1; fi
 }
 
 # ---- One-tap Configuration Backup & Restore ($VD/backup/veradroid-cfg-*.tar.gz) ----

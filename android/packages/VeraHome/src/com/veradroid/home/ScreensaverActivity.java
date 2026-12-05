@@ -43,6 +43,8 @@ public class ScreensaverActivity extends Activity {
     private final Handler handler = new Handler();
     private final List<Item> items = new ArrayList<Item>();
     private LinearLayout page, grid;
+    /** Bitmaps currently owned by the grid; recycled when the page is replaced or the activity dies. */
+    private final List<Bitmap> gridThumbs = new ArrayList<Bitmap>();
     private TextView modeText, foundText, pageLabel;
     private Button transBtn, manageBtn, delBtn;
     private LinearLayout actions, delRow;
@@ -196,8 +198,15 @@ public class ScreensaverActivity extends Activity {
     @Override protected void onDestroy() {
         StatusBarService.setSuppressed("screensaver", false);
         handler.removeCallbacksAndMessages(null);
+        if (grid != null) grid.removeAllViews();
+        recycleThumbs();
         HostLink.cmd("saver done");
         super.onDestroy();
+    }
+
+    private void recycleThumbs() {
+        for (Bitmap b : gridThumbs) if (b != null && !b.isRecycled()) b.recycle();
+        gridThumbs.clear();
     }
 
     private int dp(int v) { return Ui.dp(this, v); }
@@ -422,6 +431,8 @@ public class ScreensaverActivity extends Activity {
 
     private void fill(int from, int to, Bitmap[] bm, int cw, int ch) {
         grid.removeAllViews();
+        recycleThumbs();
+        for (Bitmap b : bm) if (b != null) gridThumbs.add(b);
         LinearLayout row = null;
         for (int i = 0; i < PER; i++) {
             if (i % COLS == 0) {
@@ -625,6 +636,12 @@ public class ScreensaverActivity extends Activity {
             if (bm == null) return null;
             bm = onWhite(bm);
             bm = SaverImage.upright(bm, f);   // 照片的 EXIF 方向（和转好的屏保图一样）
+            // The grid only shows 8-bit gray on e-ink: halve the preview RAM on a 512 MB Kobo and
+            // release the ARGB_8888 intermediate. onWhite() already returns RGB_565 for alpha images.
+            if (bm.getConfig() != Bitmap.Config.RGB_565 && !bm.hasAlpha()) {
+                Bitmap gray = bm.copy(Bitmap.Config.RGB_565, false);
+                if (gray != null) { bm.recycle(); bm = gray; }
+            }
             if (looksBlack(bm)) { bm.recycle(); return null; }
             return bm;
         } catch (Throwable t) {

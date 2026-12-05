@@ -20,6 +20,8 @@ TMP=$TOP/build/weread-opt-classes
 rm -rf "$TMP"
 mkdir -p "$TMP" "$(dirname "$OUT")"
 
-"$JAVAC" --release 8 -cp "$ANDROID_JAR" -d "$TMP" "$TOP/tools/kobo/weread-opt/KoboWeReadOpt.java"
-"$JAVA" -cp "$D8_JAR" com.android.tools.r8.D8 --min-api 25 --lib "$ANDROID_JAR" --output "$OUT" "$TMP"/*.class
+# Compile against the Android 7.1 android.jar (not the desktop JDK 8 APIs): -bootclasspath
+# makes javac check every symbol against the target platform.
+"$JAVAC" -source 1.8 -target 1.8 -bootclasspath "$ANDROID_JAR" -d "$TMP" "$TOP/tools/kobo/weread-opt/KoboWeReadOpt.java"
+"$JAVA" -cp "$D8_JAR" com.android.tools.r8.D8 --release --min-api 25 --lib "$ANDROID_JAR" --output "$OUT" "$TMP"/*.class
 ls -lh "$OUT"

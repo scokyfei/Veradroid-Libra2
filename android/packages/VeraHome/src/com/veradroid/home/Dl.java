@@ -187,9 +187,13 @@ final class Dl {
         } catch (Exception e) { }
         if (planned > 0 && plannedSize != size) { clear(out); planned = 0; }  // cross-version file size changed: discard stale segments
         if (planned > MAX_SEGS) { clear(out); planned = 0; }                 // never resume a plan fanning out beyond the Kobo cap
-        if (planned > 1 && segs == 1) { clear(out); planned = 0; }          // the source stopped doing Range: start again whole
+        // StoreActivity switches to forceSingle after repeated failures. Keep the existing .seg plan:
+        // the missing pieces are finished one connection at a time instead of throwing away ~90% progress.
+        // Only a server that actually ignores Range (fallback200 below), a changed size or an oversized
+        // plan may clear the segments.
         int n = planned > 1 ? planned : (segs > 1 && size >= SEG_MIN && !(out.isFile() && out.length() > 0)) ? Math.min(segs, segCount(size)) : 1;
         if (n <= 1) { single(src, out, size, p, mirror, meter); return; }
+        final int maxWorkers = planned > 1 && segs == 1 ? 1 : n;
 
         if (!dir.isDirectory() && !dir.mkdirs()) throw new Exception("无法创建下载目录");
         if (planned != n) { clear(out); dir.mkdirs(); write(plan, (size + " " + n).getBytes("UTF-8")); }
@@ -265,24 +269,7 @@ final class Dl {
             }}, "StoreSeg" + i);
             ts.add(t);      // build the whole list first: abortActive() may read it from any segment thread
         }
-        for (Thread t : ts) t.start();
-        boolean alive = true;
-        while (alive) {
-            alive = false;
-            for (Thread t : ts) { t.join(1000); if (t.isAlive()) { alive = true; break; } }
-            long h = have(out);
-            if (p != null) p.on(h, size, mirror);
-            if (meter != null && !meter.cancel) {
-                meter.sample(h);
-                if (meter.slow()) {
-                    synchronized (activeConns) { meter.cancel = true; }
-                    abortActive(activeConns, ts);
-                } else if (meter.stalled()) {
-                    synchronized (activeConns) { meter.cancel = true; meter.stallCancel = true; }
-                    abortActive(activeConns, ts);
-                }
-            }
-        }
+        awaitSegments(ts, maxWorkers, out, size, p, mirror, meter, activeConns);
         // 服务器 / 代理忽略 Range 直接回 200：分段连接拿到的都是从 0 开始的整包，拼起来一定是坏的。
         // 清掉分段，退成单连接（Range 断点续传）重新下，并换一个新的速度表：旧表里的热身样本会把单连接误判成“太慢”。
         if (fallback200[0]) {
@@ -324,6 +311,72 @@ final class Dl {
         if (!first.renameTo(out)) throw new Exception("无法保存下载的文件");
         File[] rest = dir.listFiles(); if (rest != null) for (File f : rest) f.delete();
         dir.delete();
+    }
+
+    /**
+     * Wait for the segment workers. maxWorkers == 1 starts one connection at a time (forceSingle resume);
+     * otherwise the whole fan-out runs concurrently as before. Always joins started workers, even after cancellation.
+     */
+    private static void awaitSegments(List<Thread> ts, int maxWorkers, File out, long size, Progress p,
+                                      boolean mirror, Meter meter, HttpURLConnection[] activeConns) {
+        boolean[] interrupted = new boolean[1];
+        if (maxWorkers <= 1) {
+            for (Thread t : ts) {
+                t.start();
+                boolean cancelled = false;
+                do {
+                    joinTick(t, interrupted);
+                    if (monitorSegments(out, size, p, mirror, meter, activeConns, ts)) { cancelled = true; break; }
+                } while (t.isAlive());
+                // Never leave a segment thread writing into .seg/ after we return: on cancellation
+                // abortActive() interrupts it, but the write/close still has to finish first.
+                joinFinished(t, interrupted);
+                if (cancelled || (meter != null && meter.cancel)) break;
+            }
+            if (interrupted[0]) Thread.currentThread().interrupt();
+            return;
+        }
+        for (Thread t : ts) t.start();
+        boolean alive = true;
+        while (alive) {
+            alive = false;
+            for (Thread t : ts) { joinTick(t, interrupted); if (t.isAlive()) { alive = true; break; } }
+            if (monitorSegments(out, size, p, mirror, meter, activeConns, ts)) break;
+        }
+        // The parallel branch may break out on slow/stall cancellation: all started workers
+        // must be fully stopped before the caller may clear/rename the .seg files.
+        for (Thread t : ts) joinFinished(t, interrupted);
+        if (interrupted[0]) Thread.currentThread().interrupt();
+    }
+
+    /** One bounded join tick; an interrupt must not abandon a worker that is still writing. */
+    private static void joinTick(Thread t, boolean[] interrupted) {
+        try { t.join(1000); } catch (InterruptedException e) { interrupted[0] = true; Thread.interrupted(); }
+    }
+
+    /** Join a started worker even if the caller was interrupted; restore the flag in awaitSegments. */
+    private static void joinFinished(Thread t, boolean[] interrupted) {
+        while (t.isAlive()) joinTick(t, interrupted);
+    }
+
+    /** Sample speed/progress; true when this source has been cancelled (slow switch or 60 s stall). */
+    private static boolean monitorSegments(File out, long size, Progress p, boolean mirror, Meter meter,
+                                           HttpURLConnection[] activeConns, List<Thread> ts) {
+        long h = have(out);
+        if (p != null) p.on(h, size, mirror);
+        if (meter == null || meter.cancel) return meter != null && meter.cancel;
+        meter.sample(h);
+        if (meter.slow()) {
+            synchronized (activeConns) { meter.cancel = true; }
+            abortActive(activeConns, ts);
+            return true;
+        }
+        if (meter.stalled()) {
+            synchronized (activeConns) { meter.cancel = true; meter.stallCancel = true; }
+            abortActive(activeConns, ts);
+            return true;
+        }
+        return false;
     }
 
     private static void abortActive(HttpURLConnection[] activeConns, List<Thread> ts) {

@@ -6,13 +6,41 @@
 set -eu
 
 TOP=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+TOP_REAL=$(CDPATH= cd -- "$TOP" && pwd -P)
 OUT=${1:-$TOP/build/kobo-bin}
+case "$OUT" in /*) ;; *) OUT=$PWD/$OUT ;; esac
 ZIG=${ZIG:-$(command -v zig 2>/dev/null || true)}
 FBINK_DIR=${FBINK_DIR:-$TOP/third_party/fbink}
 
 [ -n "$ZIG" ] && [ -x "$ZIG" ] || { echo "build-kobo-bin: set ZIG=/path/to/zig (0.13.x)" >&2; exit 2; }
 [ -f "$FBINK_DIR/fbink.c" ] || { echo "build-kobo-bin: FBInk sources not found at $FBINK_DIR (set FBINK_DIR)" >&2; exit 2; }
 
+# Always re-stage into a clean tree on request, and never trust an output left by a
+# failed/older compile: every target is removed before it is rebuilt below.
+if [ "${CLEAN_OUT:-0}" = 1 ]; then
+    case "$OUT" in
+        *"/../"*|*/..|..|../*) echo "build-kobo-bin: refusing CLEAN_OUT=1 with '..' in path: $OUT" >&2; exit 2 ;;
+    esac
+    case "$OUT" in
+        "$TOP"/build/*) ;;
+        *) echo "build-kobo-bin: refusing CLEAN_OUT=1 outside $TOP/build: $OUT" >&2; exit 2 ;;
+    esac
+    # Resolve symlinked parents before deleting so CLEAN_OUT can never escape build/.
+    if [ -d "$OUT" ]; then
+        OUT=$(CDPATH= cd -- "$OUT" && pwd -P) || { echo "build-kobo-bin: cannot resolve $OUT" >&2; exit 2; }
+    elif [ -d "$(dirname "$OUT")" ]; then
+        OUT="$(CDPATH= cd -- "$(dirname "$OUT")" && pwd -P)/$(basename "$OUT")" || {
+            echo "build-kobo-bin: cannot resolve $OUT" >&2; exit 2
+        }
+    fi
+    BUILD_REAL=$TOP_REAL/build
+    [ -d "$BUILD_REAL" ] && BUILD_REAL=$(CDPATH= cd -- "$BUILD_REAL" && pwd -P)
+    case "$OUT" in
+        "$BUILD_REAL"/*) ;;
+        *) echo "build-kobo-bin: refusing CLEAN_OUT=1 outside $TOP/build: $OUT" >&2; exit 2 ;;
+    esac
+    rm -rf "$OUT"
+fi
 mkdir -p "$OUT"
 CACHE=${ZIG_CACHE_DIR:-$TOP/build/zig-cache}
 mkdir -p "$CACHE"
@@ -20,10 +48,26 @@ export ZIG_GLOBAL_CACHE_DIR="$CACHE"
 export ZIG_LOCAL_CACHE_DIR="$CACHE"
 
 TARGET="-target arm-linux-musleabihf -mcpu=cortex_a9 -mfpu=neon -static -O2"
-CC="$ZIG cc $TARGET"
+cc_arm() { "$ZIG" cc -target arm-linux-musleabihf -mcpu=cortex_a9 -mfpu=neon -static -O2 -Wall "$@"; }
+
+# veradroid-epd's fast blit/convert paths are `#ifdef __ARM_NEON`; never let a toolchain
+# change silently produce a NEON-less binary for the Libra 2.
+if ! printf '#ifndef __ARM_NEON\n#error NEON missing\n#endif\n' | cc_arm -x c -E - >/dev/null 2>&1; then
+    echo "build-kobo-bin: ARM NEON is not enabled for the Cortex-A9 target" >&2
+    exit 2
+fi
+
+if [ -z "${BIONIC_LIBC:-}" ] || [ ! -f "${BIONIC_LIBC:-}" ]; then
+    if [ "${REQUIRE_SO:-0}" = 1 ]; then
+        echo "build-kobo-bin: REQUIRE_SO=1 but BIONIC_LIBC is unset or missing (set BIONIC_LIBC=/path/to/libc.so)" >&2
+        exit 2
+    fi
+    echo "build-kobo-bin: WARN BIONIC_LIBC unset/missing; skipping libkobo_madvise.so, audio.primary.kindle.so and hwcomposer.kindle.so" >&2
+fi
 
 echo "[1/5] veradroid-epd (FBINK_FOR_KOBO + NEON)"
-$CC -pthread \
+rm -f "$OUT/veradroid-epd"
+cc_arm -pthread \
     -DFBINK_FOR_KOBO -DFBINK_MINIMAL -DFBINK_WITH_IMAGE -DFBINK_WITH_DRAW \
     -I"$TOP/display" -I"$FBINK_DIR" -I"$FBINK_DIR/i2c-tools/include" \
     "$TOP/display/legacy/epd.c" \
@@ -33,10 +77,11 @@ $CC -pthread \
     -lm -o "$OUT/veradroid-epd"
 
 echo "[2/5] veradroid-input & vdbtkeys"
-$CC "$TOP/input/legacy/vinput.c" -lm -o "$OUT/veradroid-input"
-$CC "$TOP/bluetooth/vdbtkeys.c" -o "$OUT/vdbtkeys"
+rm -f "$OUT/veradroid-input"; cc_arm "$TOP/input/legacy/vinput.c" -lm -o "$OUT/veradroid-input"
+rm -f "$OUT/vdbtkeys"; cc_arm "$TOP/bluetooth/vdbtkeys.c" -o "$OUT/vdbtkeys"
 
 echo "[2b/5] vdsign (Ed25519 release signature verifier)"
+rm -f "$OUT/vdsign"
 "$ZIG" build-exe "$TOP/tools/kobo/vdsign.zig" \
     -target arm-linux-musleabihf -mcpu=cortex_a9 -OReleaseSmall -fstrip \
     -femit-bin="$OUT/vdsign"
@@ -44,17 +89,18 @@ rm -f "$OUT/vdsign.o"
 
 echo "[3/5] pivot_init, vdlmk, vdloopdio, vdmkswap, vdsqueeze, vdnocap, vdwdhold, vdwifiscan"
 for p in pivot_init vdlmk vdloopdio vdmkswap vdsqueeze; do
-    $CC "$TOP/tools/src/$p.c" -o "$OUT/$p"
+    rm -f "$OUT/$p"; cc_arm "$TOP/tools/src/$p.c" -o "$OUT/$p"
 done
-$CC "$TOP/tools/vdnocap/vdnocap.c" -o "$OUT/vdnocap"
-$CC "$TOP/tools/kobo/vdwdhold.c" -o "$OUT/vdwdhold"
-$CC "$TOP/tools/kobo/wifi-scan.c" -o "$OUT/vdwifiscan"
+rm -f "$OUT/vdnocap"; cc_arm "$TOP/tools/vdnocap/vdnocap.c" -o "$OUT/vdnocap"
+rm -f "$OUT/vdwdhold"; cc_arm "$TOP/tools/kobo/vdwdhold.c" -o "$OUT/vdwdhold"
+rm -f "$OUT/vdwifiscan"; cc_arm "$TOP/tools/kobo/wifi-scan.c" -o "$OUT/vdwifiscan"
 
 if [ -n "${BIONIC_LIBC:-}" ] && [ -f "$BIONIC_LIBC" ]; then
     echo "[3b/5] libkobo_madvise.so (Bionic LD_PRELOAD shim)"
     BIONIC_LIBDL=${BIONIC_LIBDL:-$(dirname "$BIONIC_LIBC")/libdl.so}
     EXTRA_DL=
     [ -f "$BIONIC_LIBDL" ] && EXTRA_DL=$BIONIC_LIBDL
+    rm -f "$OUT/libkobo_madvise.so"
     "$ZIG" cc -target arm-linux-gnueabi -mcpu=cortex_a9 -mfloat-abi=softfp -mfpu=neon -O2 \
         -shared -fPIC -nostdlib -fno-stack-protector -fno-unwind-tables \
         -fno-asynchronous-unwind-tables -Wl,-soname,libkobo_madvise.so \
@@ -62,6 +108,7 @@ if [ -n "${BIONIC_LIBC:-}" ] && [ -f "$BIONIC_LIBC" ]; then
         -o "$OUT/libkobo_madvise.so"
     if [ -n "${AOSP_HDR:-}" ] && [ -f "$AOSP_HDR/hardware/audio.h" ]; then
         echo "[3c/5] audio.primary.kindle.so (Android 7.1 BlueALSA A2DP HAL)"
+        rm -f "$OUT/audio.primary.kindle.so"
         "$ZIG" cc -target arm-linux-gnueabi -mcpu=cortex_a9 -mfloat-abi=softfp -mfpu=neon -O2 \
             -fPIC -fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables \
             -I"$AOSP_HDR" -Wno-gnu-designator \
@@ -80,6 +127,7 @@ if [ -n "${BIONIC_LIBC:-}" ] && [ -f "$BIONIC_LIBC" ]; then
        [ -n "$HWC_HDR" ] && [ -f "$HWC_HDR/hardware/hwcomposer.h" ] && \
        [ -f "$BIONIC_LIBLOG" ]; then
         echo "[3d/5] hwcomposer.kindle.so (NEON RGB565 + premult blend)"
+        rm -f "$OUT/hwcomposer.kindle.so"
         "$ZIG" cc -target arm-linux-gnueabi -mcpu=cortex_a9 -mfloat-abi=softfp -mfpu=neon -O2 \
             -D__VD_BIONIC_ZIG__ -fPIC -fno-builtin -fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables \
             -I"$AOSP_HDR" -I"$HWC_HDR" \
@@ -96,6 +144,7 @@ if [ -n "${E2FSPROGS_TAR:-}" ] && [ -f "$E2FSPROGS_TAR" ]; then
     echo "[4/5] static mke2fs, e2fsck & resize2fs (e2fsprogs)"
     EW=$TOP/build/e2fs-kobo
     if [ ! -x "$OUT/mke2fs" ] || [ ! -x "$OUT/e2fsck" ] || [ ! -x "$OUT/resize2fs" ]; then
+        rm -f "$OUT/mke2fs" "$OUT/e2fsck" "$OUT/resize2fs"
         rm -rf "$EW" && mkdir -p "$EW"
         tar -xJf "$E2FSPROGS_TAR" -C "$EW"
         ED=$(find "$EW" -mindepth 1 -maxdepth 1 -type d | head -n 1)

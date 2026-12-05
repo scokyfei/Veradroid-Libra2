@@ -2110,14 +2110,24 @@ static int key_is_down(const unsigned long *bits, unsigned int code)
 static void keydev_resync_pk(void)
 {
     unsigned long bits[KEY_MAX / KEY_WORD_BITS + 1];
-    memset(pk_down, 0, sizeof(pk_down));
+    /* Compute the held page keys across every healthy device first. Never memset(pk_down):
+       a key still held on another device must keep its deadline / long-press timer. */
+    int new_down[sizeof(pk_down) / sizeof(pk_down[0])] = {0};
     for (int k = 0; k < n_keydevs; k++) {
         struct keydev_slot *kd = &keydevs[k];
         if (kd->fd < 0 || kd->dropping) continue;
         memset(bits, 0, sizeof(bits));
         if (ioctl(kd->fd, EVIOCGKEY(sizeof(bits)), bits) < 0) continue;
         for (unsigned int i = 0; i < sizeof(pk_down) / sizeof(pk_down[0]); i++)
-            pk_down[i].down |= key_is_down(bits, page_key_codes[i]);
+            if (key_is_down(bits, page_key_codes[i])) new_down[i] = 1;
+    }
+    for (unsigned int i = 0; i < sizeof(pk_down) / sizeof(pk_down[0]); i++) {
+        if (!new_down[i]) {
+            memset(&pk_down[i], 0, sizeof(pk_down[i]));
+        } else if (!pk_down[i].down) {
+            pk_down[i].down = 1;
+        }
+        /* new_down[i] && pk_down[i].down: preserve .deadline/.long_action/.is_next/.out_key. */
     }
 }
 

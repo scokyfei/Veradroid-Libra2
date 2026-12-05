@@ -88,6 +88,131 @@ grep -q "bytes=102400-" "$W/requests.log" || fail "segment 0 did not resume at 1
 # 单连接（VD_SEGS=1）
 VD_SEGS=1 vd_fetch "$U" "$W/o3" "$SZ" || fail "single fetch"; [ "$(sum "$W/o3")" = "$want" ] || fail "single fetch content"
 
+# ---- 4b. Dl.java forceSingle: keep the existing .seg progress and resume sequentially ----
+JAVAC=${JAVAC:-}
+if [ -z "$JAVAC" ] || ! "$JAVAC" -version >/dev/null 2>&1; then
+    JAVAC=$PWD/build/tools/jdk17/Contents/Home/bin/javac
+fi
+JAVA=${JAVA:-}
+if [ -z "$JAVA" ] || ! "$JAVA" -version >/dev/null 2>&1; then
+    JAVA=$PWD/build/tools/jdk17/Contents/Home/bin/java
+fi
+if [ -x "$JAVAC" ] && [ -x "$JAVA" ]; then
+    J=$W/jvm; rm -rf "$J"; mkdir -p "$J/src/android/os" "$J/src/android/util" "$J/src/org/json" "$J/src/com/veradroid/home" "$J/classes"
+    cat > "$J/src/android/os/SystemClock.java" <<'EOF'
+package android.os;
+public final class SystemClock { public static long elapsedRealtime() { return System.nanoTime() / 1000000L; } }
+EOF
+    cat > "$J/src/android/util/Log.java" <<'EOF'
+package android.util;
+public final class Log {
+    public static int i(String t, String m) { return 0; }
+    public static int e(String t, String m) { return 0; }
+    public static int e(String t, String m, Throwable x) { return 0; }
+}
+EOF
+    cat > "$J/src/org/json/JSONObject.java" <<'EOF'
+package org.json;
+public class JSONObject {
+    public JSONObject(String s) { }
+    public String optString(String k, String d) { return d; }
+}
+EOF
+    cat > "$J/src/com/veradroid/home/DlForceSingleT.java" <<'EOF'
+package com.veradroid.home;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.util.Collections;
+public class DlForceSingleT {
+    public static void main(String[] a) throws Exception {
+        File src = new File(a[0]); String url = a[1]; File out = new File(a[2]);
+        long size = src.length();
+        Dl.clear(out);
+        File dir = new File(out.getPath() + ".seg");
+        if (!dir.mkdirs()) throw new RuntimeException("mkdir");
+        Dl.write(new File(dir, "plan"), (size + " 4").getBytes("UTF-8"));
+        long len = (size + 3) / 4;
+        byte[] buf = new byte[100 * 1024];
+        FileInputStream in = new FileInputStream(src);
+        try {
+            for (int i = 0; i < 3; i++) {
+                in.getChannel().position((long) i * len);
+                int n = in.read(buf);
+                FileOutputStream fo = new FileOutputStream(new File(dir, String.valueOf(i)));
+                try { fo.write(buf, 0, n); } finally { fo.close(); }
+            }
+        } finally { in.close(); }
+        Dl.fetchOnce(Collections.singletonList(url), out, size, null, null, true);
+        if (out.length() != size) throw new RuntimeException("size " + out.length() + " != " + size);
+        if (dir.exists()) throw new RuntimeException("segments left");
+    }
+}
+EOF
+    cat > "$J/src/com/veradroid/home/DlJoinT.java" <<'EOF'
+package com.veradroid.home;
+import java.io.File;
+import java.lang.reflect.Method;
+import java.net.HttpURLConnection;
+import java.util.ArrayList;
+import java.util.List;
+public class DlJoinT {
+    public static void main(String[] a) throws Exception {
+        Dl.STALL_MS = 0;   // cancel on the first monitor tick
+        final boolean[] finished = {false};
+        Thread t = new Thread(new Runnable() {
+            public void run() {
+                long end = System.currentTimeMillis() + 2200;
+                while (System.currentTimeMillis() < end) {
+                    try { Thread.sleep(100); } catch (InterruptedException e) { Thread.interrupted(); }
+                }
+                finished[0] = true;
+            }
+        });
+        List<Thread> ts = new ArrayList<Thread>();
+        ts.add(t);
+        Method m = Dl.class.getDeclaredMethod("awaitSegments", List.class, int.class, File.class,
+            long.class, Dl.Progress.class, boolean.class, Dl.Meter.class, HttpURLConnection[].class);
+        m.setAccessible(true);
+        long t0 = System.currentTimeMillis();
+        m.invoke(null, ts, 1, new File(a[0]), 0L, null, false, new Dl.Meter(false), new HttpURLConnection[1]);
+        long ms = System.currentTimeMillis() - t0;
+        if (!finished[0]) throw new RuntimeException("awaitSegments returned with a segment thread still alive");
+        if (ms < 1500) throw new RuntimeException("awaitSegments returned too early: " + ms + " ms");
+    }
+}
+EOF
+    if "$JAVAC" -encoding UTF-8 -nowarn -d "$J/classes" \
+            "$J/src/android/os/SystemClock.java" "$J/src/android/util/Log.java" \
+            "$J/src/org/json/JSONObject.java" \
+            android/packages/VeraHome/src/com/veradroid/home/Dl.java \
+            "$J/src/com/veradroid/home/DlForceSingleT.java" \
+            "$J/src/com/veradroid/home/DlJoinT.java" >"$J/javac.log" 2>&1; then
+        : > "$W/requests.log"
+        "$JAVA" -cp "$J/classes" com.veradroid.home.DlForceSingleT \
+            "$W/root/bundles/big.tar.gz" "$H/main/bundles/big.tar.gz" "$W/o-force" || fail "forceSingle JVM fetch failed"
+        [ "$(sum "$W/o-force")" = "$want" ] || fail "forceSingle content differs"
+        [ ! -d "$W/o-force.seg" ] || fail "forceSingle left segments behind"
+        seg=$(( (SZ + 3) / 4 ))
+        for k in 0 1 2 3; do
+            off=$((k * seg))
+            [ "$k" -lt 3 ] && off=$((off + 102400))
+            grep -q "bytes=$off-" "$W/requests.log" ||
+                fail "forceSingle did not resume segment $k at $off (progress was discarded)"
+        done
+        # A forceSingle resume must not open a fourth parallel connection path: the request log
+        # above proves each piece started from its existing 100 KB tail.
+        echo "dl-block-test: Dl.java forceSingle kept .seg progress"
+        "$JAVA" -cp "$J/classes" com.veradroid.home.DlJoinT "$W/o-join" ||
+            fail "Dl.awaitSegments returned while a cancelled segment thread was still writing"
+        echo "dl-block-test: Dl.java awaitSegments joins cancelled workers"
+    else
+        echo "dl-block-test: Dl.java JVM test SKIP (compile failed; see $J/javac.log)"
+    fi
+else
+    echo "dl-block-test: Dl.java JVM test SKIP (no host javac/java)"
+fi
+
 # ---- 5. 镜像文件不对 -> 只从主站重下 ----
 VD_MIRRORS="$H/m-bad "; rm -f "$TMP/dl.pick"
 vd_fetch "$U" "$W/o4" "$SZ" || fail "fetch from the bad mirror"

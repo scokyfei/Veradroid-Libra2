@@ -520,7 +520,18 @@ static void try_add(const char *ev) {
         dv->grabbed = 1;
     }
     lg("add %s name=\"%s\" bus=%s %s", path, name, bus, dv->kbd ? "keyboard" : "page-turner");
-    if (dv->kbd && make_clone(dv) < 0) lg("keyboard clone failed: %s", strerror(errno));
+    if (dv->kbd && make_clone(dv) < 0) {
+        int clone_errno = errno;
+        /* Do not leave the physical keyboard grabbed with no clone to forward its keys to:
+           release EVIOCGRAB before closing the evdev fd and retry from scratch on a later scan. */
+        if (dv->grabbed) {
+            ioctl(fd, EVIOCGRAB, 0);
+            dv->grabbed = 0;
+        }
+        lg("keyboard clone failed: %s; released grab", strerror(clone_errno));
+        dev_close(dv, "keyboard clone failed");
+        return;
+    }
     write_state();
 }
 
