@@ -235,6 +235,44 @@ proc_limit_apply() {
     t "am: background process limit $PROC_LIMIT (${r:-no reply})"
 }
 
+# 保护桌面（com.veradroid.home，最多 -700）和前台运行中的微信读书主进程（com.tencent.weread.eink，-500）：
+# 降低 512 MB 机型 LMK 误杀风险。只往上调，绝不下调（Kobo 可能已经把桌面设成 -800）。
+# 微信读书必须严格核对 /proc/<pid>/cmdline 的 argv[0]：:seg（阅读核心）和主进程同名不同后缀，
+# 误匹配会让后台 :seg 也拿到 -500，破坏 WeRead 的 ANR/回收策略；后台主进程则交给 Android AMS 与 bgnice.sh。
+weread_fg_protect() {
+    for _wfp_id in $(pidof com.veradroid.home 2>/dev/null); do
+        case "$_wfp_id" in ''|*[!0-9]*) continue ;; esac
+        [ -r "/proc/$_wfp_id/cmdline" ] && [ -w "/proc/$_wfp_id/oom_score_adj" ] || continue
+        _wfp_cm=
+        # /proc/<pid>/cmdline is NUL-terminated with no trailing newline: BusyBox read returns 1
+        # at EOF even though it filled the variable. Same pattern as bgnice.sh.
+        { read -r _wfp_cm < "/proc/$_wfp_id/cmdline"; } 2>/dev/null || true
+        [ -n "$_wfp_cm" ] && [ "${_wfp_cm%% *}" = com.veradroid.home ] || continue
+        _wfp_cur=
+        { read -r _wfp_cur < "/proc/$_wfp_id/oom_score_adj"; } 2>/dev/null || continue
+        case "$_wfp_cur" in ''|*[!0-9-]*) continue ;; esac
+        [ "$_wfp_cur" -gt -700 ] 2>/dev/null || continue
+        echo -700 > "/proc/$_wfp_id/oom_score_adj" 2>/dev/null || true
+    done
+    _wfp_pids=$(pidof com.tencent.weread.eink 2>/dev/null)
+    [ -n "$_wfp_pids" ] || return 0
+    for _wfp_id in $_wfp_pids; do
+        case "$_wfp_id" in ''|*[!0-9]*) continue ;; esac
+        [ -r "/proc/$_wfp_id/cmdline" ] && [ -w "/proc/$_wfp_id/oom_score_adj" ] || continue
+        _wfp_cm=
+        # Same NUL-terminated cmdline EOF rule as above: never skip a valid process just because read() returns 1.
+        { read -r _wfp_cm < "/proc/$_wfp_id/cmdline"; } 2>/dev/null || true
+        [ -n "$_wfp_cm" ] && [ "$_wfp_cm" = com.tencent.weread.eink ] || continue   # never :seg / any :suffix
+        _wfp_cur=
+        { read -r _wfp_cur < "/proc/$_wfp_id/oom_score_adj"; } 2>/dev/null || continue
+        case "$_wfp_cur" in ''|*[!0-9-]*) continue ;; esac
+        if [ "$_wfp_cur" -gt -500 ] 2>/dev/null && [ "$_wfp_cur" -le 100 ] 2>/dev/null; then
+            echo -500 > "/proc/$_wfp_id/oom_score_adj" 2>/dev/null || true
+        fi
+    done
+    return 0
+}
+
 # Drop duplicate vfat backing page cache for veradroid-sys.img on 4.1 kernel.
 # Runs inline inside watchdog() on every awake 30s tick. The interval tightens to
 # CACHE_DEDUP_PRESSURE_S under low MemFree, and drops defer during an active page

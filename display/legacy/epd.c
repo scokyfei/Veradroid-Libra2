@@ -2145,7 +2145,16 @@ static int show_page_rows(struct shared_frame frame, int mode, int force_full, i
     long long t = now_ms();
     g_scroll = mode == M_AUTO && scroll_active(t);
     int newflip = flip_gap_ms <= 0 || t - last_big_ms >= flip_gap_ms;
-    int burst = !g_scroll && burst_du_ms > 0 && mode == M_AUTO && big && t - last_big_ms < flip_gap_ms;
+    /* 2-frame reader turns (body + footer) are common: keep the first two large frames on 16-gray REAGL instead of
+       degrading straight to a 1-bit DU burst; only 3+ continuous large frames count as a burst. */
+    static int big_streak = 0;
+    if (big && mode == M_AUTO && !g_scroll) {
+        if (t - last_big_ms < flip_gap_ms) big_streak++;
+        else big_streak = 0;
+    } else if (mode == M_FULL || g_scroll) {
+        big_streak = 0;
+    }
+    int burst = !g_scroll && burst_du_ms > 0 && mode == M_AUTO && big && t - last_big_ms < flip_gap_ms && big_streak >= 2;
     /* A large frame primes the next one even if it is deferred or cannot count as a page flip. */
     if (mode != M_FULL && big) last_big_ms = t;
     /* touch scroll: one update in flight - while any refresh still runs, the frame waits for it (the newest one goes out
@@ -3191,7 +3200,11 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                     fprintf(stderr, "epd: rotate %d -> %d\n", g_rot, r);
                     g_rot = r;
                     pend_y0 = -1;
-                    if (r == 180 && VW < W) memset(cur_y8, 0xff, (size_t)W * H);
+                    /* The full buffer is refreshed: columns >= VW (landscape) and any old picture must not survive
+                       the rotation, otherwise the next frame's diff sees stale data on the far side. */
+                    if (cur_y8) memset(cur_y8, 0xff, (size_t)W * H);
+                    qp_valid = 0; qp_n = 0; qp_lowq = 0;
+                    scroll_dirty = 0; scroll_raw_y8 = 0;
                     full = 1;
                 }
             }

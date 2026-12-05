@@ -89,6 +89,14 @@ watch_ctl() {
         sleep 4
         [ -e "$X/ctl/$target" ] || exit 0
         [ -z "$ino" ] || [ "$(stat -c '%i' "$X/ctl/$target" 2>/dev/null)" = "$ino" ] || exit 0
+        # VeraHome 收到手势后先写 $X/home/act.ack 再删请求（HostService.writeActAck）。删除失败时请求文件还在，
+        # 但 ack 的名字对得上、而且不比请求旧，就说明 Android 已经处理过了，不要误报“没有响应”。
+        if [ -f "$X/home/act.ack" ] && [ ! -L "$X/home/act.ack" ]; then
+            _ack=$(head -n 1 "$X/home/act.ack" 2>/dev/null)
+            if [ "$_ack" = "$target" ] && [ ! "$X/ctl/$target" -nt "$X/home/act.ack" ]; then
+                exit 0
+            fi
+        fi
         echo "[$(date +%T)] no response: $target" >> "$AL"
         badge 3000 "$POS" stuck "NO RESPONSE|没有响应|长按左下角返回 Kobo"
     ) </dev/null >/dev/null 2>&1 &

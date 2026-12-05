@@ -393,6 +393,8 @@ watchdog() {
             # Pressure-aware dedup self-paces: CACHE_DEDUP_S awake, CACHE_DEDUP_PRESSURE_S
             # under low MemFree, and defers while a page turn is in flight.
             type dedup_tick >/dev/null 2>&1 && dedup_tick
+            # 桌面 -700、前台微信读书主进程 -500：每个清醒 tick 都看一眼（只上调，绝不下调）
+            [ -f "$W/booted" ] && [ ! -f "$W/sleeping" ] && type weread_fg_protect >/dev/null 2>&1 && weread_fg_protect
             if [ -f "$W/booted" ] && type bgnice_tick >/dev/null 2>&1; then
                 cur_bg_fg=
                 [ -r "$X/fg" ] && read -r cur_bg_fg < "$X/fg" 2>/dev/null || true

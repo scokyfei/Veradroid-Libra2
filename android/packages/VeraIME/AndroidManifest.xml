@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.veradroid.ime"
-    android:versionCode="70"
-    android:versionName="0.25.10">
+    android:versionCode="73"
+    android:versionName="0.26.1">
     <uses-sdk android:minSdkVersion="25" android:targetSdkVersion="25" />
     <application
         android:label="Vera 输入法"

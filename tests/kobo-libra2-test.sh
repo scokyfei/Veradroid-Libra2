@@ -702,7 +702,7 @@ fi
 if [ -f "$AS_CONF" ] && [ -f "$AS" ] \
     && ! awk '/^[ \t]*(#|$)/ {next} {print $1}' "$AS_CONF" | grep -qx 'com.tencent.weread.eink' \
     && [ "$(awk '/^[ \t]*(#|$)/ {next} {print $1}' "$AS_CONF" | sort -u | wc -l | tr -d ' ')" = 12 ] \
-    && [ "$(awk '/^[ \t]*(#|$)/ {next} {print $3}' "$AS_CONF" | grep -v '^@default=' | grep -c .)" -ge 290 ] \
+    && [ "$(awk '/^[ \t]*(#|$)/ {next} {print $3}' "$AS_CONF" | grep -v '^@default=' | grep -c .)" -ge 287 ] \
     && ! grep -q 'appslim_bloat_plugins' "$AS" \
     && ! grep -q 'chmod 000' "$AS" \
     && grep -q '^APPSLIM_GET=87' "$AS" \
@@ -868,8 +868,8 @@ b3_need "$J/ReaderTurn.java" 'prevStartNear' 'ReaderTurn.prevStartNear lost'
 b3_need "$J/ReaderTurn.java" 'markerLimit' 'ReaderTurn.markerLimit lost'
 
 # -- 3B VeraIME
-b3_need "$TOP/android/packages/VeraIME/AndroidManifest.xml" 'versionCode="70"' 'VeraIME versionCode != 70'
-b3_need "$TOP/android/packages/VeraIME/AndroidManifest.xml" 'versionName="0\.25\.10"' 'VeraIME versionName != 0.25.10'
+b3_need "$TOP/android/packages/VeraIME/AndroidManifest.xml" 'versionCode="73"' 'VeraIME versionCode != 73'
+b3_need "$TOP/android/packages/VeraIME/AndroidManifest.xml" 'versionName="0\.26\.1"' 'VeraIME versionName != 0.26.1'
 I=$TOP/android/packages/VeraIME/src/com/veradroid/ime
 b3_need "$I/VeraImeService.java" 'onTrimMemory' 'VeraImeService.onTrimMemory lost'
 b3_need "$I/VeraImeService.java" 'pinyin\.tsv' 'VeraIME pinyin.tsv fallback lost'
@@ -2239,6 +2239,167 @@ if check_uninstall_expired_confirm; then
 else
     fail "uninstall.sh expired confirmation token handling failed"
 fi
+
+# 16b. Batch 4A + 4B upstream-port regressions (Kobo Libra 2).
+b4_need() { grep -qE "$2" "$1" || fail "Batch 4: $3 (missing in ${1#$TOP/})"; }
+b4_fixed() { grep -qF -- "$2" "$1" || fail "Batch 4: $3 (missing in ${1#$TOP/})"; }
+AB=$TOP/host/kobo/boot/lib/afterboot.sh
+CT=$TOP/host/kobo/boot/lib/container.sh
+AC=$TOP/host/kobo/boot/action.sh
+MM=$TOP/host/kobo/boot/lib/memory.sh
+WG=$TOP/host/kobo/boot/lib/watchdog.sh
+HS=$J/HostService.java
+HR=$J/HostReq.java
+DL=$J/Dl.java
+BT=$TOP/bluetooth/vdbtkeys.c
+AS_CONF4=$TOP/host/kobo/boot/appslim.conf
+
+# -- 4A-1 show_ime_with_hard_keyboard=1 on every boot + keep a user-chosen default IME
+b4_fixed "$AB" 'name="show_ime_with_hard_keyboard" value="1"' 'show_ime secure-setting check lost'
+b4_fixed "$AB" "settings put secure show_ime_with_hard_keyboard 1" 'show_ime is not written'
+b4_fixed "$AB" 'kept default $cur_def' 'VeraIME block no longer preserves a user default IME'
+b4_fixed "$AB" 'settings get secure enabled_input_methods' 'VeraIME enabled-input-methods merge lost'
+
+# -- 4A-2 act.ack + fresh act.panel (home/ separate from ctl/)
+b4_fixed "$CT" 'mkdir -p "$X/home"' 'container does not create kfb/home'
+b4_fixed "$CT" 'chmod 1777 "$X" "$X/ctl" "$X/home"' 'kfb/home is not world-writable/sticky'
+b4_fixed "$HS" 'new File(HostLink.KFB + "home/act.ack")' 'HostService does not write home/act.ack'
+b4_fixed "$HS" 'writeActAck(name);' 'handle() does not ack act.*'
+b4_fixed "$HS" 'isRootRegularFile(lf)' 'act.lock startup scan misses owner/type check'
+b4_fixed "$HS" 'isRootRegularFile(pf)' 'act.panel startup scan misses owner/type check'
+b4_fixed "$HS" 'age >= -3000L && age < 3000L' 'act.panel freshness window lost'
+b4_fixed "$HS" 'panelReq && !LockScreen.showing()' 'startup act.panel no longer opens the panel'
+if grep -qE 'CTL *\+ *"act\.ack"' "$HS"; then
+    fail "Batch 4: act.ack must live in kfb/home, never kfb/ctl (CtlWatch loop)"
+fi
+b4_fixed "$AC" '"$X/home/act.ack"' 'watch_ctl does not check home/act.ack'
+b4_fixed "$AC" 'head -n 1 "$X/home/act.ack"' 'watch_ctl does not match the ack action name'
+b4_fixed "$AC" '长按左下角返回 Kobo' 'watch_ctl lost the Kobo no-response badge text'
+b4_need "$AC" 'sleep 4' 'watch_ctl no longer keeps the 4 s Kobo wait'
+
+# -- 4A-3 appdata_owner_fix + HostReq mkdirs TOCTOU
+b4_fixed "$CT" 'appdata_owner_fix() {' 'container appdata_owner_fix missing'
+b4_fixed "$CT" 'for ad_p in com.veradroid.home com.veradroid.ime' 'appdata_owner_fix package list wrong'
+b4_fixed "$CT" 'find -P "$ad_d" ! -type l -exec chown' 'appdata_owner_fix follows symlinks'
+b4_fixed "$CT" 'chmod 0700 "$ad_d" "$ad_d/files" "$ad_d/files/hostreq"' 'appdata_owner_fix permissions lost'
+b4_fixed "$CT" 'appdata_owner_fix      #' 'container_start does not call appdata_owner_fix'
+b4_fixed "$AB" 'type appdata_owner_fix >/dev/null 2>&1 && appdata_owner_fix' 'afterboot does not call appdata_owner_fix'
+b4_fixed "$HR" '!dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory()' 'HostReq mkdirs race window still open'
+
+# -- 4A-4 foreground WeRead -500 + VeraHome -700 floor; -800 and :seg untouched
+b4_fixed "$MM" 'weread_fg_protect() {' 'memory.sh weread_fg_protect missing'
+b4_fixed "$MM" '"$_wfp_cur" -gt -700' 'VeraHome floor no longer only raises the score'
+b4_fixed "$MM" 'echo -700 > "/proc/$_wfp_id/oom_score_adj"' 'VeraHome -700 write lost'
+b4_fixed "$MM" 'echo -500 > "/proc/$_wfp_id/oom_score_adj"' 'WeRead -500 write lost'
+b4_fixed "$MM" '[ "$_wfp_cm" = com.tencent.weread.eink ] || continue' 'WeRead cmdline is not checked exactly'
+b4_fixed "$MM" '"$_wfp_cur" -gt -500' 'WeRead floor can downgrade an existing protection'
+b4_fixed "$MM" '"$_wfp_cur" -le 100' 'background WeRead is wrongly promoted to -500'
+if grep -qF ':seg*' "$MM"; then
+    fail "Batch 4: weread_fg_protect must never match a :seg* suffix"
+fi
+b4_fixed "$WG" '[ -f "$W/booted" ] && [ ! -f "$W/sleeping" ] && type weread_fg_protect' 'watchdog never calls weread_fg_protect on an awake booted tick'
+check_b4_oom_protect() (
+    set -e
+    R=$T/b4-oom
+    rm -rf "$R"
+    mkdir -p "$R/proc/101" "$R/proc/201" "$R/proc/202" "$R/proc/203"
+    # Real /proc/<pid>/cmdline is NUL-terminated with NO trailing newline: BusyBox `read` fills the
+    # variable but returns 1 at EOF. Keep the fixtures byte-identical so `|| continue` would fail here.
+    printf '%s\0' 'com.veradroid.home' > "$R/proc/101/cmdline"; echo -800 > "$R/proc/101/oom_score_adj"
+    printf '%s\0' 'com.veradroid.home' > "$R/proc/203/cmdline"; echo 0 > "$R/proc/203/oom_score_adj"
+    printf '%s\0' 'com.tencent.weread.eink' > "$R/proc/201/cmdline"; echo 0 > "$R/proc/201/oom_score_adj"
+    printf '%s\0' 'com.tencent.weread.eink:seg' > "$R/proc/202/cmdline"; echo 0 > "$R/proc/202/oom_score_adj"
+    pidof() {
+        case "$1" in
+            com.veradroid.home) echo '101 203' ;;
+            com.tencent.weread.eink) echo '201 202' ;;
+            *) return 1 ;;
+        esac
+    }
+    sed -n '/^weread_fg_protect()/,/^}/p' "$MM" | sed "s#/proc/#$R/proc/#g" > "$R/fn.sh"
+    . "$R/fn.sh"
+    weread_fg_protect
+    [ "$(cat "$R/proc/101/oom_score_adj")" = -800 ] || exit 1   # never downgrade Kobo's -800
+    [ "$(cat "$R/proc/203/oom_score_adj")" = -700 ] || exit 1
+    [ "$(cat "$R/proc/201/oom_score_adj")" = -500 ] || exit 1
+    [ "$(cat "$R/proc/202/oom_score_adj")" = 0 ] || exit 1      # :seg untouched
+    echo 500 > "$R/proc/201/oom_score_adj"
+    weread_fg_protect
+    [ "$(cat "$R/proc/201/oom_score_adj")" = 500 ] || exit 1    # background WeRead untouched
+    exit 0
+)
+if check_b4_oom_protect; then
+    ok "weread_fg_protect: -800 kept, VeraHome -> -700, foreground WeRead -> -500, :seg and background WeRead untouched"
+else
+    fail "weread_fg_protect behavioural fixture: wrong oom_score_adj transition"
+fi
+
+# -- 4B-1 epd.c live ROT clear + big_streak >= 2, all Kobo logic intact
+b4_fixed "$EPD" 'if (cur_y8) memset(cur_y8, 0xff, (size_t)W * H);' 'ROT no longer clears cur_y8 on every live rotation'
+if grep -qF 'r == 180 && VW < W' "$EPD"; then
+    fail "Batch 4: ROT clear still limited to 180/VW<W"
+fi
+b4_fixed "$EPD" 'qp_valid = 0; qp_n = 0; qp_lowq = 0;' 'ROT does not reset the quality-pass state'
+b4_fixed "$EPD" 'scroll_dirty = 0; scroll_raw_y8 = 0;' 'ROT does not reset scroll state'
+b4_fixed "$EPD" 'static int big_streak = 0;' 'big_streak counter missing'
+b4_fixed "$EPD" 'big_streak++' 'big_streak never advances'
+b4_fixed "$EPD" 'big_streak >= 2' 'DU burst no longer requires 3+ large frames'
+b4_fixed "$EPD" 'kobo_wipe_y8' 'Kobo strip-wipe lost'
+b4_fixed "$EPD" 'g_has_eclipse' 'Kobo Eclipse waveform logic lost'
+b4_fixed "$EPD" 'prev_has_heavy' 'Kobo heavy-page flash logic lost'
+b4_fixed "$EPD" '#include <arm_neon.h>' 'Kobo NEON conversion lost'
+
+# -- 4B-2 VeraIME 0.26.1: surrogate backspace, per-app DPI/fontScale, one-tap 收起
+IME=$TOP/android/packages/VeraIME
+b4_fixed "$IME/AndroidManifest.xml" 'android:versionCode="73"' 'VeraIME versionCode != 73'
+b4_fixed "$IME/AndroidManifest.xml" 'android:versionName="0.26.1"' 'VeraIME versionName != 0.26.1'
+VIS=$IME/src/com/veradroid/ime/VeraImeService.java
+CB=$IME/src/com/veradroid/ime/CandidateBar.java
+b4_fixed "$VIS" 'Character.isSurrogatePair(before.charAt(0), before.charAt(1))' 'surrogate-pair safe backspace lost'
+b4_fixed "$VIS" 'lastDensityDpi = dm.densityDpi;' 'per-app density tracking lost'
+b4_fixed "$VIS" 'Float.compare(fontScale, lastFontScale) == 0' 'fontScale rebuild detection lost'
+b4_fixed "$VIS" 'bar.setOnHide(new Runnable()' 'candidate bar hide callback not wired'
+b4_fixed "$VIS" 'requestHideSelf(0)' '收起 does not hide the IME'
+b4_fixed "$VIS" 'pinyin.tsv' 'Kobo pinyin.tsv fallback lost'
+b4_fixed "$VIS" 'onTrimMemory' 'Kobo onTrimMemory lost'
+b4_fixed "$VIS" 'private void onShiftClick()' 'Kobo onShiftClick lost'
+b4_fixed "$CB" 'HIDE = -4' 'CandidateBar HIDE target missing'
+b4_fixed "$CB" 'private float hideW()' 'CandidateBar 收起 width missing'
+b4_fixed "$CB" 'private float hideRight(int w)' 'CandidateBar right-edge alignment missing'
+b4_fixed "$CB" '"收起"' 'CandidateBar 收起 label missing'
+
+# -- 4B-3 universal Bluetooth page-turner protocols
+for b4_t in EV_REL REL_WHEEL REL_HWHEEL EV_ABS ABS_MT_POSITION_X BTN_TOUCH emit_turn now_ms '#ifdef BTN_SOUTH' '--no-kindle-pt' '--map' '--swap' '--conf' '--action' '--state'; do
+    b4_fixed "$BT" "$b4_t" "vdbtkeys missing $b4_t"
+done
+b4_fixed "$BT" 'dv->abs_touch = 0;' 'vdbtkeys does not clear abs state on release/close'
+b4_fixed "$BT" 'dv->rel_x = dv->rel_y = 0;' 'vdbtkeys does not clear rel state on release/close'
+
+# -- 4B-4 Tomato Novel login / long-link fix (rules kept but commented out)
+for b4_c in com.a.d.DpProvider com.bytedance.common.wschannel.server.WsChannelService com.bytedance.common.wschannel.client.WsClientService; do
+    grep -qE "^# com\.dragon\.read \* $b4_c([[:space:]]|$)" "$AS_CONF4" || fail "Batch 4: $b4_c is not commented out"
+    if awk '/^[ \t]*(#|$)/ {next} {print $3}' "$AS_CONF4" | grep -qxF "$b4_c"; then
+        fail "Batch 4: $b4_c is still active"
+    fi
+done
+b4_fixed "$AS_CONF4" '# 保留：避免影响字节登录/会话初始化' 'Tomato DpProvider reason comment lost'
+b4_fixed "$AS_CONF4" '# 保留：避免影响字节登录/长连接会话' 'Tomato WsChannel reason comment lost'
+if awk '/^[ \t]*(#|$)/ {next} {print $1}' "$AS_CONF4" | grep -qx 'com.tencent.weread.eink'; then
+    fail "Batch 4: WeRead must never be added to appslim.conf"
+fi
+
+# -- 4B-5 Dl.java: capped adaptive segments, retry, 30 s read timeout, fallbacks kept
+b4_fixed "$DL" 'static final int MAX_SEGS = 4;' 'Dl MAX_SEGS is not capped at 4'
+if grep -qF 'MAX_SEGS = 8' "$DL"; then fail "Batch 4: Dl MAX_SEGS=8 breaks the 512 MB Kobo cap"; fi
+b4_fixed "$DL" 'static final int SEG_RETRIES = 2;' 'Dl per-segment retry count missing'
+b4_fixed "$DL" 'static final long SEG_MIN = 1L << 20;' 'Dl SEG_MIN is not 1 MB'
+b4_fixed "$DL" 'static int segCount(long size)' 'Dl segCount missing'
+b4_fixed "$DL" 'if (planned > MAX_SEGS) { clear(out); planned = 0; }' 'Dl can resume a >MAX_SEGS plan'
+b4_fixed "$DL" 'Math.min(segs, segCount(size))' 'Dl does not apply the adaptive segment count'
+b4_fixed "$DL" 'h.setReadTimeout(30000);' 'Dl range read timeout is not 30 s'
+b4_fixed "$DL" 'fallback200[0]' 'Dl HTTP 200 (no-Range) fallback lost'
+b4_fixed "$DL" 'ts.add(t);' 'Dl no longer completes the thread list before starting segments'
+b4_fixed "$DL" 'new Meter(usable(cands, slow).size() > 1)' 'Dl canSwitch from usable() lost'
 
 # 9. Development version bump (release scripts strip -.* -> 1.3.0).
 if [ "$(cat "$TOP/host/kobo/VERSION")" = "1.3.0-dev-kobo-libra2" ] &&

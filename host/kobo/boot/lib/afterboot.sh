@@ -274,6 +274,9 @@ RDME
     # /sdcard/VeraDroid（壁纸图库、自定义图标）也是 VeraHome 建的 0700 目录，同样要跟着换属主：rc089 矩阵 kt6-5192 上重装后
     # VeraHome 从 10006 变成 10001，这个目录还属于 10006，网页传壁纸报“空间不够：剩余 0 MB”、VeraDroid/icons 里的图标不生效。
     case "$hu" in ''|*[!0-9]*) ;; *) for hd in .vdhome VeraDroid; do [ -d $SYS/data/media/0/$hd ] && chown -R "$hu" $SYS/data/media/0/$hd 2>/dev/null; done ;; esac
+    # VeraHome / VeraIME 的数据目录可能还属于重装前的 uid（installd 会拒绝建目录，设置与请求文件写不进去）。
+    # container.sh 在容器启动前修一次；这里再修一次，覆盖启动期间 system_server 重建数据目录的情况。
+    type appdata_owner_fix >/dev/null 2>&1 && appdata_owner_fix
     # WeRead and other readers keep downloads under /sdcard/Android/data and
     # /sdcard/WeRead.  The parents are often 0770 root:root after a clean
     # install, so the app's DownloadService never finishes.
@@ -383,11 +386,29 @@ RDME
         fi
         rm -f $SYS/data/local/tmp/vdinst.apk
     done
-    # 输入法：VeraIME 装好后设为默认（它是数据应用，重装/升级后 secure setting 不会被自动改回来）
+    # 输入法：VeraIME 装好后确保在已启用列表中；仅当默认输入法为空或所属包已卸载时才设为默认，保留用户第三方输入法
     if [ -n "$AB_ONCE" ] && pkg_installed com.veradroid.ime; then
-        adb_sh 'settings put secure enabled_input_methods com.veradroid.ime/.VeraImeService' >/dev/null 2>&1
-        adb_sh 'settings put secure default_input_method com.veradroid.ime/.VeraImeService' >/dev/null 2>&1
-        t "after_boot: VeraIME enabled"
+        ime='com.veradroid.ime/.VeraImeService'
+        cur_en=$(adb_sh 'settings get secure enabled_input_methods' 2>/dev/null | tr -d "\r\n'\"\\\`\$")
+        case "$cur_en" in
+            ''|null) adb_sh "settings put secure enabled_input_methods '$ime'" >/dev/null 2>&1 ;;
+            *"$ime"*) ;;
+            *) adb_sh "settings put secure enabled_input_methods '${cur_en}:${ime}'" >/dev/null 2>&1 ;;
+        esac
+        cur_def=$(adb_sh 'settings get secure default_input_method' 2>/dev/null | tr -d '\r\n')
+        def_pkg=${cur_def%%/*}
+        if [ -z "$cur_def" ] || [ "$cur_def" = null ] || [ -z "$def_pkg" ] || ! pkg_installed "$def_pkg"; then
+            adb_sh "settings put secure default_input_method '$ime'" >/dev/null 2>&1
+            t "after_boot: VeraIME enabled (default)"
+        else
+            t "after_boot: VeraIME enabled (kept default $cur_def)"
+        fi
+    fi
+    # 软键盘随实体键盘一起弹出：虚拟键盘设备存在时 Android 默认 show_ime_with_hard_keyboard=0 不弹软键盘。
+    # 每次开机都检查（用户可能自己改回 0；不设 AB_ONCE，因为这不是只需要做一次的安装设置）。
+    if ! grep -q 'name="show_ime_with_hard_keyboard" value="1"' "$SYS/data/system/users/0/settings_secure.xml" 2>/dev/null; then
+        adb_sh 'settings put secure show_ime_with_hard_keyboard 1' >/dev/null 2>&1 &&
+            t "after_boot: show_ime_with_hard_keyboard=1"
     fi
     [ -n "$AB_ONCE" ] && [ -n "$ABV" ] && echo "$ABV" > $ABM
     ( sleep 90; home_aot ) </dev/null >>$LOG 2>&1 &

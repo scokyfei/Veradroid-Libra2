@@ -44,13 +44,41 @@ public class HostService extends Service {
         };
         CtlWatch.add(observer);
         handler.post(new Runnable() { @Override public void run() { handle("app"); } });
-        // 宿主在桌面起来之前就写好的提示（开机时 apps 文件夹里的 APK 装不上）
+        // 宿主在桌面起来之前就写好的提示 / 手势：开机时 apps 文件夹里的 APK 装不上、下划动作落在桌面启动之前。
+        // act.panel 只接受 3 秒内的请求，过时的删掉不执行（否则桌面进程重启那几秒会把旧手势再执行一次）。
         handler.post(new Runnable() { @Override public void run() {
+            boolean lockReq = false;
+            boolean panelReq = false;
             String[] l = new File(HostLink.CTL).list();
-            if (l != null) for (String n : l) if (n.startsWith("notice.")) handle(n);
+            if (l != null) for (String n : l) {
+                if (n.startsWith("notice.")) {
+                    handle(n);
+                } else if (n.equals("act.lock")) {
+                    File lf = new File(HostLink.CTL + n);
+                    if (isRootRegularFile(lf)) {
+                        writeActAck(n);
+                        deleteCtl(lf);
+                        lockReq = true;
+                    }
+                } else if (n.equals("act.panel")) {
+                    File pf = new File(HostLink.CTL + n);
+                    if (isRootRegularFile(pf)) {
+                        long age = System.currentTimeMillis() - pf.lastModified();
+                        writeActAck(n);
+                        deleteCtl(pf);
+                        if (age >= -3000L && age < 3000L) panelReq = true;
+                        else android.util.Log.i("VeraHome", "ctl: dropped stale " + n);
+                    }
+                } else if (n.startsWith("act.")) {
+                    deleteCtl(new File(HostLink.CTL + n));
+                    android.util.Log.i("VeraHome", "ctl: dropped stale " + n);
+                }
+            }
+            // 锁屏密码（LockScreen）：USB 上放了重置文件就先清掉，再按需盖上锁屏（开机这一次）
+            handle("lock.reset");
+            if (lockReq || LockScreen.enabled(HostService.this)) LockScreen.show(HostService.this);
+            else if (panelReq && !LockScreen.showing()) Panel.open(HostService.this);
         } });
-        // 锁屏密码（LockScreen）：USB 上放了重置文件就先清掉，再按需盖上锁屏（开机这一次）
-        handler.post(new Runnable() { @Override public void run() { handle("lock.reset"); LockScreen.show(HostService.this); } });
         watchForeground();
         AppProf.migrate(this);
         keepAnimationsOff();
@@ -131,6 +159,74 @@ public class HostService extends Service {
         return null;
     }
     private static volatile Context appCtx;
+
+    /**
+     * 手势确认：VeraHome 收到 ctl/act.* 后，在删除请求文件之前把动作名写进 /dev/kfb/home/act.ack。
+     * 宿主 action.sh 的 watch_ctl 会核对文件名和 mtime，避免“Android 已处理但还没来得及删除”被误报为没有响应。
+     * 目录由宿主 display_prepare 建好（1777，和 ctl/ 分开：CtlWatch 只扫 ctl/，不会把 ack 当成新手势）。
+     */
+    private static void writeActAck(String name) {
+        if (name == null || name.length() == 0) return;
+        try {
+            byte[] data = (name + "\n").getBytes("UTF-8");
+            File ack = new File(HostLink.KFB + "home/act.ack");
+            File home = ack.getParentFile();
+            if (!home.isDirectory() && !home.mkdirs() && !home.isDirectory()) return;
+            // HostLink.writeAtomic() does not exist on this Kobo branch; do the same O_EXCL tmp + rename here.
+            File tmp = new File(home, "act.ack.tmp." + android.os.Process.myPid() + "." + System.nanoTime());
+            if (writeNoFollow(tmp, data, true) && tmp.renameTo(ack)) return;
+            tmp.delete();
+            writeNoFollow(ack, data, false);   // fallback: in-place, O_NOFOLLOW (never follow a planted symlink)
+        } catch (Throwable ignored) { }
+    }
+
+    private static boolean writeNoFollow(File f, byte[] data, boolean create) {
+        java.io.FileDescriptor fd = null;
+        try {
+            int flags = android.system.OsConstants.O_WRONLY | android.system.OsConstants.O_TRUNC
+                    | android.system.OsConstants.O_NOFOLLOW;
+            if (create) flags |= android.system.OsConstants.O_CREAT | android.system.OsConstants.O_EXCL;
+            fd = android.system.Os.open(f.getPath(), flags, 0644);
+            int off = 0;
+            while (off < data.length) {
+                int w = android.system.Os.write(fd, data, off, data.length - off);
+                if (w <= 0) return false;
+                off += w;
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            if (fd != null) try { android.system.Os.close(fd); } catch (Throwable ignored) { }
+        }
+    }
+
+    private static void deleteCtl(File f) {
+        if (f == null) return;
+        if (f.delete() || !f.exists()) return;
+        android.util.Log.w("VeraHome", "ctl: could not delete " + f.getName());
+    }
+
+    /** A ctl request must be a root-owned regular file, not a symlink or something another app planted. */
+    private static boolean isRootRegularFile(File f) {
+        try {
+            android.system.StructStat st = android.system.Os.lstat(f.getPath());
+            if (st != null && st.st_uid == 0 && android.system.OsConstants.S_ISREG(st.st_mode)) return true;
+            android.util.Log.w("VeraHome", "ctl rejected (untrusted owner/type): " + f.getName());
+            f.delete();
+            return false;
+        } catch (android.system.ErrnoException e) {
+            if (e.errno != android.system.OsConstants.ENOENT) {
+                android.util.Log.w("VeraHome", "ctl stat failed: " + f.getName() + ": " + e);
+                f.delete();
+            }
+            return false;
+        } catch (Throwable t) {
+            android.util.Log.w("VeraHome", "ctl stat failed: " + f.getName() + ": " + t);
+            f.delete();
+            return false;
+        }
+    }
 
     /** 桌面（HomeActivity）到了前台：和任务栈通知看到桌面时一样发 "fg home"，只是不用等通知（见 HomeActivity.onResume）。 */
     static void foregroundHome() {
@@ -277,7 +373,8 @@ public class HostService extends Service {
             f.delete();
             if (LockScreen.enabled(this)) { LockScreen.clear(this); VeraToast.show(this, "锁屏密码已清除"); }
         } else if (name.startsWith("act.")) {
-            f.delete();
+            writeActAck(name);
+            deleteCtl(f);
             Perf.begin();   // 宿主手势到达：从这里算面板 / 切换器打开用了多久
             String act = name.substring(4);
             if (act.equals("lock")) { LockScreen.show(this); return; }

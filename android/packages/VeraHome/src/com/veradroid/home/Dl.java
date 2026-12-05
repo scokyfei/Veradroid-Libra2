@@ -15,8 +15,9 @@ import java.util.List;
  *    Only the main-site URL carries the device id / token; mirrors get the bare path.
  *  - Before each try every candidate gets a 256 KB Range request; the fastest one that answers 206 wins
  *    (the main site also counts with a plain 200, then without segments).
- *  - Files of 8 MB or more are split into {@link #SEGS} pieces, each on its own connection, kept in out.seg/N and
- *    resumed from where they stopped on the next try; the pieces are joined in order when all are complete.
+ *  - Files of 1 MB or more are split into up to {@link #MAX_SEGS} adaptive pieces (at most 4 on the single-core
+ *    Libra 2), each on its own connection, kept in out.seg/N and resumed from where they stopped on the next try;
+ *    the pieces are joined in order when all are complete.
  *  - The caller always checks SHA-256; on a mismatch it calls again with mirrors off.
  *  - Slow source (2026-11-21 field report: "einkbro 11%, 8 KB/s, 镜像"; measured: direct connections to dl.wenjin.jp from
  *    China in the evening had a median of 32 KB/s, via Cloudflare 142 KB/s): the 256 KB probe can pick a source that then
@@ -26,10 +27,19 @@ import java.util.List;
  */
 final class Dl {
     static final String[] DEF_MIRRORS = {"https://dl.wenjin.jp"};
-    static final int SEGS = 4;                 // dl.wenjin.jp allows 8 connections per IP; stay well under it
-    static final long SEG_MIN = 2L << 20;      // was 8 MB: a 4 MB app (EinkBro) went over one slow connection
+    static final int SEGS = 4;                 // legacy default; pick() returns MAX_SEGS and fetchFrom() adapts via segCount()
+    static final int MAX_SEGS = 4;             // Kobo Libra 2: single-core / 512 MB -- never fan out wider than 4
+    static final int SEG_RETRIES = 2;          // inline per-segment retries on transient IOException
+    static final long SEG_MIN = 1L << 20;      // >= 1 MB uses adaptive segmented download
     static volatile long SLOW_BPS = 40L << 10;  // under this (bytes/s, over WINDOW_MS) another source is tried
     static volatile long WARM_MS = 15000, WINDOW_MS = 12000, STALL_MS = 60000;
+
+    /** Adaptive segment count, capped for the Libra 2: <1MB -> 1, 1-16MB -> 4, >=16MB -> 4. */
+    static int segCount(long size) {
+        if (size < SEG_MIN) return 1;
+        if (size < (16L << 20)) return 4;
+        return MAX_SEGS;
+    }
 
     /** This try was stopped because src was too slow while another source is left; resume with src in the slow set. */
     static final class Slow extends java.io.IOException {
@@ -112,7 +122,7 @@ final class Dl {
                 in.close();
                 long sp = n * 1000000000L / Math.max(1, System.nanoTime() - t0);
                 android.util.Log.i("VeraStore", "probe " + host(u) + " HTTP " + code + " " + (sp >> 10) + " KB/s");
-                if (sp > bestSpeed) { bestSpeed = sp; best = u; segs = code == 206 ? SEGS : 1; }
+                if (sp > bestSpeed) { bestSpeed = sp; best = u; segs = code == 206 ? MAX_SEGS : 1; }
             } catch (Exception e) {
                 android.util.Log.i("VeraStore", "probe " + host(u) + " failed: " + e);
             } finally { if (h != null) h.disconnect(); }
@@ -176,8 +186,9 @@ final class Dl {
             }
         } catch (Exception e) { }
         if (planned > 0 && plannedSize != size) { clear(out); planned = 0; }  // cross-version file size changed: discard stale segments
+        if (planned > MAX_SEGS) { clear(out); planned = 0; }                 // never resume a plan fanning out beyond the Kobo cap
         if (planned > 1 && segs == 1) { clear(out); planned = 0; }          // the source stopped doing Range: start again whole
-        int n = planned > 1 ? planned : (segs > 1 && size >= SEG_MIN && !(out.isFile() && out.length() > 0)) ? segs : 1;
+        int n = planned > 1 ? planned : (segs > 1 && size >= SEG_MIN && !(out.isFile() && out.length() > 0)) ? Math.min(segs, segCount(size)) : 1;
         if (n <= 1) { single(src, out, size, p, mirror, meter); return; }
 
         if (!dir.isDirectory() && !dir.mkdirs()) throw new Exception("无法创建下载目录");
@@ -194,36 +205,62 @@ final class Dl {
             if (f.length() > b - a + 1) f.delete();
             if (a + f.length() > b) continue;
             Thread t = new Thread(new Runnable() { @Override public void run() {
-                try {
-                    synchronized (err) {
-                        // a piece already failed for good / the server ignored Range: do not start new connections
-                        if (fallback200[0]) return;
-                        if (err[0] instanceof HttpError) {
-                            int c = ((HttpError) err[0]).code;
-                            if (c == 401 || c == 403 || c == 404 || c == 429) return;
+                int attempt = 0;
+                while (true) {
+                    try {
+                        synchronized (err) {
+                            // a piece already failed for good / the server ignored Range: do not start new connections
+                            if (fallback200[0]) return;
+                            if (err[0] instanceof HttpError) {
+                                int c = ((HttpError) err[0]).code;
+                                if (c == 401 || c == 403 || c == 404 || c == 429) return;
+                            }
                         }
-                    }
-                    range(src, f, a + f.length(), b, mirror, meter, activeConns, idx);
-                } catch (Exception e) {
-                    boolean abort = false;
-                    synchronized (err) {
-                        if (e instanceof HttpError) {
-                            HttpError he = (HttpError) e;
-                            if (he.code == 200) {
-                                fallback200[0] = true;      // proxy/server ignored Range: go single-connection below
-                                abort = true;
-                                if (err[0] == null) err[0] = he;
-                            } else if (he.code == 401 || he.code == 403 || he.code == 404 || he.code == 429) {
-                                abort = true;
-                                if (!(err[0] instanceof HttpError)) err[0] = he;
+                        if (meter != null && meter.cancel) return;
+                        if (a + f.length() > b) return;
+                        range(src, f, a + f.length(), b, mirror, meter, activeConns, idx);
+                        return;
+                    } catch (Exception e) {
+                        boolean retryable = (e instanceof java.io.IOException)
+                            && !(e instanceof HttpError)
+                            && !(meter != null && meter.cancel)
+                            && !Thread.currentThread().isInterrupted()
+                            && attempt < SEG_RETRIES;
+                        if (retryable) {
+                            synchronized (err) {
+                                if (fallback200[0]) retryable = false;
+                                else if (err[0] instanceof HttpError) {
+                                    int c = ((HttpError) err[0]).code;
+                                    if (c == 401 || c == 403 || c == 404 || c == 429) retryable = false;
+                                }
+                            }
+                        }
+                        if (retryable) {
+                            attempt++;
+                            try { Thread.sleep(500); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); return; }
+                            continue;
+                        }
+                        boolean abort = false;
+                        synchronized (err) {
+                            if (e instanceof HttpError) {
+                                HttpError he = (HttpError) e;
+                                if (he.code == 200) {
+                                    fallback200[0] = true;      // proxy/server ignored Range: go single-connection below
+                                    abort = true;
+                                    if (err[0] == null) err[0] = he;
+                                } else if (he.code == 401 || he.code == 403 || he.code == 404 || he.code == 429) {
+                                    abort = true;
+                                    if (!(err[0] instanceof HttpError)) err[0] = he;
+                                } else if (err[0] == null) {
+                                    err[0] = e;
+                                }
                             } else if (err[0] == null) {
                                 err[0] = e;
                             }
-                        } else if (err[0] == null) {
-                            err[0] = e;
                         }
+                        if (abort) abortActive(activeConns, ts);
+                        return;
                     }
-                    if (abort) abortActive(activeConns, ts);
                 }
             }}, "StoreSeg" + i);
             ts.add(t);      // build the whole list first: abortActive() may read it from any segment thread
@@ -314,7 +351,7 @@ final class Dl {
             activeConns[idx] = h;
         }
         try {
-            h.setConnectTimeout(20000); h.setReadTimeout(60000);
+            h.setConnectTimeout(20000); h.setReadTimeout(30000);
             h.setRequestProperty("User-Agent", "VeraDroid/Store");
             h.setRequestProperty("Range", "bytes=" + from + "-" + to);
             int code = h.getResponseCode();

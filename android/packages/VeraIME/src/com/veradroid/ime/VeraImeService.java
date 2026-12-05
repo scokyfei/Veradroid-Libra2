@@ -63,7 +63,8 @@ public class VeraImeService extends InputMethodService {
     private final List<TextView> letterKeys = new ArrayList<TextView>();
     private TextView shiftKey, modeKey, spaceKey, commaKey, periodKey;
     private int rowH = 140;
-    private int lastScreenW, lastScreenH;
+    private int lastScreenW, lastScreenH, lastDensityDpi;
+    private float lastFontScale;
 
     private boolean chinese = true, shift = false, caps = false, numeric = false, symbols = false, passwordField = false;
     private long lastShiftTap = 0;
@@ -173,6 +174,8 @@ public class VeraImeService extends InputMethodService {
         android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
         lastScreenW = dm.widthPixels;
         lastScreenH = dm.heightPixels;
+        lastDensityDpi = dm.densityDpi;
+        lastFontScale = getResources().getConfiguration().fontScale;
         boolean land = dm.widthPixels > dm.heightPixels;
         int padY = root.getPaddingTop() + root.getPaddingBottom();
         int topH = dp(land ? 24 : 26), candH = dp(land ? 40 : 44);
@@ -191,13 +194,13 @@ public class VeraImeService extends InputMethodService {
         LinearLayout top = new LinearLayout(this);
         top.setOrientation(LinearLayout.HORIZONTAL);
         top.setGravity(Gravity.CENTER_VERTICAL);
-        top.setPadding(dp(8), 0, dp(8), 0);
+        top.setPadding(dp(8), 0, dp(3), 0);
         composing = text("", 18, true);
         composing.setSingleLine(true);
         top.addView(composing, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         optionsKey = text("选项", 16, false);
         optionsKey.setGravity(Gravity.CENTER);
-        optionsKey.setPadding(dp(14), 0, dp(6), 0);
+        optionsKey.setPadding(dp(14), 0, dp(2), 0);
         optionsKey.setSoundEffectsEnabled(false);
         optionsKey.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { openOptions(!optionsMode); }
@@ -208,6 +211,10 @@ public class VeraImeService extends InputMethodService {
         bar = new CandidateBar(this);
         bar.setListener(new CandidateBar.Listener() {
             @Override public void onPick(int index) { pick(index); }
+        });
+        // 候选栏右侧“收起”：一键永久收起键盘（再点输入框会重新弹出），不依赖返回键。
+        bar.setOnHide(new Runnable() {
+            @Override public void run() { requestHideSelf(0); }
         });
         root.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, candH));
 
@@ -224,7 +231,10 @@ public class VeraImeService extends InputMethodService {
         super.onConfigurationChanged(newConfig);
         if (root == null) return;
         android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
-        if (dm.widthPixels == lastScreenW && dm.heightPixels == lastScreenH) return;
+        float fontScale = newConfig != null ? newConfig.fontScale : getResources().getConfiguration().fontScale;
+        // 每个应用可以有自己的 DPI / 字体缩放：配置一变就重搭键盘和候选栏，不能只盯屏幕像素。
+        if (dm.widthPixels == lastScreenW && dm.heightPixels == lastScreenH
+                && dm.densityDpi == lastDensityDpi && Float.compare(fontScale, lastFontScale) == 0) return;
         setInputView(onCreateInputView());
     }
 
@@ -1348,8 +1358,16 @@ public class VeraImeService extends InputMethodService {
         if (c == null) return;
         // 选中了文字（全选 / 选择 + 方向键）：退格删掉选中的部分。deleteSurroundingText 只删选区前面的一个字
         CharSequence sel = c.getSelectedText(0);
-        if (sel != null && sel.length() > 0) c.commitText("", 1);
-        else c.deleteSurroundingText(1, 0);
+        if (sel != null && sel.length() > 0) {
+            c.commitText("", 1);
+        } else {
+            // Emoji / 生僻字是 UTF-16 代理对：一次退格只删一个 code unit 会把字符拆成两个乱码。
+            CharSequence before = null;
+            try { before = c.getTextBeforeCursor(2, 0); } catch (Throwable ignored) { }
+            int del = (before != null && before.length() == 2
+                    && Character.isSurrogatePair(before.charAt(0), before.charAt(1))) ? 2 : 1;
+            c.deleteSurroundingText(del, 0);
+        }
     }
 
     /** space: the first candidate (normally the whole sentence); nothing typed: a space */

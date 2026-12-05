@@ -86,7 +86,9 @@ overlay_root_owned() {
 
 display_prepare() {
     rm -rf "$X"
-    mkdir -p "$X/ctl" && mkdir -m 0711 "$X/wa" || return 1
+    mkdir -p "$X/ctl" && mkdir -p "$X/home" && mkdir -m 0711 "$X/wa" || return 1
+    # $X/home is VeraHome's own scratch dir (act.ack). It must stay separate from $X/ctl:
+    # CtlWatch scans ctl/ and would otherwise see act.ack as a gesture request in a loop.
     # Kobo Libra 2 native portrait panel is 1264x1680 (stride 1280).
     # FBInk -e reports viewWidth/viewHeight = 1264/1680.
     viewWidth=; viewHeight=; viewVisWidth=; deviceName="Kobo Libra 2"
@@ -115,7 +117,7 @@ display_prepare() {
         t "cmd: failed to prepare trusted FIFO"
         return 1
     fi
-    chmod 1777 "$X" "$X/ctl"
+    chmod 1777 "$X" "$X/ctl" "$X/home"
     chmod 0644 "$X/info" "$X/model" "$X/hz" "$X/hwc.dim"
     chmod 0666 "$X/audio.fifo"
     t "display: prepared ${viewWidth}x${viewHeight} (${deviceName}), rot=$(rot_deg)"
@@ -221,6 +223,47 @@ chroot_pids() {
 fstrim_defuse() {
     [ -d "$SYS/data/system" ] || return 0
     touch "$SYS/data/system/last-fstrim" 2>/dev/null && chown 1000:1000 "$SYS/data/system/last-fstrim" 2>/dev/null || true
+    return 0
+}
+
+# VeraHome / VeraIME 自己的数据目录主人不是 packages.list 里的 uid（系统重装后应用 uid 变了、或目录被 root 动过）：
+# installd 的 create_app_data 用 fs_prepare_dir_strict，主人 / 权限不对就直接失败，应用写不了偏好、请求文件和设置。
+# 开机前按 packages.list 把它们交还给当前的 uid（只改这两个自己的目录，不跟随软链）。
+appdata_owner_fix() {
+    for ad_p in com.veradroid.home com.veradroid.ime; do
+        ad_u=$(awk -v p="$ad_p" '$1 == p { print $2; exit }' "$SYS/data/system/packages.list" 2>/dev/null)
+        case "$ad_u" in ''|*[!0-9]*) continue ;; esac
+        for ad_d in "$SYS/data/data/$ad_p" "$SYS/data/user/0/$ad_p" "$SYS/data/user_de/0/$ad_p"; do
+            [ ! -L "$ad_d" ] && [ -d "$ad_d" ] || continue
+            # installd（这版系统）要求目录、cache、code_cache 都是 uid:uid，且 files/hostreq 与 shared_prefs 归该 uid 且可写
+            ad_bad=
+            for ad_x in "$ad_d" "$ad_d/cache" "$ad_d/code_cache" "$ad_d/files" "$ad_d/files/hostreq" "$ad_d/shared_prefs"; do
+                [ ! -L "$ad_x" ] && [ -d "$ad_x" ] || continue
+                ad_o=$(stat -c '%u:%g' "$ad_x" 2>/dev/null)
+                [ "$ad_o" = "$ad_u:$ad_u" ] || ad_bad="$ad_bad $ad_x(${ad_o:-?})"
+                ad_m=$(stat -c '%a' "$ad_x" 2>/dev/null)
+                case "$ad_m" in 7??|[0-7]7??) ;; *) ad_bad="$ad_bad $ad_x(mode=${ad_m:-?})" ;; esac
+            done
+            if [ "$ad_p" = com.veradroid.home ] && { [ -L "$ad_d/files/hostreq" ] || [ ! -d "$ad_d/files/hostreq" ]; }; then
+                ad_bad="$ad_bad $ad_d/files/hostreq(missing)"
+            fi
+            [ -n "$ad_bad" ] || continue
+            if [ "$ad_p" = com.veradroid.home ]; then
+                if [ -L "$ad_d/files/hostreq" ] || { [ -e "$ad_d/files/hostreq" ] && [ ! -d "$ad_d/files/hostreq" ]; }; then
+                    rm -f "$ad_d/files/hostreq" 2>/dev/null
+                fi
+                mkdir -p "$ad_d/files/hostreq" 2>/dev/null
+            fi
+            # 绝不跟随软链：只 chown 目录树里非软链的条目（-P 不被旧 BusyBox 支持时退回默认 find）
+            find -P "$ad_d" ! -type l -exec chown "$ad_u:$ad_u" {} + 2>/dev/null ||
+                find "$ad_d" ! -type l -exec chown "$ad_u:$ad_u" {} + 2>/dev/null
+            chmod 0700 "$ad_d" "$ad_d/files" "$ad_d/files/hostreq" 2>/dev/null
+            for ad_x in "$ad_d/cache" "$ad_d/code_cache" "$ad_d/shared_prefs"; do
+                [ ! -L "$ad_x" ] && [ -d "$ad_x" ] && chmod u+rwx "$ad_x" 2>/dev/null
+            done
+            t "app data: $ad_d repaired:$ad_bad -> $ad_u:$ad_u"
+        done
+    done
     return 0
 }
 
@@ -621,6 +664,7 @@ container_start() {
     sysfont_prepare
     type skia_opt_sync >/dev/null 2>&1 && skia_opt_sync
     fstrim_defuse
+    appdata_owner_fix      # VeraHome / VeraIME 的数据目录属主要和 packages.list 一致，否则 installd 不让它有数据目录
     # Purge any cached WeRead self-update metadata (KVAppUpdate/KVAppUpdateFile), downloaded update APKs,
     # and queued telemetry/crash upload spools (BusReport / Bugly uploads / oversized bugly_db_).
     rm -rf "$SYS"/data/data/com.tencent.weread.eink/databases/*/kv/KVAppUpdate* \

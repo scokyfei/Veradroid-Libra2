@@ -40,7 +40,7 @@ final class HostReq {
     static byte[] runChecked(Context c, String verb, String arg, String data, long timeoutMs)
             throws ResponseTooLargeException {
         File dir = new File(c.getFilesDir(), "hostreq");
-        if (!dir.isDirectory() && !dir.mkdirs()) return null;
+        if (!dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory()) return null;
         try { android.system.Os.chmod(dir.getPath(), 0700); } catch (Throwable ignored) { }
         byte[] b = new byte[16];
         RND.nextBytes(b);

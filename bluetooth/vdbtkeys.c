@@ -34,6 +34,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -62,6 +63,14 @@ struct dev {
     int pending;       /* keyboard clone not yet visible in the container (no container pid yet) */
     unsigned short mapped[KEY_CNT];  /* emitted key code + 1, or 0 when up */
     unsigned long down[NLONGS(KEY_CNT)];
+    int rel_x, rel_y;
+    int64_t rel_ts_ms;
+    int64_t last_swipe_ms;
+    int abs_touch;
+    int abs_have_x, abs_have_y;
+    int abs_start_set_x, abs_start_set_y;
+    int abs_cur_x, abs_cur_y;
+    int abs_start_x, abs_start_y;
 };
 
 static FILE *logf_;
@@ -104,7 +113,7 @@ static void read_conf(void) {
         l[strcspn(l, "\r\n")] = 0;
         if (!strncmp(l, "BT_PT_MAP=", 10)) {
             const char *v = l + 10;
-            if (!strcmp(v, "volume") || !strcmp(v, "page") || !strcmp(v, "dpad") || !strcmp(v, "raw")) { snprintf(mapbuf, sizeof mapbuf, "%s", v); map = mapbuf; }
+            if (!strcmp(v, "volume") || !strcmp(v, "page") || !strcmp(v, "dpad") || !strcmp(v, "raw")) { snprintf(mapbuf, sizeof mapbuf, "%.15s", v); map = mapbuf; }
         } else if (!strncmp(l, "BT_PT_SWAP=", 11)) swap_dir = l[11] == '1';
     }
     fclose(f);
@@ -171,10 +180,81 @@ static int dropping(void) {
 static int direction(int code) {
     switch (code) {
     case KEY_PAGEDOWN: case KEY_RIGHT: case KEY_DOWN: case KEY_VOLUMEDOWN: case KEY_NEXTSONG: case KEY_SPACE:
-    case KEY_ENTER: return 1;
-    case KEY_PAGEUP: case KEY_LEFT: case KEY_UP: case KEY_VOLUMEUP: case KEY_PREVIOUSSONG: return -1;
+    case KEY_ENTER:
+#ifdef KEY_KPENTER
+    case KEY_KPENTER:
+#endif
+#ifdef KEY_CAMERA
+    case KEY_CAMERA:
+#endif
+#ifdef KEY_PLAYPAUSE
+    case KEY_PLAYPAUSE:
+#endif
+#ifdef KEY_FASTFORWARD
+    case KEY_FASTFORWARD:
+#endif
+#ifdef KEY_FORWARD
+    case KEY_FORWARD:
+#endif
+#ifdef KEY_TAB
+    case KEY_TAB:
+#endif
+#ifdef KEY_CHANNELUP
+    case KEY_CHANNELUP:
+#endif
+#ifdef KEY_MEDIA
+    case KEY_MEDIA:
+#endif
+#ifdef BTN_LEFT
+    case BTN_LEFT:
+#endif
+#ifdef BTN_SOUTH
+    case BTN_SOUTH:
+#elif defined(BTN_A)
+    case BTN_A:
+#endif
+#ifdef BTN_EAST
+    case BTN_EAST:
+#elif defined(BTN_B)
+    case BTN_B:
+#endif
+        return 1;
+    case KEY_PAGEUP: case KEY_LEFT: case KEY_UP: case KEY_VOLUMEUP: case KEY_PREVIOUSSONG:
+#ifdef KEY_REWIND
+    case KEY_REWIND:
+#endif
+#ifdef KEY_BACK
+    case KEY_BACK:
+#endif
+#ifdef KEY_BACKSPACE
+    case KEY_BACKSPACE:
+#endif
+#ifdef KEY_CHANNELDOWN
+    case KEY_CHANNELDOWN:
+#endif
+#ifdef BTN_RIGHT
+    case BTN_RIGHT:
+#endif
+#ifdef BTN_WEST
+    case BTN_WEST:
+#elif defined(BTN_Y)
+    case BTN_Y:
+#endif
+#ifdef BTN_NORTH
+    case BTN_NORTH:
+#elif defined(BTN_X)
+    case BTN_X:
+#endif
+        return -1;
     }
     return 0;
+}
+
+/* Monotonic milliseconds for swipe throttling (independent of the wall clock). */
+static int64_t now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
 static int remap(int code) {
@@ -368,6 +448,13 @@ static int mapped_release(struct dev *dv, int c) {
 
 static void dev_release_keys(struct dev *dv) {
     int sent = 0;
+    /* Forget partial wheel / touch-ring gestures: the next event after a grab/release must start from zero. */
+    dv->rel_x = dv->rel_y = 0;
+    dv->rel_ts_ms = 0;
+    dv->last_swipe_ms = 0;
+    dv->abs_touch = 0;
+    dv->abs_have_x = dv->abs_have_y = 0;
+    dv->abs_start_set_x = dv->abs_start_set_y = 0;
     if (dv->kbd) {
         if (dv->ufd < 0) return;
         for (int k = 0; k < KEY_CNT; k++) {
@@ -457,6 +544,19 @@ static void scan_all(void) {
     closedir(d);
 }
 
+/* Universal page-turner gesture (wheel / relative swipe / touch ring): emit one remapped page key. */
+static void emit_turn(struct dev *dv, int dir, const char *src) {
+    (void)dv;
+    int m = remap(dir > 0 ? KEY_PAGEDOWN : KEY_PAGEUP);
+    epd_dir(swap_dir ? -dir : dir);
+    emit(btkeys, EV_KEY, m, 1);
+    emit(btkeys, EV_SYN, SYN_REPORT, 0);
+    emit(btkeys, EV_KEY, m, 0);
+    emit(btkeys, EV_SYN, SYN_REPORT, 0);
+    poke_keepalive();
+    lg("%s dir=%d -> %d", src, dir, m);
+}
+
 static void handle(struct dev *dv) {
     struct input_event e[32];
     for (;;) {
@@ -487,7 +587,73 @@ static void handle(struct dev *dv) {
                 if (dv->ufd >= 0 && write(dv->ufd, &e[i], sizeof e[i]) < 0) lg("kbd write: %s", strerror(errno));
                 continue;
             }
+            if (e[i].type == EV_REL) {
+                /* some page turners report a wheel click or a relative swipe instead of keys */
+                if (c == REL_WHEEL) {
+                    if (v < 0) emit_turn(dv, 1, "rel-wheel");
+                    else if (v > 0) emit_turn(dv, -1, "rel-wheel");
+                } else if (c == REL_HWHEEL) {
+                    if (v > 0) emit_turn(dv, 1, "rel-hwheel");
+                    else if (v < 0) emit_turn(dv, -1, "rel-hwheel");
+                } else if (c == REL_X || c == REL_Y) {
+                    int64_t now = now_ms();
+                    if (dv->rel_ts_ms && now - dv->rel_ts_ms > 500) { dv->rel_x = 0; dv->rel_y = 0; }
+                    dv->rel_ts_ms = now;
+                    if (c == REL_X) dv->rel_x += v;
+                    else dv->rel_y += v;
+                    if (abs(dv->rel_x) >= 24 || abs(dv->rel_y) >= 24) {
+                        int dir = (abs(dv->rel_y) >= abs(dv->rel_x)) ? (dv->rel_y < 0 ? 1 : -1) : (dv->rel_x < 0 ? 1 : -1);
+                        dv->rel_x = 0; dv->rel_y = 0;
+                        if (!dv->last_swipe_ms || now - dv->last_swipe_ms >= 220) {
+                            dv->last_swipe_ms = now;
+                            emit_turn(dv, dir, "rel-swipe");
+                        }
+                    }
+                }
+                continue;
+            }
+            if (e[i].type == EV_ABS) {
+                /* touch-ring / touchscreen-style swipe: remember where the finger started */
+                if (c == ABS_X || c == ABS_MT_POSITION_X) {
+                    dv->abs_cur_x = v; dv->abs_have_x = 1;
+                    if (dv->abs_touch && !dv->abs_start_set_x) { dv->abs_start_x = v; dv->abs_start_set_x = 1; }
+                } else if (c == ABS_Y || c == ABS_MT_POSITION_Y) {
+                    dv->abs_cur_y = v; dv->abs_have_y = 1;
+                    if (dv->abs_touch && !dv->abs_start_set_y) { dv->abs_start_y = v; dv->abs_start_set_y = 1; }
+                }
+                continue;
+            }
             if (e[i].type != EV_KEY) continue;
+            if (c == BTN_TOUCH) {
+                if (v == 1) {
+                    dv->abs_touch = 1;
+                    dv->abs_start_set_x = dv->abs_have_x;
+                    dv->abs_start_x = dv->abs_cur_x;
+                    dv->abs_start_set_y = dv->abs_have_y;
+                    dv->abs_start_y = dv->abs_cur_y;
+                } else if (v == 0) {
+                    if (dv->abs_touch) {
+                        int dx = (dv->abs_start_set_x && dv->abs_have_x) ? (dv->abs_cur_x - dv->abs_start_x) : 0;
+                        int dy = (dv->abs_start_set_y && dv->abs_have_y) ? (dv->abs_cur_y - dv->abs_start_y) : 0;
+                        int dir = 0;
+                        if (abs(dx) > 40 || abs(dy) > 40) {
+                            if (abs(dy) >= abs(dx)) dir = dy < -40 ? 1 : (dy > 40 ? -1 : 0);
+                            else dir = dx < -40 ? 1 : (dx > 40 ? -1 : 0);
+                        }
+                        if (dir) {
+                            int64_t now = now_ms();
+                            if (!dv->last_swipe_ms || now - dv->last_swipe_ms >= 220) {
+                                dv->last_swipe_ms = now;
+                                emit_turn(dv, dir, "abs-swipe");
+                            }
+                        }
+                    }
+                    dv->abs_touch = 0;
+                    dv->abs_have_x = 0; dv->abs_have_y = 0;
+                    dv->abs_start_set_x = 0; dv->abs_start_set_y = 0;
+                }
+                continue;
+            }
             if (v == 1) poke_keepalive();
             if (c == KEY_BRIGHTNESSUP || c == KEY_BRIGHTNESSDOWN) {
                 if (v > 0) SETBIT(c, dv->down);
