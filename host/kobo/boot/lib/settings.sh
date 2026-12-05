@@ -272,17 +272,37 @@ settings_publish() {
 }
 
 settings_apply() {
-    local line k v mtp_request= hall_node hall_on
+    local line k v mtp_request= hall_node hall_on su vh_uid= sfile_ok sn
     sfile=$W/settings.apply.$$.$(cut -d' ' -f1 /proc/uptime | tr -d .)
     mv -f "$X/ctl/settings.new" "$sfile" 2>/dev/null || return 0
+    # Only root or VeraHome may change settings. The request is moved into root-owned
+    # $W first, then checked there, so a swapped ctl/settings.new cannot race the test.
+    su=
+    sn=
+    sfile_ok=0
+    if [ -f "$sfile" ] && [ ! -L "$sfile" ]; then
+        sfile_ok=1
+        su=$(stat -c '%u' "$sfile" 2>/dev/null)
+        sn=$(stat -c '%h' "$sfile" 2>/dev/null)
+    fi
+    if [ -f "$W/verahome.uid" ] && [ ! -L "$W/verahome.uid" ]; then
+        vh_uid=$(head -n 1 "$W/verahome.uid" 2>/dev/null)
+        case "$vh_uid" in ''|*[!0-9]*) vh_uid= ;; esac
+    fi
+    if [ -z "$vh_uid" ] && type verahome_uid >/dev/null 2>&1; then
+        vh_uid=$(verahome_uid 2>/dev/null)
+        case "$vh_uid" in ''|*[!0-9]*) vh_uid= ;; esac
+    fi
+    if [ "$sfile_ok" != 1 ] || [ "$sn" != 1 ] ||
+        { [ "$su" != 0 ] && { [ -z "$vh_uid" ] || [ "$su" != "$vh_uid" ]; }; }; then
+        t "settings: rejected untrusted settings.new (uid=${su:-?})"
+        rm -f "$sfile"
+        return 1
+    fi
     dns_changed=0
     tf_changed=0
     mode_changed=0
     smooth_in_batch=0
-    if [ ! -f "$sfile" ] || [ -L "$sfile" ]; then
-        rm -f "$sfile"
-        return 1
-    fi
     while IFS= read -r line || [ -n "$line" ]; do
         settings_parse_line "$line" update || continue
         case "$k" in
@@ -369,18 +389,32 @@ epd_send_smooth() {
 epd_send_scroll() { epd_send_smooth; }
 
 skia_opt_sync() {
+    [ -L "$SYS/data/local/tmp" ] && rm -f "$SYS/data/local/tmp" 2>/dev/null
     mkdir -p "$SYS/data/local/tmp" 2>/dev/null || true
+    chown 0:0 "$SYS/data/local/tmp" 2>/dev/null || true
     chmod 755 "$SYS/data/local/tmp" 2>/dev/null || true
     if [ "${KFB_SKIA_OPT:-1}" = 0 ]; then
-        rm -f "$SYS/data/local/tmp/kobo-skia-all" 2>/dev/null || true
+        rm -rf "$SYS/data/local/tmp/kobo-skia-all" 2>/dev/null || true
     else
-        echo 1 > "$SYS/data/local/tmp/kobo-skia-all" 2>/dev/null || true
-        chmod 644 "$SYS/data/local/tmp/kobo-skia-all" 2>/dev/null || true
+        skia_tmp=$(mktemp "$SYS/data/local/tmp/.kobo.XXXXXX" 2>/dev/null) || skia_tmp=
+        if [ -n "$skia_tmp" ]; then
+            printf '1\n' > "$skia_tmp" 2>/dev/null && chmod 644 "$skia_tmp" 2>/dev/null
+            if [ -L "$SYS/data/local/tmp/kobo-skia-all" ] || [ -d "$SYS/data/local/tmp/kobo-skia-all" ]; then
+                rm -rf "$SYS/data/local/tmp/kobo-skia-all" 2>/dev/null
+            fi
+            mv -f "$skia_tmp" "$SYS/data/local/tmp/kobo-skia-all" 2>/dev/null || rm -f "$skia_tmp" 2>/dev/null
+        fi
     fi
     fg_val="${KFB_FONT_GAMMA:-2}"
     case "$fg_val" in 0|1|2|3) ;; *) fg_val=2 ;; esac
-    echo "$fg_val" > "$SYS/data/local/tmp/kobo-font-gamma" 2>/dev/null || true
-    chmod 644 "$SYS/data/local/tmp/kobo-font-gamma" 2>/dev/null || true
+    skia_tmp=$(mktemp "$SYS/data/local/tmp/.kobo.XXXXXX" 2>/dev/null) || skia_tmp=
+    if [ -n "$skia_tmp" ]; then
+        printf '%s\n' "$fg_val" > "$skia_tmp" 2>/dev/null && chmod 644 "$skia_tmp" 2>/dev/null
+        if [ -L "$SYS/data/local/tmp/kobo-font-gamma" ] || [ -d "$SYS/data/local/tmp/kobo-font-gamma" ]; then
+            rm -rf "$SYS/data/local/tmp/kobo-font-gamma" 2>/dev/null
+        fi
+        mv -f "$skia_tmp" "$SYS/data/local/tmp/kobo-font-gamma" 2>/dev/null || rm -f "$skia_tmp" 2>/dev/null
+    fi
 }
 
 gestures_write() {

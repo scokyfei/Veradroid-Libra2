@@ -740,18 +740,47 @@ container_start() {
     # Koboweread: extract WeRead's bundled 11.3 MB SourceHanSerifCN-Medium OTF once for mmap Typeface caching
     # (avoids inflating 11 MB into un-reclaimable anonymous RAM on first book open).
     wr_font="$SYS/data/local/tmp/kobo-fonts/SourceHanSerifCN-Medium_FDK_motify_strip.otf"
+    wr_dir="$SYS/data/local/tmp/kobo-fonts"
+    # Harden the extraction target before touching the font: never write through a symlinked
+    # tmp dir, an app-owned kobo-fonts dir, or a pre-planted font symlink.
+    if [ -L "$SYS/data/local/tmp" ] || [ ! -d "$SYS/data/local/tmp" ]; then
+        rm -rf "$SYS/data/local/tmp" 2>/dev/null || true
+    fi
+    mkdir -p "$SYS/data/local/tmp" 2>/dev/null || true
+    chown 0:0 "$SYS/data/local/tmp" 2>/dev/null || true
+    chmod 755 "$SYS/data/local/tmp" 2>/dev/null || true
+    # Sweep entries a pre-hardening install (or an app) could have planted: any top-level
+    # symlink or non-root-owned entry is untrusted and must not survive the 0755 tightening.
+    for _lt in "$SYS/data/local/tmp"/* "$SYS/data/local/tmp"/.[!.]* "$SYS/data/local/tmp"/..?*; do
+        [ -e "$_lt" ] || [ -L "$_lt" ] || continue
+        if [ -L "$_lt" ] || [ "$(stat -c '%u' "$_lt" 2>/dev/null)" != 0 ]; then
+            rm -rf "$_lt" 2>/dev/null || true
+        fi
+    done
+    # Root-owned but orphaned temp files from interrupted atomic writes.
+    rm -f "$SYS/data/local/tmp"/.vdinst.* "$SYS/data/local/tmp"/.wv.* \
+          "$SYS/data/local/tmp"/.kobo.* "$SYS/data/local/tmp"/.wprof.* \
+          "$SYS/data/local/tmp/kobo-fonts"/.font.* 2>/dev/null || true
+    if [ -L "$wr_dir" ] || [ ! -d "$wr_dir" ] ||
+        [ "$(stat -c '%u' "$wr_dir" 2>/dev/null)" != 0 ]; then
+        rm -rf "$wr_dir" 2>/dev/null || true
+    fi
+    mkdir -p "$wr_dir" 2>/dev/null || true
+    chown 0:0 "$wr_dir" 2>/dev/null || true
+    chmod 755 "$wr_dir" 2>/dev/null || true
+    [ -L "$wr_font" ] && rm -f "$wr_font" 2>/dev/null
     if safe_path_no_symlink "$SYS/data" local/tmp/kobo-fonts &&
         { [ ! -f "$wr_font" ] || [ "$(wc -c < "$wr_font" 2>/dev/null || echo 0)" != 11373656 ]; }; then
         for wr_apk in "$SYS"/data/app/com.tencent.weread.eink-*/base.apk; do
             [ -f "$wr_apk" ] || continue
-            mkdir -p "$SYS/data/local/tmp/kobo-fonts" 2>/dev/null || true
-            chmod 755 "$SYS/data/local/tmp" "$SYS/data/local/tmp/kobo-fonts" 2>/dev/null || true
-            if unzip -p "$wr_apk" assets/fonts/SourceHanSerifCN-Medium_FDK_motify_strip.otf > "$wr_font.tmp" 2>/dev/null \
-                && [ "$(wc -c < "$wr_font.tmp" 2>/dev/null || echo 0)" = 11373656 ]; then
-                chmod 644 "$wr_font.tmp" && mv -f "$wr_font.tmp" "$wr_font" \
+            wr_tmp=$(mktemp "$wr_dir/.font.XXXXXX" 2>/dev/null) || wr_tmp=
+            [ -n "$wr_tmp" ] || continue
+            if unzip -p "$wr_apk" assets/fonts/SourceHanSerifCN-Medium_FDK_motify_strip.otf > "$wr_tmp" 2>/dev/null \
+                && [ "$(wc -c < "$wr_tmp" 2>/dev/null || echo 0)" = 11373656 ]; then
+                chmod 644 "$wr_tmp" && mv -f "$wr_tmp" "$wr_font" \
                     && t "container: extracted WeRead bundled font for mmap (11.3 MB)"
             else
-                rm -f "$wr_font.tmp" 2>/dev/null || true
+                rm -f "$wr_tmp" 2>/dev/null || true
             fi
             break
         done
@@ -863,7 +892,10 @@ run_in_ns() {
     mkdir -p "$SYS/data" && mount --bind "$SYS/data" "$R/data" || return 1
     mount -o remount,bind,nosuid,nodev,noatime "$R/data" 2>/dev/null || true
     mkdir -p "$R/data/cache" "$R/data/media/0/Books" "$R/data/local/tmp" || return 1
-    chmod 777 "$R/data/media" "$R/data/media/0" "$R/data/media/0/Books" "$R/data/local/tmp" 2>/dev/null || true
+    chmod 777 "$R/data/media" "$R/data/media/0" "$R/data/media/0/Books" 2>/dev/null || true
+    # Apps only need read + traverse here. A root-owned 0755 tmp keeps a planted symlink
+    # or world-writable directory from redirecting font/skia writes.
+    chown 0:0 "$R/data/local/tmp" 2>/dev/null && chmod 755 "$R/data/local/tmp" 2>/dev/null || true
     upload_dir_fix 2>/dev/null || true
 
     # Bind Kobo Books / Documents safely outside /data/media/0 (preserving KindleLibrary compat + clean KoboBooks alias)

@@ -93,7 +93,9 @@ rm -rf "$MP/rootfs.old"
 
 # Prepare /data skeleton and seed user0 ONLY if fresh (never clobber existing user data)
 mkdir -p "$MP/data/system/users/0" "$MP/data/media/0/Books" "$MP/data/local/tmp" "$MP/data/cache"
-chmod 777 "$MP/data/media" "$MP/data/media/0" "$MP/data/media/0/Books" "$MP/data/local/tmp" 2>/dev/null || true
+chmod 777 "$MP/data/media" "$MP/data/media/0" "$MP/data/media/0/Books" 2>/dev/null || true
+# Apps only need read + traverse; keep ctl/font/skia staging root-owned and 0755.
+chown 0:0 "$MP/data/local/tmp" 2>/dev/null && chmod 755 "$MP/data/local/tmp" 2>/dev/null || true
 
 if [ -d "$VD/seed/user0" ] && [ ! -f "$MP/data/system/users/0/settings_global.xml" ]; then
     echo "[init-sysimg] seeding clean Android user 0 settings ..."

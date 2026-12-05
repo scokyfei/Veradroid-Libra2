@@ -29,8 +29,23 @@ KMOD_DIR=${KMOD_DIR:-}
 
 PKG_NAME=Veradroid-Libra2
 RAW_VER=$(head -1 "$TOP/host/kobo/VERSION" | tr -d '\r\n')
-VER=$(printf '%s' "$RAW_VER" | sed 's/-.*//')
+# Strip only the -kobo-* platform suffix: pre-release tags (-dev/-alpha/-beta/-rc)
+# are part of the real version and must survive into names and manifest.json.
+VER=$(printf '%s' "$RAW_VER" | sed 's/-kobo-.*$//')
 [ -n "$VER" ] || { echo "build-release: cannot read version from host/kobo/VERSION" >&2; exit 2; }
+if ! printf '%s' "$VER" | grep -Eq '^[0-9][0-9.]*(-[A-Za-z0-9][A-Za-z0-9._]*)?$'; then
+    echo "build-release: invalid version '$VER' (must match ^[0-9][0-9.]*(-[A-Za-z0-9][A-Za-z0-9._]*)?$)" >&2
+    exit 2
+fi
+case "$VER" in
+    *-*)
+        if [ "${ALLOW_DEV:-0}" != 1 ]; then
+            echo "build-release: refusing to package pre-release version '$VER'." >&2
+            echo "  Set ALLOW_DEV=1 to build a clearly-marked dev/prerelease zip." >&2
+            exit 2
+        fi
+        ;;
+esac
 BUILD_DATE=$(date '+%Y-%m-%d')
 
 [ -n "$LEGACY_DIR" ] && [ -f "$LEGACY_DIR/rootfs.tar.gz" ] || {
@@ -82,6 +97,7 @@ fbink-img
 kobo-sdcard
 umtprd
 vdbtkeys
+vdsign
 hwcomposer.kindle.so
 audio.primary.kindle.so
 libkobo_madvise.so
@@ -158,7 +174,7 @@ EOF
               "$vd/bin/vdlmk" "$vd/bin/vdloopdio" "$vd/bin/vdmkswap" "$vd/bin/vdnocap" \
               "$vd/bin/vdsqueeze" "$vd/bin/vdwdhold" "$vd/bin/vdwifiscan" "$vd/bin/e2fsck" "$vd/bin/mke2fs" "$vd/bin/resize2fs" \
               "$vd/bin/fbink" "$vd/bin/fbdepth" "$vd/bin/fbink-img" "$vd/bin/kobo-sdcard" \
-              "$vd/bin/umtprd" "$vd/bin/vdbtkeys"
+              "$vd/bin/umtprd" "$vd/bin/vdbtkeys" "$vd/bin/vdsign"
     chmod 644 "$vd/bin/VeraHome.apk" "$vd/bin/VeraIME.apk" "$vd/bin/hwcomposer.kindle.so" "$vd/bin/audio.primary.kindle.so" \
               "$vd/bin/libkobo_madvise.so" "$vd/bin/kobo-weread-opt.jar" "$vd/bin/ethernet-service-wifi.jar"
 
@@ -219,6 +235,74 @@ ${PKG_NAME} (Kobo Libra 2 / N418)  v${VER} (${pkg_type})
 EOF
 }
 
+# Internal Ed25519 tool for the build host. Never copied into a release payload.
+vdsign_host() {
+    if [ -n "${VDSIGN_HOST:-}" ]; then
+        [ -x "$VDSIGN_HOST" ] || { echo "build-release: VDSIGN_HOST is not executable: $VDSIGN_HOST" >&2; exit 2; }
+        return 0
+    fi
+    VDSIGN_HOST=$WORK/vdsign-host
+    ZIG_BIN=${ZIG:-$TOP/build/tools/ziglang/zig}
+    [ -x "$ZIG_BIN" ] || { echo "build-release: set ZIG=/path/to/zig-0.13 (or VDSIGN_HOST)" >&2; exit 2; }
+    mkdir -p "$WORK/zig-cache"
+    ZIG_GLOBAL_CACHE_DIR=${ZIG_GLOBAL_CACHE_DIR:-$WORK/zig-cache} \
+    ZIG_LOCAL_CACHE_DIR=${ZIG_LOCAL_CACHE_DIR:-$WORK/zig-cache} \
+        "$ZIG_BIN" build-exe -OReleaseSmall "$TOP/tools/kobo/vdsign.zig" -femit-bin="$VDSIGN_HOST" || exit 2
+    [ -x "$VDSIGN_HOST" ] || { echo "build-release: failed to build $VDSIGN_HOST" >&2; exit 2; }
+}
+
+sign_sums() {
+    root=$1
+    vd="$root/.adds/${PKG_NAME}"
+    sig_tmp=$root/SHA256SUMS.sig.tmp
+    # Kept OUTSIDE $vd: every file inside $vd must be listed in SHA256SUMS, otherwise
+    # v1.2.0's localupdate rejects the package ("SHA256SUMS 文件清单与升级包不一致").
+    rm -f "$vd/SHA256SUMS.sig" "$sig_tmp"
+    if [ "${ALLOW_UNSIGNED:-0}" = 1 ]; then
+        echo "  WARN  ALLOW_UNSIGNED=1: SHA256SUMS is NOT signed" >&2
+        return 0
+    fi
+    SIGN_KEY=${SIGN_KEY:-$HOME/.config/veradroid/kobo-release.key}
+    if [ ! -f "$SIGN_KEY" ] || [ ! -r "$SIGN_KEY" ]; then
+        echo "build-release: release signing key is missing or unreadable: $SIGN_KEY" >&2
+        echo "  set SIGN_KEY=/path/to/kobo-release.key, or ALLOW_UNSIGNED=1 for a local test build" >&2
+        exit 2
+    fi
+    if [ ! -f "$vd/boot/release.pub" ] || [ -L "$vd/boot/release.pub" ]; then
+        echo "build-release: missing or unsafe $vd/boot/release.pub" >&2
+        exit 2
+    fi
+    vdsign_host
+    "$VDSIGN_HOST" sign "$SIGN_KEY" "$vd/SHA256SUMS" "$sig_tmp" || {
+        echo "build-release: signing SHA256SUMS failed" >&2
+        exit 2
+    }
+    "$VDSIGN_HOST" verify "$vd/boot/release.pub" "$vd/SHA256SUMS" "$sig_tmp" || {
+        echo "build-release: SHA256SUMS signature does not match boot/release.pub (wrong signing key?)" >&2
+        rm -f "$sig_tmp"
+        exit 2
+    }
+    sig_hex=$(tr -d '\r\n' < "$sig_tmp") || sig_hex=
+    case "$sig_hex" in
+        ''|*[!0-9a-f]*) echo "build-release: malformed SHA256SUMS signature" >&2; rm -f "$sig_tmp"; exit 2 ;;
+    esac
+    if [ "${#sig_hex}" != 128 ]; then
+        echo "build-release: malformed SHA256SUMS signature length" >&2
+        rm -f "$sig_tmp"
+        exit 2
+    fi
+    if [ -f "$root/README-INSTALL.txt" ] && grep -q '^SHA256SUMS-Ed25519-Sig: ' "$root/README-INSTALL.txt"; then
+        grep -v '^SHA256SUMS-Ed25519-Sig: ' "$root/README-INSTALL.txt" > "$root/README-INSTALL.txt.tmp" || true
+        mv -f "$root/README-INSTALL.txt.tmp" "$root/README-INSTALL.txt" || { rm -f "$sig_tmp"; exit 2; }
+    fi
+    printf 'SHA256SUMS-Ed25519-Sig: %s\n' "$sig_hex" >> "$root/README-INSTALL.txt" || {
+        rm -f "$sig_tmp"
+        exit 2
+    }
+    rm -f "$sig_tmp"
+    echo "  OK  SHA256SUMS signed; Ed25519 trailer added to README-INSTALL.txt"
+}
+
 write_manifest_and_sums() {
     root=$1
     pkg_type=$2
@@ -245,13 +329,14 @@ EOF
         cd "$vd"
         # The install payload includes manifest.json. Only the checksum file
         # itself is excluded; README-INSTALL.txt lives outside this payload.
-        find . -type f ! -path './SHA256SUMS' > "$root/payload.paths"
+        find . -type f ! -path './SHA256SUMS' ! -path './SHA256SUMS.sig' > "$root/payload.paths"
         LC_ALL=C sort "$root/payload.paths" > "$root/payload.sorted"
         while IFS= read -r rel; do
             shasum -a 256 "${rel#./}" || exit 1
         done < "$root/payload.sorted" > SHA256SUMS
         rm -f "$root/payload.paths" "$root/payload.sorted"
     )
+    sign_sums "$root"
 }
 
 audit_stage() {
@@ -269,7 +354,8 @@ audit_stage() {
         -name 'veradroid-sys.img' -o -name 'battery.log' -o -name 'settings.conf' -o \
         -name 'settings.apps' -o -name 'kobo-screen.raw' -o -name '*.log' -o \
         -name '.DS_Store' -o -name '._*' -o -name 'wpa_supplicant*' -o \
-        -name '*weread*.apk' -o -name 'WRBook*' -o -name 'WRReader*' -o -name 'WRAccount*' \
+        -name '*weread*.apk' -o -name 'WRBook*' -o -name 'WRReader*' -o -name 'WRAccount*' -o \
+        -name '*.key' \
     \) 2>/dev/null || true)
     if [ -n "$bad_files" ]; then
         echo "AUDIT FAILED ($label): forbidden files found:" >&2
@@ -318,6 +404,40 @@ audit_stage() {
             echo "$rfs_hits" >&2
             exit 13
         fi
+    fi
+
+    if [ -e "$vd/SHA256SUMS.sig" ] || [ -L "$vd/SHA256SUMS.sig" ]; then
+        echo "AUDIT FAILED ($label): SHA256SUMS.sig must not live inside the v1.2.0-compatible payload" >&2
+        exit 10
+    fi
+
+    if [ "${ALLOW_UNSIGNED:-0}" != 1 ]; then
+        if [ ! -f "$root/README-INSTALL.txt" ] || [ -L "$root/README-INSTALL.txt" ]; then
+            echo "AUDIT FAILED ($label): README-INSTALL.txt is missing or unsafe" >&2
+            exit 10
+        fi
+        sig_line=$(sed -n 's/^SHA256SUMS-Ed25519-Sig: \([0-9a-f]\{128\}\)$/\1/p' "$root/README-INSTALL.txt")
+        sig_count=$(printf '%s\n' "$sig_line" | grep -cE '^[0-9a-f]{128}$' || true)
+        if [ "$sig_count" != 1 ]; then
+            echo "AUDIT FAILED ($label): README-INSTALL.txt must have exactly one SHA256SUMS-Ed25519-Sig trailer (got $sig_count)" >&2
+            exit 10
+        fi
+        sig_check=$(mktemp "$WORK/audit-sig.XXXXXX") || { echo "AUDIT FAILED ($label): cannot create signature temp" >&2; exit 10; }
+        if ! printf '%s\n' "$sig_line" > "$sig_check"; then
+            rm -f "$sig_check"
+            echo "AUDIT FAILED ($label): cannot write signature temp" >&2
+            exit 10
+        fi
+        vdsign_host
+        if ! "$VDSIGN_HOST" verify "$vd/boot/release.pub" "$vd/SHA256SUMS" "$sig_check"; then
+            rm -f "$sig_check"
+            echo "AUDIT FAILED ($label): README SHA256SUMS-Ed25519-Sig does not verify with boot/release.pub" >&2
+            exit 10
+        fi
+        rm -f "$sig_check"
+        echo "  PASS  $label README SHA256SUMS-Ed25519-Sig verified against boot/release.pub"
+    else
+        echo "  WARN  ALLOW_UNSIGNED=1: $label audit skipped signature verification" >&2
     fi
 
     echo "  PASS  $label privacy & hygiene audit clean!"

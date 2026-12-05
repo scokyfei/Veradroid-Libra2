@@ -231,12 +231,19 @@ compile_watch() {
         wp_ref=$SYS/data/misc/profiles/ref/com.tencent.weread.eink/primary.prof
         wp_st=$SYS/data/local/tmp/kobo-weread-prof.stamp
         wp_now=$(date +%s 2>/dev/null || echo 0)
+        if [ -L "$wp_st" ] || [ -d "$wp_st" ]; then rm -rf "$wp_st" 2>/dev/null; fi
         wp_last=$(stat -c %Y "$wp_st" 2>/dev/null || echo 0)
         wp_csz=$(wc -c < "$wp_cur" 2>/dev/null || echo 0)
         wp_rsz=$(wc -c < "$wp_ref" 2>/dev/null || echo 0)
         if [ $((wp_now - wp_last)) -ge 86400 ] && [ "$wp_csz" -ge $((wp_rsz + 2048)) ]; then
             t "compile: charging+idle WeRead speed-profile refresh (cur=${wp_csz}B ref=${wp_rsz}B)"
-            ( nice -n 19 sh "$VD/boot/weread-speed-profile.sh" >>"$LOG" 2>&1 && touch "$wp_st" || true; rm -f "$W/weread.prof.pid" ) </dev/null &
+            ( nice -n 19 sh "$VD/boot/weread-speed-profile.sh" >>"$LOG" 2>&1 && {
+                  wp_tmp=$(mktemp "$SYS/data/local/tmp/.wprof.XXXXXX" 2>/dev/null) || wp_tmp=
+                  if [ -n "$wp_tmp" ]; then
+                      if [ -L "$wp_st" ] || [ -d "$wp_st" ]; then rm -rf "$wp_st" 2>/dev/null; fi
+                      mv -f "$wp_tmp" "$wp_st" 2>/dev/null || rm -f "$wp_tmp" 2>/dev/null
+                  fi
+              } || true; rm -f "$W/weread.prof.pid" ) </dev/null &
             echo $! > "$W/weread.prof.pid"
         fi
     fi

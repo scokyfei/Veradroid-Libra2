@@ -1698,6 +1698,17 @@ check_hall_cover() (
     # settings_apply persists HALL_COVER and updates the hardware wake node even without sleep.sh loaded.
     rm -rf "$D/apply"; mkdir -p "$D/apply/w" "$D/apply/x/ctl" "$D/apply/sys" || exit 1
     W=$D/apply/w; X=$D/apply/x; SYS=$D/apply/sys
+    # settings_apply now only trusts root or VeraHome (Batch A / S2). The fixture file is
+    # owned by the test user, so publish that uid and reproduce BusyBox stat -c on macOS.
+    printf '%s\n' "$(id -u)" > "$W/verahome.uid" || exit 1
+    if ! stat -c '%u' / >/dev/null 2>&1; then
+        stat() { case "$1:$2" in
+            -c:%u) command stat -f '%u' "$3" ;;
+            -c:%g) command stat -f '%g' "$3" ;;
+            -c:%h) command stat -f '%l' "$3" ;;
+            *) command stat "$@" ;;
+        esac; }
+    fi
     HALL_WAKE_NODE=$D/apply/hall; printf '1\n' > "$HALL_WAKE_NODE" || exit 1
     settings_conf_set() { printf '%s=%s\n' "$1" "$2" >> "$SYS/settings.conf"; }
     settings_load() { settings_read "$SYS/settings.conf"; }; settings_publish() { :; }
@@ -1814,6 +1825,16 @@ check_power_buttons() (
     grep -qx 'POWER_LONG=screenshot' "$X/settings" || exit 1
     grep -qx 'POWER_LONG_MS=2500' "$X/settings" || exit 1
     W=$D/w; X=$D/x
+    # Batch A / S2: settings.new is only trusted from root or VeraHome's uid.
+    printf '%s\n' "$(id -u)" > "$W/verahome.uid" || exit 1
+    if ! stat -c '%u' / >/dev/null 2>&1; then
+        stat() { case "$1:$2" in
+            -c:%u) command stat -f '%u' "$3" ;;
+            -c:%g) command stat -f '%g' "$3" ;;
+            -c:%h) command stat -f '%l' "$3" ;;
+            *) command stat "$@" ;;
+        esac; }
+    fi
     settings_conf_set() { printf '%s=%s\n' "$1" "$2" >> "$SYS/settings.conf"; }
     settings_load() { settings_read "$SYS/settings.conf"; }; settings_publish() { :; }
     epd_send() { :; }; epd_send_scroll() { :; }
@@ -2592,14 +2613,833 @@ b4_fixed "$DL" 'fallback200[0]' 'Dl HTTP 200 (no-Range) fallback lost'
 b4_fixed "$DL" 'ts.add(t);' 'Dl no longer completes the thread list before starting segments'
 b4_fixed "$DL" 'new Meter(usable(cands, slow).size() > 1)' 'Dl canSwitch from usable() lost'
 
-# 9. Development version bump (release scripts strip -.* -> 1.3.0).
-if [ "$(cat "$TOP/host/kobo/VERSION")" = "1.3.0-dev-kobo-libra2" ] &&
-    [ "$(sed 's/-.*//' "$TOP/host/kobo/VERSION")" = "1.3.0" ] &&
+
+# 16c. Batch A: P0 security & release-versioning regressions (S1-S5, R1).
+SET=$TOP/host/kobo/boot/lib/settings.sh
+LU=$TOP/host/kobo/boot/lib/localupdate.sh
+ST=$TOP/host/kobo/boot/lib/status.sh
+CMD=$TOP/host/kobo/boot/lib/cmd.sh
+BR=$TOP/tools/kobo/build-release.sh
+
+# -- A-S1: HostService authenticates EVERY ctl/ request at handle() entry -------------
+a_h_handle=$(awk '/^    private void handle\(String name\) \{/{f=1} f{print} f&&/^    \}$/{exit}' "$HS")
+a_h_stat=$(printf '%s\n' "$a_h_handle" | grep -n 'statTrustedCtl(f);' | head -1 | cut -d: -f1)
+a_h_tmp=$(printf '%s\n' "$a_h_handle" | grep -n 'name.endsWith(".tmp")' | head -1 | cut -d: -f1)
+a_h_app=$(printf '%s\n' "$a_h_handle" | grep -n 'if (name.equals("app"))' | head -1 | cut -d: -f1)
+a_h_storage=$(printf '%s\n' "$a_h_handle" | grep -n '} else if (name.equals("storage.notice"))' | head -1 | cut -d: -f1)
+a_h_notice=$(printf '%s\n' "$a_h_handle" | grep -n '} else if (name.startsWith("notice."))' | head -1 | cut -d: -f1)
+a_h_usb=$(printf '%s\n' "$a_h_handle" | grep -n '} else if (name.equals("usb.ask"))' | head -1 | cut -d: -f1)
+a_h_usbg=$(printf '%s\n' "$a_h_handle" | grep -n '} else if (name.equals("usb.gone"))' | head -1 | cut -d: -f1)
+a_h_lock=$(printf '%s\n' "$a_h_handle" | grep -n '} else if (name.equals("lock.reset"))' | head -1 | cut -d: -f1)
+a_h_act=$(printf '%s\n' "$a_h_handle" | grep -n '} else if (name.startsWith("act."))' | head -1 | cut -d: -f1)
+a_s1=1
+for a_h_x in "$a_h_stat" "$a_h_tmp" "$a_h_app" "$a_h_storage" "$a_h_notice" "$a_h_usb" "$a_h_usbg" "$a_h_lock" "$a_h_act"; do
+    [ -n "$a_h_x" ] || a_s1=0
+done
+if [ "$a_s1" = 1 ] && [ "$a_h_stat" -gt "$a_h_tmp" ] &&
+    [ "$a_h_stat" -lt "$a_h_app" ] && [ "$a_h_stat" -lt "$a_h_storage" ] &&
+    [ "$a_h_stat" -lt "$a_h_notice" ] && [ "$a_h_stat" -lt "$a_h_usb" ] &&
+    [ "$a_h_stat" -lt "$a_h_usbg" ] && [ "$a_h_stat" -lt "$a_h_lock" ] &&
+    [ "$a_h_stat" -lt "$a_h_act" ]; then
+    ok "S1 HostService: statTrustedCtl(f) runs at handle() entry before every ctl branch"
+else
+    fail "S1 HostService: a ctl branch (app/storage.notice/notice.*/usb.*/lock.reset/act.*) runs before the trust check"
+fi
+a_h_allow=$(printf '%s\n' "$a_h_handle" | grep -n 'if (!handled) return;' | head -1 | cut -d: -f1)
+a_h_file=$(printf '%s\n' "$a_h_handle" | grep -n 'File f = new File(HostLink.CTL + name);' | head -1 | cut -d: -f1)
+if [ -n "$a_h_allow" ] && [ -n "$a_h_file" ] && [ -n "$a_h_stat" ] &&
+    [ "$a_h_allow" -lt "$a_h_file" ] && [ "$a_h_allow" -lt "$a_h_stat" ]; then
+    ok "S1 HostService: non-consumed ctl names (cmd FIFO, status, settings.new, ...) return before exists/lstat"
+else
+    fail "S1 HostService: handle() still stats/deletes unhandled ctl names (cmd FIFO would be rejected/deleted)"
+fi
+if printf '%s' "$a_h_handle" | grep -qE 'name\.equals\("(cmd|status|storage|bt\.status|offlineupd\.result)"\)'; then
+    fail "S1 HostService: handle() allowlist includes a ctl name it does not consume"
+else
+    ok "S1 HostService: handle() allowlist is limited to the requests it actually consumes"
+fi
+a_h_null=$(printf '%s\n' "$a_h_handle" | grep -n 'if (st == null) return;' | head -1 | cut -d: -f1)
+if [ -n "$a_h_null" ] && [ "$a_h_null" -eq "$((a_h_stat + 1))" ]; then
+    ok "S1 HostService: a rejected ctl request returns before dispatch"
+else
+    fail "S1 HostService: a rejected ctl request is not returned on"
+fi
+if printf '%s' "$a_h_handle" | grep -q 'f.delete();'; then
+    fail "S1 HostService: handle() still uses bare f.delete() instead of deleteCtl(f)"
+elif [ "$(printf '%s\n' "$a_h_handle" | grep -cF 'statTrustedCtl(f);')" -eq 1 ] &&
+    printf '%s' "$a_h_handle" | grep -qF 'writeActAck(name, st.st_ino);'; then
+    ok "S1 HostService: deleteCtl() used consistently and act.* reuses the entry stat for the ack inode"
+else
+    fail "S1 HostService: act.* does not reuse the handle() stat for the ack inode"
+fi
+grep -qF 'handle("lock.reset");' "$HS" &&
+    ok "S1 HostService: startup lock.reset still goes through the authenticated handle()" ||
+    fail "S1 HostService: startup lock.reset dispatch lost"
+
+# -- A-S2: no legacy ctl triggers; settings.new is type/owner checked ------------------
+if grep -Eq '\$X/ctl/(diag|stop|restart|exit)([^.]|$)' "$WG"; then
+    fail "S2 watchdog: legacy ctl/diag|stop|restart|exit file triggers are still present"
+else
+    ok "S2 watchdog: exit/stop/restart/diag only via the authenticated cmd FIFO (no ctl file triggers)"
+fi
+grep -qF '[ -f "$X/ctl/settings.new" ] && settings_apply' "$WG" &&
+    ok "S2 watchdog: ctl/settings.new is still routed through settings_apply" ||
+    fail "S2 watchdog: ctl/settings.new handling lost"
+a_s_body=$(awk '/^settings_apply\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$SET")
+a_s_mv=$(printf '%s\n' "$a_s_body" | grep -n 'mv -f "$X/ctl/settings.new" "$sfile"' | head -1 | cut -d: -f1)
+a_s_type=$(printf '%s\n' "$a_s_body" | grep -n 'sfile_ok=1' | head -1 | cut -d: -f1)
+a_s_stat=$(printf '%s\n' "$a_s_body" | grep -n "su=\$(stat -c '%u' \"\$sfile\"" | head -1 | cut -d: -f1)
+a_s_uid=$(printf '%s\n' "$a_s_body" | grep -n 'W/verahome.uid' | head -1 | cut -d: -f1)
+a_s_log=$(printf '%s\n' "$a_s_body" | grep -n 'rejected untrusted settings.new' | head -1 | cut -d: -f1)
+if [ -n "$a_s_mv" ] && [ -n "$a_s_type" ] && [ -n "$a_s_stat" ] && [ -n "$a_s_uid" ] && [ -n "$a_s_log" ] &&
+    [ "$a_s_mv" -lt "$a_s_type" ] && [ "$a_s_type" -lt "$a_s_stat" ] && [ "$a_s_stat" -lt "$a_s_log" ]; then
+    ok "S2 settings_apply: request moved into root-owned \$W before regular-file/owner checks"
+else
+    fail "S2 settings_apply: settings.new is still trusted before the type/owner check (TOCTOU)"
+fi
+grep -qF 'type verahome_uid >/dev/null 2>&1' "$SET" &&
+    grep -qE "case \"\\\$vh_uid\" in ''\\|\\*\\[!0-9\\]\\*\\)" "$SET" &&
+    ok "S2 settings_apply: VeraHome UID read from verahome.uid with numeric validation + verahome_uid fallback" ||
+    fail "S2 settings_apply: VeraHome UID resolution/validation missing"
+grep -qF "sn=\$(stat -c '%h' \"\$sfile\"" "$SET" &&
+    grep -qF '[ "$sn" != 1 ]' "$SET" &&
+    grep -qF 'st.st_nlink == 1' "$HS" &&
+    ok "R3: settings_apply and statTrustedCtl reject hardlinked requests (nlink != 1)" ||
+    fail "R3: hardlink protection (st_nlink / stat %h) missing"
+
+check_a_settings_apply() (
+    set +eu
+    R=$T/settings-apply; W=$R/w; X=$R/x; SYS=$R/sys
+    rm -rf "$R"; mkdir -p "$W" "$X/ctl" "$SYS" || exit 1
+    . "$SET" || exit 1
+    LOG=$R/log; : > "$LOG"
+    t() { echo "$*" >> "$LOG"; }
+    settings_conf_set() { return 0; }
+    settings_load() { :; }
+    settings_publish() { :; }
+    epd_send() { :; }
+    epd_send_scroll() { :; }
+    skia_opt_sync() { :; }
+    gestures_write() { :; }
+    rotate_apply() { :; }
+    status_write() { :; }
+    FAKE_UID=0
+    FAKE_NLINK=1
+    stat() {
+        if [ "$1" = "-c" ] && [ "$2" = "%u" ]; then printf '%s\n' "$FAKE_UID"; return 0; fi
+        if [ "$1" = "-c" ] && [ "$2" = "%h" ]; then printf '%s\n' "$FAKE_NLINK"; return 0; fi
+        command stat "$@"
+    }
+    mk_settings() { printf 'KFB_CONTRAST=1.5\n' > "$X/ctl/settings.new"; }
+    # 1. symlink -> type rejection, logged with an unknown uid.
+    printf 'KFB_CONTRAST=1.5\n' > "$R/evil"
+    ln -s "$R/evil" "$X/ctl/settings.new"
+    settings_apply 2>/dev/null && exit 1
+    grep -qF 'rejected untrusted settings.new (uid=?)' "$LOG" || exit 1
+    [ ! -e "$W/settings.apply."* ] 2>/dev/null || exit 1
+    : > "$LOG"
+    # 2. regular file, foreign uid (9999) vs verahome.uid=4242 -> rejected.
+    mk_settings; printf '4242\n' > "$W/verahome.uid"; FAKE_UID=9999
+    settings_apply 2>/dev/null && exit 1
+    grep -qF 'rejected untrusted settings.new (uid=9999)' "$LOG" || exit 1
+    : > "$LOG"
+    # 3. host root (uid 0) -> accepted.
+    mk_settings; FAKE_UID=0
+    settings_apply 2>/dev/null || exit 1
+    # 3b. root-owned but hardlinked (nlink=2) -> rejected.
+    mk_settings; FAKE_UID=0; FAKE_NLINK=2
+    settings_apply 2>/dev/null && exit 1
+    grep -qF 'rejected untrusted settings.new (uid=0)' "$LOG" || exit 1
+    FAKE_NLINK=1
+    : > "$LOG"
+    # 4. VeraHome's own uid 4242 (from verahome.uid) -> accepted.
+    mk_settings; FAKE_UID=4242
+    settings_apply 2>/dev/null || exit 1
+    # 5. verahome.uid missing -> verahome_uid() fallback accepted.
+    rm -f "$W/verahome.uid"; verahome_uid() { printf '4242\n'; }
+    mk_settings; FAKE_UID=4242
+    settings_apply 2>/dev/null || exit 1
+    # 6. no trusted UID source at all -> only root accepted.
+    unset -f verahome_uid
+    mk_settings; FAKE_UID=4242
+    settings_apply 2>/dev/null && exit 1
+    grep -qF 'rejected untrusted settings.new (uid=4242)' "$LOG" || exit 1
+    # 7. non-numeric verahome.uid is ignored, not trusted.
+    printf 'not-a-uid\n' > "$W/verahome.uid"
+    mk_settings; FAKE_UID=4242
+    settings_apply 2>/dev/null && exit 1
+    mk_settings; FAKE_UID=0
+    settings_apply 2>/dev/null || exit 1
+    exit 0
+)
+if check_a_settings_apply; then
+    ok "S2 settings_apply fixture: symlink/foreign uid/hardlink rejected; root + VeraHome uid accepted; invalid uid ignored"
+else
+    fail "S2 settings_apply fixture: trust check accepted a symlink/foreign owner or rejected a trusted request"
+fi
+
+# -- A-S3: epd.c D-parser bounds, int64 clipping, malloc overflow guards ---------------
+a_d_block=$(awk '/sscanf\(line, "D %d %d %d %d %c"/{f=1} f{print} f&&/^            }$/{exit}' "$EPD")
+a_d_wh=$(printf '%s\n' "$a_d_block" | grep -n 'if (w <= 0 || h <= 0)' | head -1 | cut -d: -f1)
+a_d_i64=$(printf '%s\n' "$a_d_block" | grep -n 'long long dx0 = 0, dy0 = 0, dx1 = 0, dy1 = 0;' | head -1 | cut -d: -f1)
+a_d_clamp=$(printf '%s\n' "$a_d_block" | grep -n 'if (dx1 > LW) dx1 = LW;' | head -1 | cut -d: -f1)
+a_d_empty=$(printf '%s\n' "$a_d_block" | grep -n 'if (dx1 <= dx0 || dy1 <= dy0) d_bad = 1;' | head -1 | cut -d: -f1)
+a_d_box=$(printf '%s\n' "$a_d_block" | grep -n 'bx0 = cx0' | head -1 | cut -d: -f1)
+if [ -n "$a_d_wh" ] && [ -n "$a_d_i64" ] && [ -n "$a_d_clamp" ] && [ -n "$a_d_empty" ] && [ -n "$a_d_box" ] &&
+    [ "$a_d_i64" -lt "$a_d_clamp" ] && [ "$a_d_clamp" -lt "$a_d_empty" ] &&
+    [ "$a_d_empty" -lt "$a_d_box" ] &&
+    ! printf '%s' "$a_d_block" | grep -qE 'bx1 = x \+ w|if \(x \+ w > bx1\)'; then
+    ok "S3 epd.c: D rejects only w/h<=0, int64-clamps partial/stride-wide rects and merges clipped bounds"
+else
+    fail "S3 epd.c: D still drops partial rects or merges with overflowing x + w"
+fi
+grep -qF 'long long x0 = x, y0 = y, x1 = (long long)x + w, y1 = (long long)y + h;' "$EPD" &&
+    grep -qF 'if (x1 <= x0 || y1 <= y0) return 0;' "$EPD" &&
+    ok "S3 epd.c: push() clips with int64 x0/y0/x1/y1 before converting back to int" ||
+    fail "S3 epd.c: push() still clips with int x + w (signed overflow)"
+if [ "$(grep -cF 'SIZE_MAX / (size_t)h' "$EPD")" -ge 3 ]; then
+    ok "S3 epd.c: all three (size_t)w*h allocations have a SIZE_MAX overflow guard"
+else
+    fail "S3 epd.c: a malloc((size_t)w * (size_t)h) path is missing its overflow guard"
+fi
+grep -qF 'if (a < 0) a = 0;' "$EPD" && grep -qF 'if (b > LH) b = LH;' "$EPD" &&
+    ok "S3 epd.c: P command clamps ry0/ry1 to [0, LH] defensively" ||
+    fail "S3 epd.c: P command ry0/ry1 clamping lost"
+A_ZIG=$TOP/build/tools/ziglang/zig
+[ -x "$A_ZIG" ] || A_ZIG=$(command -v zig 2>/dev/null || true)
+A_FB=${FBINK_DIR:-$TOP/third_party/fbink}
+if [ -n "$A_ZIG" ] && [ -x "$A_ZIG" ] && [ -f "$A_FB/fbink.h" ]; then
+    mkdir -p "$T/zig-cache"
+    if ZIG_GLOBAL_CACHE_DIR="$T/zig-cache" ZIG_LOCAL_CACHE_DIR="$T/zig-cache" \
+        "$A_ZIG" cc -target arm-linux-musleabihf -mcpu=cortex_a9 -mfpu=neon -static -O2 -pthread \
+        -DFBINK_FOR_KOBO -DFBINK_MINIMAL -DFBINK_WITH_IMAGE -DFBINK_WITH_DRAW \
+        -I "$TOP/display" -I "$A_FB" -I "$A_FB/i2c-tools/include" \
+        -Wall -Wextra -c "$EPD" -o "$T/epd-arm.o" 2>"$T/epd-warn.txt"; then
+        if [ -s "$T/epd-warn.txt" ]; then
+            fail "S3 epd.c ARM compile emitted warnings: $(head -3 "$T/epd-warn.txt" | tr '\n' ' ')"
+        else
+            ok "S3 epd.c compiles warning-free for ARMv7 Cortex-A9 with Zig"
+        fi
+    else
+        fail "S3 epd.c ARM compile failed: $(head -3 "$T/epd-warn.txt" 2>/dev/null | tr '\n' ' ')"
+    fi
+else
+    ok "S3 epd.c ARM compile skipped (Zig/FBInk checkout not available)"
+fi
+
+# -- A-S5: /data/local/tmp + WeRead font extraction hardening --------------------------
+if grep -qE 'chmod 777 .*data/local/tmp' "$CT" "$SET" "$CMD"; then
+    fail "S5: a host script still chmods /data/local/tmp 777"
+else
+    ok "S5: /data/local/tmp is never chmod 777 (container/install/settings)"
+fi
+if grep -qF 'chown 0:0 "$R/data/local/tmp"' "$CT" &&
+    grep -qF 'chmod 755 "$R/data/local/tmp"' "$CT" &&
+    grep -qF 'chown 0:0 "$SYS/data/local/tmp"' "$CT" &&
+    grep -qF 'chmod 755 "$SYS/data/local/tmp"' "$CT"; then
+    ok "S5 container.sh: container /data/local/tmp forced root-owned 0755 (media dirs stay 777)"
+else
+    fail "S5 container.sh: /data/local/tmp ownership/mode hardening missing"
+fi
+grep -qF 'for _lt in "$SYS/data/local/tmp"/*' "$CT" &&
+    grep -qF 'rm -rf "$_lt"' "$CT" &&
+    grep -qF '"$SYS/data/local/tmp"/.vdinst.*' "$CT" &&
+    grep -qF '"$SYS/data/local/tmp"/.wv.*' "$CT" &&
+    grep -qF '"$SYS/data/local/tmp"/.kobo.*' "$CT" &&
+    grep -qF '"$SYS/data/local/tmp"/.wprof.*' "$CT" &&
+    grep -qF '"$SYS/data/local/tmp/kobo-fonts"/.font.*' "$CT" &&
+    ok "R3/R4 container.sh: sweeps planted entries + orphaned .vdinst/.wv/.kobo/.wprof/.font temps" ||
+    fail "R3/R4 container.sh: planted entries or orphaned temp files are not swept"
+IS=$TOP/host/kobo/boot/init-sysimg.sh
+if grep -qF 'chown 0:0 "$MP/data/local/tmp"' "$IS" &&
+    ! grep -qE 'chmod 777 .*data/local/tmp' "$IS"; then
+    ok "R3 init-sysimg.sh: /data/local/tmp root-owned 0755 (media dirs stay 777)"
+else
+    fail "R3 init-sysimg.sh: still creates a world-writable /data/local/tmp"
+fi
+if grep -qF 'mktemp "$SYS/data/local/tmp/.wv.XXXXXX"' "$AB" &&
+    grep -qF 'mktemp "$SYS/data/local/tmp/.vdinst.XXXXXX"' "$AB" &&
+    ! grep -qE '> \$SYS/data/local/tmp/webview-command-line|cp "\$f" \$SYS/data/local/tmp/vdinst.apk' "$AB"; then
+    ok "R3 afterboot.sh: webview-command-line and vdinst.apk use mktemp + chmod 644 + mv"
+else
+    fail "R3 afterboot.sh: fixed-path writes into /data/local/tmp remain"
+fi
+CP=$TOP/host/kobo/boot/lib/compile.sh
+if grep -qF 'mktemp "$SYS/data/local/tmp/.wprof.XXXXXX"' "$CP" &&
+    ! grep -qF 'touch "$wp_st"' "$CP"; then
+    ok "R3 compile.sh: WeRead profile stamp is replaced via mktemp + mv, not bare touch"
+else
+    fail "R3 compile.sh: profile stamp can follow a planted symlink/dir"
+fi
+if grep -qF '[ -L "$wr_dir" ] || [ ! -d "$wr_dir" ] ||' "$CT" &&
+    grep -qF 'stat -c '\''%u'\'' "$wr_dir"' "$CT" &&
+    grep -qF 'rm -rf "$wr_dir"' "$CT" &&
+    grep -qF '[ -L "$wr_font" ] && rm -f "$wr_font"' "$CT" &&
+    grep -qF 'mktemp "$wr_dir/.font.XXXXXX"' "$CT" &&
+    grep -qF 'rm -f "$wr_tmp"' "$CT"; then
+    ok "S5 container.sh: symlinked/app-owned kobo-fonts + font symlink purged, unique mktemp extraction"
+else
+    fail "S5 container.sh: WeRead font extraction can follow a planted symlink or use a fixed tmp name"
+fi
+if grep -qF 'chown 0:0 "$SYS/data/local/tmp"' "$SET" &&
+    grep -qF 'chmod 755 "$SYS/data/local/tmp"' "$SET" &&
+    [ "$(grep -cF 'mktemp "$SYS/data/local/tmp/.kobo.XXXXXX"' "$SET")" -ge 2 ] &&
+    grep -qF 'mv -f "$skia_tmp" "$SYS/data/local/tmp/kobo-skia-all"' "$SET" &&
+    grep -qF 'mv -f "$skia_tmp" "$SYS/data/local/tmp/kobo-font-gamma"' "$SET" &&
+    grep -qF 'rm -rf "$SYS/data/local/tmp/kobo-skia-all"' "$SET" &&
+    grep -qF '[ -d "$SYS/data/local/tmp/kobo-font-gamma" ]' "$SET"; then
+    ok "S5 settings.sh: root-owned 0755 tmp and atomic kobo-skia-all/kobo-font-gamma writes (dirs too)"
+else
+    fail "S5 settings.sh: skia/font-gamma files are still written through a fixed/symlinked path"
+fi
+check_a_skia() (
+    set +eu
+    R=$T/skia-sync; SYS=$R/sys
+    rm -rf "$R"; mkdir -p "$SYS/data/local/tmp" "$R/victim" || exit 1
+    a_smode() { if stat -c '%a' "$1" >/dev/null 2>&1; then stat -c '%a' "$1"; else stat -f '%Lp' "$1"; fi; }
+    chmod 777 "$SYS/data/local/tmp"
+    printf 'victim\n' > "$R/victim/target"
+    ln -s "$R/victim/target" "$SYS/data/local/tmp/kobo-skia-all"
+    ln -s "$R/victim/target" "$SYS/data/local/tmp/kobo-font-gamma"
+    . "$SET" || exit 1
+    KFB_SKIA_OPT=1; KFB_FONT_GAMMA=3
+    skia_opt_sync 2>/dev/null || exit 1
+    [ "$(cat "$R/victim/target")" = victim ] || exit 1
+    [ ! -L "$SYS/data/local/tmp/kobo-skia-all" ] || exit 1
+    [ ! -L "$SYS/data/local/tmp/kobo-font-gamma" ] || exit 1
+    [ "$(cat "$SYS/data/local/tmp/kobo-skia-all")" = 1 ] || exit 1
+    [ "$(cat "$SYS/data/local/tmp/kobo-font-gamma")" = 3 ] || exit 1
+    [ "$(a_smode "$SYS/data/local/tmp/kobo-skia-all")" = 644 ] || exit 1
+    [ "$(a_smode "$SYS/data/local/tmp/kobo-font-gamma")" = 644 ] || exit 1
+    [ "$(a_smode "$SYS/data/local/tmp")" = 755 ] || exit 1
+    # Planted directories must be replaced by regular 0644 files.
+    rm -f "$SYS/data/local/tmp/kobo-skia-all" "$SYS/data/local/tmp/kobo-font-gamma"
+    mkdir -p "$SYS/data/local/tmp/kobo-skia-all/sub" "$SYS/data/local/tmp/kobo-font-gamma/sub" || exit 1
+    KFB_SKIA_OPT=1; KFB_FONT_GAMMA=1
+    skia_opt_sync 2>/dev/null || exit 1
+    [ -f "$SYS/data/local/tmp/kobo-skia-all" ] && [ ! -d "$SYS/data/local/tmp/kobo-skia-all" ] || exit 1
+    [ -f "$SYS/data/local/tmp/kobo-font-gamma" ] && [ ! -d "$SYS/data/local/tmp/kobo-font-gamma" ] || exit 1
+    [ "$(cat "$SYS/data/local/tmp/kobo-skia-all")" = 1 ] || exit 1
+    [ "$(cat "$SYS/data/local/tmp/kobo-font-gamma")" = 1 ] || exit 1
+    # KFB_SKIA_OPT=0 must remove a planted directory too.
+    rm -f "$SYS/data/local/tmp/kobo-skia-all"; mkdir -p "$SYS/data/local/tmp/kobo-skia-all/sub" || exit 1
+    KFB_SKIA_OPT=0; KFB_FONT_GAMMA=2
+    skia_opt_sync 2>/dev/null || exit 1
+    [ ! -e "$SYS/data/local/tmp/kobo-skia-all" ] || exit 1
+    [ "$(cat "$SYS/data/local/tmp/kobo-font-gamma")" = 2 ] || exit 1
+    exit 0
+)
+if check_a_skia; then
+    ok "S5 skia_opt_sync fixture: 0755 tmp, symlink/dir targets replaced, atomic 0644 writes, KFB_SKIA_OPT=0 removes dirs"
+else
+    fail "S5 skia_opt_sync fixture: symlink replacement/mode/atomic write misbehaves"
+fi
+
+# -- A-S4/R1: vdsign Ed25519 + pre-release versioning end-to-end ----------------------
+grep -qF 'build-exe "$TOP/tools/kobo/vdsign.zig"' "$TOP/tools/kobo/build-kobo-bin.sh" &&
+    grep -qF -- '-target arm-linux-musleabihf -mcpu=cortex_a9 -OReleaseSmall -fstrip' "$TOP/tools/kobo/build-kobo-bin.sh" &&
+    ok "S4 build-kobo-bin.sh cross-compiles vdsign for ARMv7" ||
+    fail "S4 build-kobo-bin.sh does not cross-compile vdsign"
+if sed -n '/^for b in /p' "$TOP/tools/kobo/deploy-kobo.sh" | grep -qw vdsign &&
+    ! grep -qF '[ -x "$BIN_DIR/vdsign" ]' "$TOP/tools/kobo/deploy-kobo.sh"; then
+    ok "R4 deploy-kobo.sh requires vdsign in the required-binary loop"
+else
+    fail "R4 deploy-kobo.sh still treats vdsign as optional"
+fi
+if sed -n '/^REQ_BINS="/,/^"$/p' "$BR" | grep -qx 'vdsign' &&
+    grep -qF '"$vd/bin/vdsign"' "$BR"; then
+    ok "S4 build-release.sh requires vdsign and installs it 0755"
+else
+    fail "S4 build-release.sh REQ_BINS/chmod does not cover vdsign"
+fi
+grep -qF "! -path './SHA256SUMS.sig'" "$BR" &&
+    grep -qF "*.key" "$BR" &&
+    ok "S4 build-release.sh excludes SHA256SUMS.sig from the sum and '*.key' from releases" ||
+    fail "S4 build-release.sh can leak a private key or checksum the signature file"
+grep -qF 'sig_tmp=$root/SHA256SUMS.sig.tmp' "$BR" &&
+    grep -qF '"$VDSIGN_HOST" sign "$SIGN_KEY" "$vd/SHA256SUMS" "$sig_tmp"' "$BR" &&
+    grep -qF '"$VDSIGN_HOST" verify "$vd/boot/release.pub" "$vd/SHA256SUMS" "$sig_tmp"' "$BR" &&
+    grep -qF 'SHA256SUMS-Ed25519-Sig: %s' "$BR" &&
+    grep -qF '>> "$root/README-INSTALL.txt"' "$BR" &&
+    grep -qF 'must not live inside the v1.2.0-compatible payload' "$BR" &&
+    ok "R3 build-release.sh signs outside \$vd, appends the README Ed25519 trailer, and audits both" ||
+    fail "R3 build-release.sh can put SHA256SUMS.sig inside the 1.2.0-incompatible payload"
+grep -qF 'ALLOW_UNSIGNED=0' "$LU" &&
+    ! grep -qF 'ALLOW_UNSIGNED=${ALLOW_UNSIGNED' "$LU" &&
+    grep -qx '        --allow-unsigned) ALLOW_UNSIGNED=1 ;;' "$LU" &&
+    ok "S4 localupdate.sh: signature bypass is CLI-flag only (never inherited from the launcher env)" ||
+    fail "S4 localupdate.sh: ALLOW_UNSIGNED can be inherited from the environment"
+grep -qF '[ -x "$VD/bin/vdsign" ]' "$LU" &&
+    grep -qF '[ ! -L "$VD/boot/release.pub" ]' "$LU" &&
+    grep -qF 'SHA256SUMS-Ed25519-Sig: [0-9a-f]{128}' "$LU" &&
+    grep -qF '"$VD/bin/vdsign" verify "$VD/boot/release.pub" "$SRC/SHA256SUMS" "$_lu_sig"' "$LU" &&
+    grep -qF 'never fall back to README' "$LU" &&
+    ok "R3 localupdate.sh accepts SRC-sig or README trailer, never falling back from an invalid SRC-sig" ||
+    fail "R3 localupdate.sh signature policy is missing the README fallback/no-fallback rule"
+if grep -qF '"$SRC/boot/release.pub"' "$LU" "$CMD"; then
+    fail "S4 localupdate/cmd verifies against the untrusted zip's release.pub"
+else
+    ok "S4 localupdate/cmd never trust the zip's own release.pub"
+fi
+grep -qF 'offlineupd_verify_zip() { # $1 = zip path, $2 = expected version' "$CMD" &&
+    grep -qF 'if ! offlineupd_verify_zip "$od_p" "$od_v"; then' "$CMD" &&
+    grep -qF '"$_ov_msha" = "$_ov_want_msha"' "$CMD" &&
+    grep -qF '"$_ov_mver" = "$_ov_want"' "$CMD" &&
+    ok "R3 cmd.sh verifies signatures + manifest hash/version before staging or restart" ||
+    fail "R3 cmd.sh offlineupd_verify_zip gate/manifest binding missing"
+a_ov_call=$(grep -n 'if ! offlineupd_verify_zip "$od_p" "$od_v"' "$CMD" | head -1 | cut -d: -f1)
+a_ov_cp=$(grep -n 'cp "$od_p" "$od_dst.tmp"' "$CMD" | head -1 | cut -d: -f1)
+a_ov_rs=$(grep -n '^    do_restart$' "$CMD" | head -1 | cut -d: -f1)
+if [ -n "$a_ov_call" ] && [ -n "$a_ov_cp" ] && [ -n "$a_ov_rs" ] &&
+    [ "$a_ov_call" -lt "$a_ov_cp" ] && [ "$a_ov_call" -lt "$a_ov_rs" ]; then
+    ok "S4 cmd.sh signature gate runs before copying from Download and before do_restart"
+else
+    fail "S4 cmd.sh signature gate is after staging/restart"
+fi
+grep -qF 'ou.sig.cache' "$ST" &&
+    grep -qF 'stat -c '\''%Y|%Z|%s|%i'\''' "$ST" &&
+    grep -qF 'offline_upd_sig_ok "$_f" "$_v" || continue' "$ST" &&
+    grep -qF '_os_key="$_os_f|$_os_v|$_os_st|$_os_pub"' "$ST" &&
+    grep -qF '"$_os_msha" = "$_os_want_msha"' "$ST" &&
+    grep -qF '"$_os_mver" = "$_os_v"' "$ST" &&
+    ok "R3 status.sh binds manifest hash+version and keys the cache on version/mtime/ctime/size/ino" ||
+    fail "R3 status.sh offline_upd_find signature/manifest/cache policy missing"
+grep -qF 'head -c 1048577' "$CMD" && grep -qF 'head -c 513' "$CMD" &&
+    grep -qF 'head -c 1048577' "$ST" && grep -qF 'head -c 513' "$ST" &&
+    ok "R2: unzip -p output is capped at 1 MiB + 1 / 512 B + 1 in cmd.sh and status.sh" ||
+    fail "R2: zip-bomb cap missing from cmd.sh/status.sh signature extraction"
+grep -qF 'grep -Fx "ok|$_os_key"' "$ST" &&
+    grep -qF 'grep -Fx "bad|$_os_key"' "$ST" &&
+    grep -qF '_os_nocache=1' "$ST" &&
+    grep -qF "in *'|'*)" "$ST" &&
+    ok "R2: signature cache uses exact-line matches and bypasses paths containing '|'" ||
+    fail "R2: signature cache is still substring-matched or cannot handle '|' paths"
+
+# pre-release version semantics (localupdate + status must agree)
+eval "$(awk '/^norm_ver\(\)/,/^}/' "$LU")"
+eval "$(awk '/^ver_gt\(\)/,/^}/' "$LU")"
+eval "$(awk '/^vd_norm_ver\(\)/,/^}/' "$ST")"
+eval "$(awk '/^vd_ver_gt\(\)/,/^}/' "$ST")"
+a_r1=1
+[ "$(norm_ver 1.3.0-dev-kobo-libra2)" = "1.3.0-dev" ] || a_r1=0
+[ "$(norm_ver 1.3.0-kobo-libra2)" = "1.3.0" ] || a_r1=0
+[ "$(norm_ver 1.3.0)" = "1.3.0" ] || a_r1=0
+[ "$(vd_norm_ver 1.3.0-dev-kobo-libra2)" = "1.3.0-dev" ] || a_r1=0
+ver_gt 1.3.0 1.3.0-dev || a_r1=0
+ver_gt 1.3.0-dev 1.3.0 && a_r1=0
+ver_gt 1.3.0 1.3.0 && a_r1=0
+vd_ver_gt 1.3.0 1.3.0-dev || a_r1=0
+vd_ver_gt 1.3.0-dev 1.3.0 && a_r1=0
+vd_ver_gt 1.3.0 1.3.0 && a_r1=0
+ver_gt 1.3.0-dev 1.2.9 || a_r1=0
+ver_gt 1.3.0-rc.1 1.3.0-rc || a_r1=0
+[ "$a_r1" = 1 ] &&
+    ok "R1 ver_gt/vd_ver_gt: 1.3.0 > 1.3.0-dev, !(1.3.0-dev > 1.3.0), 1.3.0 == 1.3.0, pre-release tags kept" ||
+    fail "R1 pre-release ordering/normalization is wrong or inconsistent between localupdate.sh and status.sh"
+for a_zipn in Veradroid-Libra2-1.3.0-upgrade.zip Veradroid-Libra2-1.3.0-dev-upgrade.zip \
+              Veradroid-Libra2-1.3.0-20261204-upgrade.zip Veradroid-Libra2-1.3.0-full.zip; do
+    a_zv=$(printf '%s' "$a_zipn" | sed -n 's/^[Vv]era[Dd]roid-\([Kk]obo-\)\{0,1\}[Ll]ibra2-\([0-9][0-9.]*\(-[a-zA-Z0-9][a-zA-Z0-9._]*\)\{0,1\}\)-upgrade\.zip$/\2/p')
+    [ -n "$a_zv" ] || a_zv=$(printf '%s' "$a_zipn" | sed -n 's/^[Vv]era[Dd]roid-\([Kk]obo-\)\{0,1\}[Ll]ibra2-\([0-9][0-9.]*\(-[a-zA-Z0-9][a-zA-Z0-9._]*\)\{0,1\}\)-full\.zip$/\2/p')
+    [ -n "$a_zv" ] || a_zv=$(printf '%s' "$a_zipn" | sed -n 's/^[Vv]era[Dd]roid-\([Kk]obo-\)\{0,1\}[Ll]ibra2-\([0-9][0-9.]*\(-[a-zA-Z0-9][a-zA-Z0-9._]*\)\{0,1\}\)\.zip$/\2/p')
+    case "$a_zipn:$a_zv" in
+        *1.3.0-upgrade.zip:1.3.0|*1.3.0-dev-upgrade.zip:1.3.0-dev|\
+        *1.3.0-20261204-upgrade.zip:1.3.0-20261204|*1.3.0-full.zip:1.3.0) ;;
+        *) fail "R1 find_best_zip version parsing wrong for $a_zipn (got '$a_zv')" ;;
+    esac
+done
+grep -qF 'mver=$(norm_ver "$mver")' "$LU" &&
+    ! grep -qF 'mver=${mver%%-*}' "$LU" &&
+    ok "R1 localupdate.sh normalizes manifest version without truncating pre-release tags" ||
+    fail "R1 localupdate.sh still truncates the manifest pre-release tag"
+
+# build-release must refuse 1.3.0-dev unless ALLOW_DEV=1, then keep the exact VER.
+if ALLOW_DEV=0 sh "$BR" "$T/rel-out" >"$T/br.log" 2>&1; then
+    fail "R1 build-release.sh packaged the dev pre-release without ALLOW_DEV=1"
+elif grep -qF "refusing to package pre-release version '1.3.0-dev'" "$T/br.log"; then
+    ok "R1 build-release.sh refuses pre-release 1.3.0-dev unless ALLOW_DEV=1"
+else
+    fail "R1 build-release.sh pre-release refusal message missing: $(head -2 "$T/br.log" | tr '\n' ' ')"
+fi
+if ALLOW_DEV=1 sh "$BR" "$T/rel-out" >"$T/br2.log" 2>&1; then
+    fail "R1 build-release.sh unexpectedly succeeded without LEGACY_DIR/KMOD_DIR"
+elif grep -q 'set LEGACY_DIR' "$T/br2.log"; then
+    ok "R1 build-release.sh ALLOW_DEV=1 keeps VER=1.3.0-dev and proceeds to payload checks"
+else
+    fail "R1 build-release.sh ALLOW_DEV=1 did not reach the LEGACY_DIR check: $(head -2 "$T/br2.log" | tr '\n' ' ')"
+fi
+# R3 nit: VER must match the updater's parser (no '-' inside a pre-release / '+build').
+A_BR=$T/r3-build-release
+rm -rf "$A_BR"; mkdir -p "$A_BR/tools/kobo" "$A_BR/host/kobo" || fail "R3 build-release fixture setup failed"
+cp "$BR" "$A_BR/tools/kobo/build-release.sh" || fail "R3 build-release copy failed"
+for a_badver in 1.3.0-rc-1 1.3.0+exp; do
+    printf '%s-kobo-libra2\n' "$a_badver" > "$A_BR/host/kobo/VERSION"
+    if ALLOW_DEV=1 sh "$A_BR/tools/kobo/build-release.sh" "$A_BR/out" >"$A_BR/bad.log" 2>&1; then
+        fail "R3 build-release.sh accepted unparseable version $a_badver"
+    elif grep -q "invalid version '$a_badver'" "$A_BR/bad.log"; then
+        ok "R3 build-release.sh rejects unparseable version $a_badver"
+    else
+        fail "R3 build-release.sh did not report invalid version $a_badver: $(head -2 "$A_BR/bad.log" | tr '\n' ' ')"
+    fi
+done
+
+A=$T/batch-a
+if [ -n "$A_ZIG" ] && [ -x "$A_ZIG" ] && command -v zip >/dev/null 2>&1 && command -v unzip >/dev/null 2>&1 &&
+    command -v sha256sum >/dev/null 2>&1; then
+    rm -rf "$A"; mkdir -p "$A/zips" "$A/vd/update" "$A/vd/boot/lib" "$A/vd/bin" "$A/vd/logs" "$A/w"
+    A_BUILD=0
+    if ZIG_GLOBAL_CACHE_DIR="$T/zig-cache" ZIG_LOCAL_CACHE_DIR="$T/zig-cache" \
+        "$A_ZIG" build-exe -OReleaseSmall "$TOP/tools/kobo/vdsign.zig" -femit-bin="$A/vdsign-host" 2>"$A/vdsign.err"; then
+        A_BUILD=1
+    else
+        fail "S4 vdsign.zig host compile failed: $(head -3 "$A/vdsign.err" | tr '\n' ' ')"
+    fi
+    if [ "$A_BUILD" = 1 ]; then
+        a_mode() { if stat -c '%a' "$1" >/dev/null 2>&1; then stat -c '%a' "$1"; else stat -f '%Lp' "$1"; fi; }
+        a_okgen=1
+        "$A/vdsign-host" keygen "$A/key1" "$A/key1.pub" || a_okgen=0
+        "$A/vdsign-host" keygen "$A/key2" "$A/key2.pub" || a_okgen=0
+        [ "$(wc -c < "$A/key1" | tr -d ' ')" = 65 ] || a_okgen=0
+        [ "$(wc -c < "$A/key1.pub" | tr -d ' ')" = 65 ] || a_okgen=0
+        [ "$(a_mode "$A/key1")" = 600 ] || a_okgen=0
+        [ "$(a_mode "$A/key1.pub")" = 644 ] || a_okgen=0
+        case "$(head -c 64 "$A/key1")" in *[!0-9a-f]*) a_okgen=0 ;; esac
+        [ "$a_okgen" = 1 ] &&
+            ok "S4 vdsign keygen: 32-byte seed/public key as 64 lowercase hex, 0600/0644 modes" ||
+            fail "S4 vdsign keygen output format/mode is wrong"
+        a_kg=0
+        "$A/vdsign-host" keygen "$A/key1" "$A/key1.pub" >/dev/null 2>&1 || a_kg=$?
+        a_kgf=0
+        "$A/vdsign-host" keygen --force "$A/key1" "$A/key1.pub" >/dev/null 2>&1 || a_kgf=$?
+        [ "$a_kg" = 2 ] && [ "$a_kgf" = 0 ] &&
+            ok "S4 vdsign keygen refuses overwrite without --force and replaces with --force" ||
+            fail "S4 vdsign keygen overwrite policy is wrong (rc=$a_kg/$a_kgf)"
+        printf 'batch-a payload\n' > "$A/msg"
+        printf 'batch-a payload!\n' > "$A/msg-bad"
+        "$A/vdsign-host" sign "$A/key1" "$A/msg" "$A/sig" || fail "S4 vdsign sign failed"
+        [ "$(wc -c < "$A/sig" | tr -d ' ')" = 129 ] &&
+            ok "S4 vdsign sign writes a 64-byte signature as 128 lowercase hex + newline" ||
+            fail "S4 vdsign signature encoding length is wrong"
+        a_rv=0; "$A/vdsign-host" verify "$A/key1.pub" "$A/msg" "$A/sig" >/dev/null 2>&1 || a_rv=$?
+        a_rt=0; "$A/vdsign-host" verify "$A/key1.pub" "$A/msg-bad" "$A/sig" >/dev/null 2>&1 || a_rt=$?
+        a_rw=0; "$A/vdsign-host" verify "$A/key2.pub" "$A/msg" "$A/sig" >/dev/null 2>&1 || a_rw=$?
+        head -c 64 "$A/sig" > "$A/sig.short"
+        a_rf=0; "$A/vdsign-host" verify "$A/key1.pub" "$A/msg" "$A/sig.short" >/dev/null 2>&1 || a_rf=$?
+        printf '%0128d\n' 0 > "$A/sig.zeros"
+        a_rz=0; "$A/vdsign-host" verify "$A/key1.pub" "$A/msg" "$A/sig.zeros" >/dev/null 2>&1 || a_rz=$?
+        if [ "$a_rv" = 0 ] && [ "$a_rt" = 1 ] && [ "$a_rw" = 1 ] && [ "$a_rf" = 2 ] && [ "$a_rz" = 1 ]; then
+            ok "S4 vdsign verify: valid=0, tampered/wrong-key/invalid=1, malformed=2"
+        else
+            fail "S4 vdsign verify exit codes wrong (valid=$a_rv tampered=$a_rt wrongkey=$a_rw malformed=$a_rf zeros=$a_rz)"
+        fi
+
+        # --- localupdate install E2E on a mock $VD ---
+        cp "$TOP/host/kobo/boot/lib/common.sh" "$A/vd/boot/lib/common.sh"
+        printf '1.3.0-dev-kobo-libra2\n' > "$A/vd/VERSION"
+        printf '#!/bin/sh\necho old\n' > "$A/vd/boot/veradroid.sh"
+        cp "$A/vdsign-host" "$A/vd/bin/vdsign"; chmod 755 "$A/vd/bin/vdsign"
+        cp "$A/key1.pub" "$A/vd/boot/release.pub"
+        sed "s#^W=/tmp/veradroid#W=$A/w#" "$LU" > "$A/localupdate.sh"
+        cat > "$A/run-localupdate.sh" <<'AEOF'
+#!/bin/sh
+A=$1; shift
+stat() {
+    if [ "$1" = "-c" ] && [ "$2" = "%s" ]; then
+        wc -c < "$3" | tr -d ' '
+    else
+        command stat "$@"
+    fi
+}
+. "$A/localupdate.sh"
+AEOF
+        a_sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
+        a_mkzip() { # $1 = tree, $2 = version
+            rm -rf "$1"
+            mkdir -p "$1/.adds/Veradroid-Libra2/boot" || return 1
+            printf '{"product":"veradroid-kobo-libra2","version":"%s"}\n' "$2" > "$1/.adds/Veradroid-Libra2/manifest.json" || return 1
+            printf '%s-kobo-libra2\n' "$2" > "$1/.adds/Veradroid-Libra2/VERSION" || return 1
+            printf '#!/bin/sh\necho %s\n' "$2" > "$1/.adds/Veradroid-Libra2/boot/veradroid.sh" || return 1
+            printf 'Veradroid installer readme (test fixture)\n' > "$1/README-INSTALL.txt" || return 1
+            ( cd "$1/.adds/Veradroid-Libra2" &&
+              find . -type f ! -name SHA256SUMS ! -name SHA256SUMS.sig | LC_ALL=C sort |
+              while IFS= read -r a_f; do a_sha "${a_f#./}"; done > SHA256SUMS ) || return 1
+        }
+        a_sign_readme() { # $1 = tree, $2 = key
+            _asig_tmp=$1/.readme-sig.tmp
+            _asig_hex=
+            "$A/vdsign-host" sign "$2" "$1/.adds/Veradroid-Libra2/SHA256SUMS" "$_asig_tmp" || return 1
+            _asig_hex=$(tr -d '\r\n' < "$_asig_tmp") || return 1
+            rm -f "$_asig_tmp"
+            case "$_asig_hex" in ''|*[!0-9a-f]*) return 1 ;; esac
+            [ "${#_asig_hex}" = 128 ] || return 1
+            printf 'SHA256SUMS-Ed25519-Sig: %s\n' "$_asig_hex" >> "$1/README-INSTALL.txt" || return 1
+        }
+        a_sign_src() { # $1 = tree, $2 = key
+            "$A/vdsign-host" sign "$2" "$1/.adds/Veradroid-Libra2/SHA256SUMS" \
+                "$1/.adds/Veradroid-Libra2/SHA256SUMS.sig" || return 1
+        }
+        a_pkg() { # $1 = version, $2 = key, $3 = zip name, $4 = readme|srcsig|none
+            a_mkzip "$A/tree-$1-$3" "$1" || return 1
+            case "$4" in
+                readme) a_sign_readme "$A/tree-$1-$3" "$2" || return 1 ;;
+                srcsig) a_sign_src "$A/tree-$1-$3" "$2" || return 1 ;;
+                emptysig) a_sign_readme "$A/tree-$1-$3" "$2" &&
+                    : > "$A/tree-$1-$3/.adds/Veradroid-Libra2/SHA256SUMS.sig" || return 1 ;;
+                none) ;;
+                *) return 1 ;;
+            esac
+            ( cd "$A/tree-$1-$3" && zip -q -r -X "$A/zips/$3" .adds README-INSTALL.txt ) || return 1
+        }
+        a_pkg 1.3.1 "" "Veradroid-Libra2-1.3.1-upgrade.zip" none &&
+        a_pkg 1.3.2 "$A/key2" "Veradroid-Libra2-1.3.2-upgrade.zip" readme &&
+        a_pkg 1.3.0 "$A/key1" "Veradroid-Libra2-1.3.0-upgrade.zip" readme &&
+        a_pkg 1.3.3 "$A/key1" "Veradroid-Libra2-1.3.3-upgrade.zip" srcsig &&
+        a_pkg 1.4.0 "" "Veradroid-Libra2-1.4.0-upgrade.zip" none &&
+        a_pkg 1.3.6 "$A/key1" "Veradroid-Libra2-1.3.6-upgrade.zip" readme &&
+        a_pkg 1.3.7 "$A/key1" "Veradroid-Libra2-1.3.7-upgrade.zip" emptysig &&
+        cp "$A/zips/Veradroid-Libra2-1.3.0-upgrade.zip" "$A/zips/Veradroid-Libra2-9.9.9-upgrade.zip" &&
+        a_mkzip "$A/tree-tamper" 1.3.4 &&
+        a_sign_readme "$A/tree-tamper" "$A/key1" &&
+        printf '{"product":"veradroid-kobo-libra2","version":"1.3.5"}\n' > "$A/tree-tamper/.adds/Veradroid-Libra2/manifest.json" &&
+        ( cd "$A/tree-tamper" && zip -q -r -X "$A/zips/Veradroid-Libra2-1.3.4-upgrade.zip" .adds README-INSTALL.txt ) ||
+            fail "R3 fixture packaging failed"
+
+        # 1.2.0 compatibility: every payload file is listed in SHA256SUMS and no
+        # SHA256SUMS.sig hides inside $vd.
+        a_zip0=$A/zips/Veradroid-Libra2-1.3.0-upgrade.zip
+        if unzip -Z1 "$a_zip0" | grep -q '^\.adds/Veradroid-Libra2/SHA256SUMS\.sig$'; then
+            fail "R3 packaging: SHA256SUMS.sig is inside the 1.2.0-incompatible payload"
+        else
+            unzip -Z1 "$a_zip0" | sed -n 's#^\.adds/Veradroid-Libra2/##p' | grep -v '/$' | grep -v '^$' | grep -v '^SHA256SUMS$' |
+                LC_ALL=C sort > "$A/layout.files"
+            cut -c67- "$A/tree-1.3.0-Veradroid-Libra2-1.3.0-upgrade.zip/.adds/Veradroid-Libra2/SHA256SUMS" |
+                LC_ALL=C sort > "$A/layout.listed"
+            cmp -s "$A/layout.files" "$A/layout.listed" &&
+                ok "R3 packaging: 1.2.0-compatible \$vd file set (README trailer, no SHA256SUMS.sig inside)" ||
+                fail "R3 packaging: \$vd files do not match SHA256SUMS (v1.2.0 would reject)"
+        fi
+
+        a_install() { # $1 = zip
+            rm -f "$A/vd/update"/Veradroid-Libra2-*.zip* "$A/vd/update"/.target*
+            cp "$1" "$A/vd/update/" || return 1
+            ( cd "$A" && VD="$A/vd" sh "$A/run-localupdate.sh" "$A" install --quiet ) >/dev/null 2>&1
+        }
+        a_install_target() { # $1 = basename, $2 = zip file
+            rm -f "$A/vd/update"/Veradroid-Libra2-*.zip* "$A/vd/update"/.target*
+            cp "$2" "$A/vd/update/$1" || return 1
+            printf '%s\n' "$1" > "$A/vd/update/.target" || return 1
+            ( cd "$A" && VD="$A/vd" sh "$A/run-localupdate.sh" "$A" install --quiet ) >/dev/null 2>&1
+        }
+        a_e2e=1
+        a_rc=0; a_install_target "Veradroid-Libra2-1.3.1-upgrade.zip" \
+            "$A/zips/Veradroid-Libra2-1.3.1-upgrade.zip" || a_rc=$?
+        [ "$a_rc" = 1 ] || a_e2e=0
+        grep -q '^result=failed$' "$A/vd/update/result.txt" 2>/dev/null || a_e2e=0
+        grep -q 'reason=升级包数字签名无效或缺失' "$A/vd/update/result.txt" 2>/dev/null || a_e2e=0
+        [ "$(cat "$A/vd/VERSION")" = "1.3.0-dev-kobo-libra2" ] || a_e2e=0
+        # An inherited ALLOW_UNSIGNED=1 (launcher environment) must NOT bypass the check.
+        rm -f "$A/vd/update"/Veradroid-Libra2-*.zip* "$A/vd/update"/.target*
+        cp "$A/zips/Veradroid-Libra2-1.3.1-upgrade.zip" "$A/vd/update/" || a_e2e=0
+        printf 'Veradroid-Libra2-1.3.1-upgrade.zip\n' > "$A/vd/update/.target" || a_e2e=0
+        a_rc=0
+        ( cd "$A" && ALLOW_UNSIGNED=1 VD="$A/vd" sh "$A/run-localupdate.sh" "$A" install --quiet ) >/dev/null 2>&1 || a_rc=$?
+        [ "$a_rc" = 1 ] || a_e2e=0
+        [ "$(cat "$A/vd/VERSION")" = "1.3.0-dev-kobo-libra2" ] || a_e2e=0
+        a_rc=0; a_install_target "Veradroid-Libra2-1.3.2-upgrade.zip" \
+            "$A/zips/Veradroid-Libra2-1.3.2-upgrade.zip" || a_rc=$?
+        [ "$a_rc" = 1 ] || a_e2e=0
+        grep -q '^result=failed$' "$A/vd/update/result.txt" 2>/dev/null || a_e2e=0
+        [ "$(cat "$A/vd/VERSION")" = "1.3.0-dev-kobo-libra2" ] || a_e2e=0
+        [ "$a_e2e" = 1 ] &&
+            ok "R3 E2E: unsigned + wrong-key README-trailer zips rejected; VERSION untouched" ||
+            fail "R3 E2E: unsigned/wrong-key package was not rejected before touching \$VD"
+        a_rc=0; a_install "$A/zips/Veradroid-Libra2-1.3.0-upgrade.zip" || a_rc=$?
+        a_ok=1
+        [ "$a_rc" = 0 ] || a_ok=0
+        grep -q '^result=ok$' "$A/vd/update/result.txt" 2>/dev/null || a_ok=0
+        [ "$(cat "$A/vd/VERSION")" = "1.3.0-kobo-libra2" ] || a_ok=0
+        grep -q '1.3.0' "$A/vd/boot/veradroid.sh" 2>/dev/null || a_ok=0
+        [ "$a_ok" = 1 ] &&
+            ok "R3 E2E: README-trailer signed 1.3.0 upgrades 1.3.0-dev-kobo-libra2 -> 1.3.0" ||
+            fail "R3 E2E: README-trailer signed 1.3.0 did not upgrade the dev install"
+        a_rc=0; a_install "$A/zips/Veradroid-Libra2-1.3.0-upgrade.zip" || a_rc=$?
+        [ "$a_rc" = 3 ] && grep -q '^result=skipped$' "$A/vd/update/result.txt" 2>/dev/null &&
+            ok "R1 E2E: re-running the same signed 1.3.0 returns exit 3 (skipped, not-newer)" ||
+            fail "R1 E2E: same-version re-run did not skip with exit 3 (rc=$a_rc)"
+        # R4: build the signed 1.3.1 (the unsigned one was already tested above), then
+        # pin it via .target while an unsigned 1.4.0 sits in update/.
+        a_pkg 1.3.1 "$A/key1" "Veradroid-Libra2-1.3.1-upgrade.zip" readme ||
+            fail "R4 fixture: signed 1.3.1 packaging failed"
+        rm -f "$A/vd/update"/Veradroid-Libra2-*.zip* "$A/vd/update"/.target*
+        cp "$A/zips/Veradroid-Libra2-1.3.1-upgrade.zip" "$A/vd/update/" &&
+        cp "$A/zips/Veradroid-Libra2-1.4.0-upgrade.zip" "$A/vd/update/" &&
+        printf 'Veradroid-Libra2-1.3.1-upgrade.zip\n' > "$A/vd/update/.target"
+        a_rc=0
+        ( cd "$A" && VD="$A/vd" sh "$A/run-localupdate.sh" "$A" install --quiet ) >/dev/null 2>&1 || a_rc=$?
+        [ "$a_rc" = 0 ] && [ "$(cat "$A/vd/VERSION")" = "1.3.1-kobo-libra2" ] &&
+            [ ! -e "$A/vd/update/.target" ] &&
+            ok "R4 E2E: .target installs exactly 1.3.1 (unsigned 1.4.0 present) and is one-shot" ||
+            fail "R4 E2E: .target was ignored or not consumed (rc=$a_rc, ver=$(cat "$A/vd/VERSION"))"
+        a_rc=0; a_install "$A/zips/Veradroid-Libra2-1.3.3-upgrade.zip" || a_rc=$?
+        [ "$a_rc" = 0 ] && grep -q '^result=ok$' "$A/vd/update/result.txt" 2>/dev/null &&
+            [ "$(cat "$A/vd/VERSION")" = "1.3.3-kobo-libra2" ] &&
+            ok "R3 E2E: SRC/SHA256SUMS.sig layout still installs (1.3.0 -> 1.3.3)" ||
+            fail "R3 E2E: SRC/SHA256SUMS.sig layout no longer installs (rc=$a_rc)"
+        a_rc=0; a_install_target "Veradroid-Libra2-1.3.4-upgrade.zip" \
+            "$A/zips/Veradroid-Libra2-1.3.4-upgrade.zip" || a_rc=$?
+        [ "$a_rc" = 1 ] && [ "$(cat "$A/vd/VERSION")" = "1.3.3-kobo-libra2" ] &&
+            ok "R3 E2E: manifest version tampered after signing is rejected; VERSION untouched" ||
+            fail "R3 E2E: tampered manifest was not rejected (rc=$a_rc)"
+        # R4: without .target, find_best_zip skips the unsigned 1.4.0 and picks 1.3.6.
+        rm -f "$A/vd/update"/Veradroid-Libra2-*.zip* "$A/vd/update"/.target*
+        cp "$A/zips/Veradroid-Libra2-1.3.6-upgrade.zip" "$A/vd/update/" &&
+        cp "$A/zips/Veradroid-Libra2-1.4.0-upgrade.zip" "$A/vd/update/"
+        a_rc=0
+        ( cd "$A" && VD="$A/vd" sh "$A/run-localupdate.sh" "$A" install --quiet ) >/dev/null 2>&1 || a_rc=$?
+        [ "$a_rc" = 0 ] && [ "$(cat "$A/vd/VERSION")" = "1.3.6-kobo-libra2" ] &&
+            ok "R4 E2E: find_best_zip skips unsigned 1.4.0 and installs signed 1.3.6" ||
+            fail "R4 E2E: unsigned 1.4.0 shadowed signed 1.3.6 (rc=$a_rc, ver=$(cat "$A/vd/VERSION"))"
+        # R4: present-but-empty SRC sig must not fall back to the valid README trailer.
+        a_rc=0; a_install_target "Veradroid-Libra2-1.3.7-upgrade.zip" \
+            "$A/zips/Veradroid-Libra2-1.3.7-upgrade.zip" || a_rc=$?
+        [ "$a_rc" = 1 ] && [ "$(cat "$A/vd/VERSION")" = "1.3.6-kobo-libra2" ] &&
+            ok "R4 E2E: present-but-empty SHA256SUMS.sig never falls back to README (localupdate)" ||
+            fail "R4 E2E: empty SHA256SUMS.sig fell back to README in localupdate (rc=$a_rc)"
+
+        # status.sh offline_upd_find: signed Download shows up; unsigned is skipped;
+        # the stat-keyed cache makes the second scan do zero unzipping.
+        check_a_status_sig() (
+            set +eu
+            A3=$T/batch-a-status
+            rm -rf "$A3"
+            mkdir -p "$A3/w" "$A3/vd/bin" "$A3/vd/boot" "$A3/vd/update" "$A3/vd/sys/data/media/0/Download" || exit 1
+            cp "$A/vdsign-host" "$A3/vd/bin/vdsign" && chmod 755 "$A3/vd/bin/vdsign" || exit 1
+            cp "$A/key1.pub" "$A3/vd/boot/release.pub" || exit 1
+            A3_D=$A3/vd/sys/data/media/0/Download
+            cp "$A/zips/Veradroid-Libra2-1.3.0-upgrade.zip" "$A3_D/" || exit 1
+            cp "$A/zips/Veradroid-Libra2-1.4.0-upgrade.zip" "$A3_D/" || exit 1
+            cp "$A/zips/Veradroid-Libra2-9.9.9-upgrade.zip" "$A3_D/" || exit 1
+            W=$A3/w; VD=$A3/vd; SYS=$A3/vd/sys
+            if ! stat -c '%Y|%Z|%s|%i' / >/dev/null 2>&1; then
+                stat() {
+                    if [ "$1" = "-c" ]; then
+                        case "$2" in
+                            '%Y|%Z|%s|%i') printf '%s|%s|%s|%s\n' "$(command stat -f '%m' "$3")" "$(command stat -f '%c' "$3")" "$(command stat -f '%z' "$3")" "$(command stat -f '%i' "$3")" ;;
+                            '%Y|%s') printf '%s|%s\n' "$(command stat -f '%m' "$3")" "$(command stat -f '%z' "$3")" ;;
+                            '%Y') command stat -f '%m' "$3" ;;
+                            *) command stat "$@" ;;
+                        esac
+                    else command stat "$@"; fi
+                }
+            fi
+            unzip() { printf x >> "$A3/unzip.count"; command unzip "$@"; }
+            OFFLINE_UPD_SETTLE_S=0
+            . "$ST" || exit 1
+            A3_VALID=$A3_D/Veradroid-Libra2-1.3.0-upgrade.zip
+            A3_FORGED=$A3_D/Veradroid-Libra2-9.9.9-upgrade.zip
+            # Version binding: same valid file accepted for 1.3.0, rejected for 9.9.9.
+            offline_upd_sig_ok "$A3_VALID" 1.3.0 >/dev/null 2>&1 || exit 1
+            offline_upd_sig_ok "$A3_VALID" 9.9.9 >/dev/null 2>&1 && exit 1
+            offline_upd_sig_ok "$A/zips/Veradroid-Libra2-1.3.3-upgrade.zip" 1.3.3 >/dev/null 2>&1 || exit 1
+            # R4: present-but-empty SRC sig must not fall back to the valid README trailer.
+            offline_upd_sig_ok "$A/zips/Veradroid-Libra2-1.3.7-upgrade.zip" 1.3.7 >/dev/null 2>&1 && exit 1
+            # R4: a file modified <5s ago is skipped without caching "bad".
+            cp "$A/zips/Veradroid-Libra2-1.3.0-upgrade.zip" "$A3/fresh.zip" || exit 1
+            OFFLINE_UPD_SETTLE_S=5
+            offline_upd_sig_ok "$A3/fresh.zip" 1.3.0 >/dev/null 2>&1 && exit 1
+            grep -qF "|$A3/fresh.zip|" "$W/ou.sig.cache" 2>/dev/null && exit 1
+            touch -t 202001010000 "$A3/fresh.zip" 2>/dev/null || exit 1
+            offline_upd_sig_ok "$A3/fresh.zip" 1.3.0 >/dev/null 2>&1 || exit 1
+            OFFLINE_UPD_SETTLE_S=0
+            : > "$A3/unzip.count"
+            offline_upd_find > "$A3/hit1" || exit 1
+            [ -s "$A3/unzip.count" ] || exit 1
+            grep -q "$(printf 'Veradroid-Libra2-1.3.0-upgrade.zip\t1.3.0\tdownload')" "$A3/hit1" || exit 1
+            grep -q '^ok|' "$W/ou.sig.cache" 2>/dev/null || exit 1
+            grep -q '^bad|' "$W/ou.sig.cache" 2>/dev/null || exit 1
+            : > "$A3/unzip.count"
+            offline_upd_find > "$A3/hit2" || exit 1
+            [ ! -s "$A3/unzip.count" ] || exit 1
+            cmp -s "$A3/hit1" "$A3/hit2" || exit 1
+            # Only a forged 9.9.9 copy left: must not produce a fake badge.
+            rm -f "$A3_VALID" "$A3_D/Veradroid-Libra2-1.4.0-upgrade.zip"
+            offline_upd_find > "$A3/hit3" || true
+            [ ! -s "$A3/hit3" ] || exit 1
+            exit 0
+        )
+        if check_a_status_sig; then
+            ok "R3/R4 status.sh: README/SRC-sig verified, forged 9.9.9 hidden, empty sig/too-fresh skipped, version-bound cache (0 unzip)"
+        else
+            fail "R3/R4 status.sh: offline_upd_find signature/manifest/version/settle/cache misbehaves"
+        fi
+
+        check_a_cmd_verify() (
+            set +eu
+            W=$T/r3-cmd-w; VD=$T/r3-cmd-vd
+            rm -rf "$W" "$VD"; mkdir -p "$W" "$VD/bin" "$VD/boot" || exit 1
+            cp "$A/vdsign-host" "$VD/bin/vdsign" && chmod 755 "$VD/bin/vdsign" || exit 1
+            cp "$A/key1.pub" "$VD/boot/release.pub" || exit 1
+            t() { :; }
+            eval "$(awk '/^cmd_norm_ver\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$CMD")"
+            eval "$(awk '/^offlineupd_verify_zip\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$CMD")"
+            offlineupd_verify_zip "$A/zips/Veradroid-Libra2-1.3.0-upgrade.zip" 1.3.0 >/dev/null 2>&1 || exit 1
+            offlineupd_verify_zip "$A/zips/Veradroid-Libra2-1.3.3-upgrade.zip" 1.3.3 >/dev/null 2>&1 || exit 1
+            offlineupd_verify_zip "$A/zips/Veradroid-Libra2-1.3.2-upgrade.zip" 1.3.2 >/dev/null 2>&1 && exit 1
+            offlineupd_verify_zip "$A/zips/Veradroid-Libra2-9.9.9-upgrade.zip" 9.9.9 >/dev/null 2>&1 && exit 1
+            offlineupd_verify_zip "$A/zips/Veradroid-Libra2-1.3.0-upgrade.zip" 9.9.9 >/dev/null 2>&1 && exit 1
+            offlineupd_verify_zip "$A/zips/Veradroid-Libra2-1.3.4-upgrade.zip" 1.3.4 >/dev/null 2>&1 && exit 1
+            offlineupd_verify_zip "$A/zips/Veradroid-Libra2-1.3.7-upgrade.zip" 1.3.7 >/dev/null 2>&1 && exit 1
+            exit 0
+        )
+        if check_a_cmd_verify; then
+            ok "R3/R4 cmd.sh: valid README/SRC-sig pass; wrong-key, forged 9.9.9, manifest mismatch, empty sig rejected"
+        else
+            fail "R3/R4 cmd.sh: offlineupd_verify_zip accepts a forged/tampered/empty-sig package or rejects a valid one"
+        fi
+
+        check_a_sign_sums() (
+            set +eu
+            R3=$T/r3-sign
+            rm -rf "$R3"; mkdir -p "$R3/root/.adds/Veradroid-Libra2/boot" "$R3/work" || exit 1
+            printf '0123456789abcdef  manifest.json\n' > "$R3/root/.adds/Veradroid-Libra2/SHA256SUMS" || exit 1
+            printf 'Veradroid installer readme\n' > "$R3/root/README-INSTALL.txt" || exit 1
+            cp "$A/key1.pub" "$R3/root/.adds/Veradroid-Libra2/boot/release.pub" || exit 1
+            PKG_NAME=Veradroid-Libra2
+            WORK=$R3/work
+            SIGN_KEY=$A/key1
+            VDSIGN_HOST=$A/vdsign-host
+            ALLOW_UNSIGNED=0
+            eval "$(awk '/^vdsign_host\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$BR")"
+            eval "$(awk '/^sign_sums\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$BR")"
+            sign_sums "$R3/root" >/dev/null 2>&1 || exit 1
+            [ ! -e "$R3/root/.adds/Veradroid-Libra2/SHA256SUMS.sig" ] || exit 1
+            [ "$(grep -cE '^SHA256SUMS-Ed25519-Sig: [0-9a-f]{128}$' "$R3/root/README-INSTALL.txt")" = 1 ] || exit 1
+            grep -E '^SHA256SUMS-Ed25519-Sig: ' "$R3/root/README-INSTALL.txt" |
+                sed 's/^SHA256SUMS-Ed25519-Sig: //' > "$R3/check.sig" || exit 1
+            "$A/vdsign-host" verify "$R3/root/.adds/Veradroid-Libra2/boot/release.pub" \
+                "$R3/root/.adds/Veradroid-Libra2/SHA256SUMS" "$R3/check.sig" >/dev/null 2>&1 || exit 1
+            exit 0
+        )
+        if check_a_sign_sums; then
+            ok "R3 build-release sign_sums fixture: signature stays outside \$vd; single README trailer verifies"
+        else
+            fail "R3 build-release sign_sums fixture: layout or README trailer signature is wrong"
+        fi
+    fi
+else
+    ok "S4 vdsign/localupdate E2E skipped (Zig, zip, unzip or sha256sum not available)"
+fi
+
+# 9. Development version bump: only the -kobo-* platform suffix is stripped and the
+#    -dev pre-release tag is preserved everywhere (never truncated to a fake 1.3.0).
+A_VER=$(cat "$TOP/host/kobo/VERSION")
+if [ "$A_VER" = "1.3.0-dev-kobo-libra2" ] &&
+    [ "$(printf '%s' "$A_VER" | sed 's/-kobo-.*$//')" = "1.3.0-dev" ] &&
+    [ "$(norm_ver "$A_VER")" = "1.3.0-dev" ] &&
     grep -Fq 'android:versionCode="121"' "$TOP/android/packages/VeraHome/AndroidManifest.xml" &&
     grep -Fq 'android:versionName="1.3.0-dev"' "$TOP/android/packages/VeraHome/AndroidManifest.xml"; then
-    ok "development version bumped to 1.3.0-dev (manifest versionCode 121)"
+    ok "development version bumped to 1.3.0-dev (pre-release tag preserved; manifest versionCode 121)"
 else
-    fail "development version bump missing (host/kobo/VERSION or VeraHome AndroidManifest.xml)"
+    fail "development version bump missing or pre-release tag truncated (host/kobo/VERSION or VeraHome AndroidManifest.xml)"
 fi
 
 [ "$FAIL" -eq 0 ] || exit 1

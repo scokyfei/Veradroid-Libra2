@@ -184,6 +184,100 @@ offlineupd_cleanup() {
     return 0
 }
 
+# Keep the version normalization identical to lib/localupdate.sh / lib/status.sh.
+cmd_norm_ver() {
+    _cnv=$1
+    case "$_cnv" in
+        *-kobo-*) _cnv=${_cnv%%-kobo-*} ;;
+    esac
+    printf '%s' "$_cnv"
+}
+
+# Fail-closed signature + manifest binding for an offline package BEFORE staging,
+# deleting the source or restarting. Signature sources: SHA256SUMS.sig inside the
+# payload (R2 layout) or one README-INSTALL.txt Ed25519 trailer (1.2.0-compatible).
+# Always verifies against the INSTALLED $VD/boot/release.pub, never the zip's copy.
+offlineupd_verify_zip() { # $1 = zip path, $2 = expected version
+    _ov_want=$2
+    [ -f "$1" ] && [ ! -L "$1" ] || { t "offlineupd: rejected missing/symlinked package: $1"; return 1; }
+    [ -x "$VD/bin/vdsign" ] || { t "offlineupd: vdsign is missing"; return 1; }
+    [ -f "$VD/boot/release.pub" ] && [ ! -L "$VD/boot/release.pub" ] || {
+        t "offlineupd: release.pub is missing or unsafe"; return 1; }
+    _ov_t=$(mktemp -d "$W/ou.XXXXXX") || return 1
+    _ov_rc=1
+    _ov_have=
+    for _ov_pref in ".adds/Veradroid-Libra2" ".adds/veradroid-libra2"; do
+        # Cap zip-bomb extraction into tmpfs: 1 MiB + 1 and 512 B + 1. The pipe
+        # status is head's, so validate sizes explicitly before vdsign.
+        unzip -p "$1" "$_ov_pref/SHA256SUMS" 2>/dev/null | head -c 1048577 > "$_ov_t/SHA256SUMS"
+        _ov_ssz=$(wc -c < "$_ov_t/SHA256SUMS" 2>/dev/null | tr -d ' ')
+        if [ -z "$_ov_ssz" ] || [ "$_ov_ssz" -lt 1 ] || [ "$_ov_ssz" -gt 1048576 ]; then
+            continue
+        fi
+        _ov_has_sig=0
+        if unzip -l "$1" 2>/dev/null |
+            awk -v m="$_ov_pref/SHA256SUMS.sig" '$NF == m { found=1 } END { exit !found }'; then
+            _ov_has_sig=1
+        fi
+        unzip -p "$1" "$_ov_pref/SHA256SUMS.sig" 2>/dev/null | head -c 513 > "$_ov_t/SHA256SUMS.sig"
+        _ov_gsz=$(wc -c < "$_ov_t/SHA256SUMS.sig" 2>/dev/null | tr -d ' ')
+        _ov_sig_ok=0
+        if [ "$_ov_has_sig" = 1 ]; then
+            # Present (even empty/oversized): it must be the signature we use.
+            # Never fall back to README when the member exists but is invalid.
+            [ -n "$_ov_gsz" ] && [ "$_ov_gsz" -ge 1 ] && [ "$_ov_gsz" -le 512 ] && _ov_sig_ok=1
+        elif [ "$_ov_gsz" = 0 ]; then
+            # Absent SRC signature: accept the single README trailer instead.
+            unzip -p "$1" "README-INSTALL.txt" 2>/dev/null | head -c 65537 > "$_ov_t/README-INSTALL.txt"
+            _ov_rsz=$(wc -c < "$_ov_t/README-INSTALL.txt" 2>/dev/null | tr -d ' ')
+            if [ -n "$_ov_rsz" ] && [ "$_ov_rsz" -ge 1 ] && [ "$_ov_rsz" -le 65536 ]; then
+                _ov_rlines=$(grep -cE '^SHA256SUMS-Ed25519-Sig: [0-9a-f]{128}$' "$_ov_t/README-INSTALL.txt" 2>/dev/null)
+                if [ "$_ov_rlines" = 1 ]; then
+                    grep -E '^SHA256SUMS-Ed25519-Sig: [0-9a-f]{128}$' "$_ov_t/README-INSTALL.txt" |
+                        sed 's/^SHA256SUMS-Ed25519-Sig: //' > "$_ov_t/SHA256SUMS.sig"
+                    _ov_sig_ok=1
+                fi
+            fi
+        fi
+        [ "$_ov_sig_ok" = 1 ] || continue
+        if "$VD/bin/vdsign" verify "$VD/boot/release.pub" "$_ov_t/SHA256SUMS" "$_ov_t/SHA256SUMS.sig"; then
+            _ov_have=1
+            break
+        fi
+    done
+    if [ "$_ov_have" = 1 ]; then
+        # Bind manifest.json to the signed SHA256SUMS and the filename version.
+        unzip -p "$1" "$_ov_pref/manifest.json" 2>/dev/null | head -c 65537 > "$_ov_t/manifest.json"
+        _ov_msz=$(wc -c < "$_ov_t/manifest.json" 2>/dev/null | tr -d ' ')
+        _ov_msha=$(sha256sum "$_ov_t/manifest.json" 2>/dev/null | awk '{print $1}')
+        _ov_want_msha=$(LC_ALL=C awk -v want="manifest.json" '
+            {
+                h = substr($0, 1, 64); m = substr($0, 65, 2); n = substr($0, 67)
+                if (length($0) != 66 + length(n) || h ~ /[^0-9a-fA-F]/ ||
+                    (m != "  " && m != " *")) next
+                if (n == want) {
+                    if (found) bad = 1
+                    found = 1
+                    print h
+                }
+            }
+            END { if (!found || bad) exit 1 }
+        ' "$_ov_t/SHA256SUMS" 2>/dev/null) || _ov_want_msha=
+        _ov_prod=$(grep -cE '"product"[[:space:]]*:[[:space:]]*"veradroid-kobo-libra2"' "$_ov_t/manifest.json" 2>/dev/null || true)
+        _ov_mver=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$_ov_t/manifest.json" 2>/dev/null | head -n 1)
+        _ov_mver=$(cmd_norm_ver "$_ov_mver")
+        if [ -n "$_ov_msz" ] && [ "$_ov_msz" -ge 1 ] && [ "$_ov_msz" -le 65536 ] &&
+            [ -n "$_ov_msha" ] && [ -n "$_ov_want_msha" ] && [ "$_ov_msha" = "$_ov_want_msha" ] &&
+            [ "$_ov_prod" = 1 ] && [ -n "$_ov_mver" ] && [ "$_ov_mver" = "$_ov_want" ]; then
+            _ov_rc=0
+        else
+            t "offlineupd: manifest hash/version does not match signed SHA256SUMS (want ${_ov_want:-?})"
+        fi
+    fi
+    rm -rf "$_ov_t" 2>/dev/null
+    return "$_ov_rc"
+}
+
 offlineupd_worker() { # apply|force
     OUD_RESULT=$X/ctl/offlineupd.result
     OUD_PID=
@@ -208,12 +302,22 @@ offlineupd_worker() { # apply|force
     mkdir -p "$VD/update" 2>/dev/null || true
     od_dst="$VD/update/$od_bn"
     od_ok=1; od_err=
-    if [ "$od_src" != update ]; then
+    # Verify the Download source before copying anything into $VD/update.
+    if ! offlineupd_verify_zip "$od_p" "$od_v"; then
+        od_ok=0
+        od_err="升级包数字签名无效或未签名"
+    fi
+    if [ "$od_ok" = 1 ] && [ "$od_src" != update ]; then
         t "offlineupd: staging $od_p -> $od_dst"
         if ! cp "$od_p" "$od_dst.tmp" 2>/dev/null || ! mv -f "$od_dst.tmp" "$od_dst" 2>/dev/null; then
             rm -f "$od_dst.tmp" 2>/dev/null || true
             od_ok=0
             od_err="复制升级包失败（存储空间不足？）"
+        elif ! offlineupd_verify_zip "$od_dst" "$od_v"; then
+            # Re-check the staged copy: a bad copy must never reach do_restart.
+            rm -f "$od_dst" 2>/dev/null || true
+            od_ok=0
+            od_err="升级包数字签名无效或未签名"
         fi
     fi
     if [ "$od_ok" = 1 ] && command -v unzip >/dev/null 2>&1 && ! unzip -lq "$od_dst" >/dev/null 2>&1; then
@@ -228,6 +332,19 @@ offlineupd_worker() { # apply|force
         return 0
     fi
     [ "$od_a" = force ] && touch "$VD/update/.force" 2>/dev/null || rm -f "$VD/update/.force" 2>/dev/null || true
+    # Pin the exact package we verified: localupdate installs .target verbatim
+    # instead of re-running find_best_zip (which could prefer a newer forged zip).
+    _od_target_tmp="$VD/update/.target.tmp"
+    if printf '%s\n' "$od_bn" > "$_od_target_tmp" 2>/dev/null &&
+        mv -f "$_od_target_tmp" "$VD/update/.target" 2>/dev/null; then
+        chmod 644 "$VD/update/.target" 2>/dev/null || true
+    else
+        rm -f "$_od_target_tmp" 2>/dev/null || true
+        t "offlineupd: cannot record verified target $od_bn"
+        offlineupd_result_write 0 "error=无法记录升级包目标"
+        status_write
+        return 0
+    fi
     [ "$od_src" != update ] && rm -f "$od_p" 2>/dev/null || true
     t "offlineupd: applying $od_bn (v$od_v, mode=$od_a) via restart"
     offlineupd_result_write 1 "state=restarting"
@@ -447,7 +564,10 @@ cmd_listen() {
                 }
                 trap 'install_cleanup' EXIT
                 upload_dir_fix 2>/dev/null || true
-                chmod 777 "$SYS/data/local/tmp" 2>/dev/null || true
+                # Keep /data/local/tmp root-owned 0755 (Batch A / S5): pm reads the APK as root,
+                # so a world-writable tmp is never needed and must not be restored here.
+                chown 0:0 "$SYS/data/local/tmp" 2>/dev/null
+                chmod 755 "$SYS/data/local/tmp" 2>/dev/null || true
                 # 不是 APK（空文件 / 网页 / 没下载完）：不用起 pm，直接把原因给网页 / 商店
                 if type apk_precheck >/dev/null 2>&1 && ibad=$(apk_precheck "$ihpath"); then
                     install_result "$ibad"

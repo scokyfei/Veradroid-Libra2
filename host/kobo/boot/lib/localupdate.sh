@@ -7,7 +7,8 @@
 # It will be applied automatically on next launch (NickelMenu or KOReader),
 # or manually via:
 #   sh /mnt/onboard/.adds/Veradroid-Libra2/boot/lib/localupdate.sh check
-#   sh /mnt/onboard/.adds/Veradroid-Libra2/boot/lib/localupdate.sh install [--force] [--quiet]
+#   sh /mnt/onboard/.adds/Veradroid-Libra2/boot/lib/localupdate.sh install [--force] [--quiet] [--allow-unsigned]
+# --allow-unsigned is a manual SSH rescue override ONLY; veradroid.sh / offlineupd never pass it.
 #
 # Preserves 100% of user data: veradroid-sys.img (/data), settings.conf,
 # apps/, fonts/, screensaver/, logs/. Updates boot/, bin/, models/, kmod/,
@@ -28,32 +29,68 @@ MODE=${1:-check}
 shift 2>/dev/null || true
 FORCE=0
 QUIET=0
+# Never inherit this from the environment: veradroid.sh / offlineupd run with the
+# launcher's env and must always enforce signatures. Only the explicit CLI flag
+# (a manual SSH rescue) can turn verification off.
+ALLOW_UNSIGNED=0
 for arg in "$@"; do
     case "$arg" in
         --force) FORCE=1 ;;
         --quiet) QUIET=1 ;;
+        --allow-unsigned) ALLOW_UNSIGNED=1 ;;
     esac
 done
 
 lg() { echo "[$(date '+%F %T')] $*" 2>/dev/null >> "$LOG" || true; }
 say() { [ "$QUIET" = 1 ] || echo "$*"; lg "$*"; }
 
-cur_ver() {
-    head -1 "$VD/VERSION" 2>/dev/null | sed 's/-.*//' | tr -cd '0-9.'
+# Strip ONLY the Kobo platform suffix (-kobo-libra2 / -kobo-*). Pre-release tags
+# (-dev, -alpha*, -beta*, -rc*) are part of the version and are kept.
+norm_ver() {
+    _nv=$1
+    case "$_nv" in
+        *-kobo-*) _nv=${_nv%%-kobo-*} ;;
+    esac
+    printf '%s' "$_nv"
 }
 
-ver_gt() { # returns 0 if $1 > $2
+cur_ver() {
+    _cv=$(head -1 "$VD/VERSION" 2>/dev/null | tr -d '\r')
+    norm_ver "$_cv"
+}
+
+ver_gt() { # returns 0 if $1 > $2 (SemVer: release outranks its pre-releases)
     [ "$1" = "$2" ] && return 1
-    printf '%s\n%s\n' "$1" "$2" | awk -F. '
-        NR == 1 { n1 = split($0, a, ".") }
-        NR == 2 { n2 = split($0, b, ".") }
+    printf '%s\n%s\n' "$1" "$2" | awk '
+        NR == 1 { v1 = $0 }
+        NR == 2 { v2 = $0 }
         END {
+            p = index(v1, "-")
+            if (p) { c1 = substr(v1, 1, p - 1); r1 = substr(v1, p + 1) } else { c1 = v1; r1 = "" }
+            p = index(v2, "-")
+            if (p) { c2 = substr(v2, 1, p - 1); r2 = substr(v2, p + 1) } else { c2 = v2; r2 = "" }
+            n1 = split(c1, a, "."); n2 = split(c2, b, ".")
             n = n1 > n2 ? n1 : n2
             for (i = 1; i <= n; i++) {
                 x = a[i] + 0; y = b[i] + 0
                 if (x > y) exit 0
                 if (x < y) exit 1
             }
+            if (r1 == "" && r2 == "") exit 1
+            if (r1 == "") exit 0
+            if (r2 == "") exit 1
+            n1 = split(r1, a, "."); n2 = split(r2, b, ".")
+            n = n1 < n2 ? n1 : n2
+            for (i = 1; i <= n; i++) {
+                if (a[i] == b[i]) continue
+                if (a[i] ~ /^[0-9]+$/ && b[i] ~ /^[0-9]+$/) {
+                    if (a[i] + 0 > b[i] + 0) exit 0
+                    exit 1
+                }
+                if (a[i] > b[i]) exit 0
+                exit 1
+            }
+            if (n1 > n2) exit 0
             exit 1
         }'
 }
@@ -65,14 +102,98 @@ write_result() {
     } > "$UPD/result.txt.tmp" 2>/dev/null && mv -f "$UPD/result.txt.tmp" "$UPD/result.txt" 2>/dev/null || true
 }
 
+# Extract the version from a supported package basename (anchored, keeps pre-release tags).
+zip_ver_from_name() { # $1 = basename
+    _zv=$(printf '%s' "$1" | sed -n 's/^[Vv]era[Dd]roid-\([Kk]obo-\)\{0,1\}[Ll]ibra2-\([0-9][0-9.]*\(-[a-zA-Z0-9][a-zA-Z0-9._]*\)\{0,1\}\)-upgrade\.zip$/\2/p')
+    [ -n "$_zv" ] || _zv=$(printf '%s' "$1" | sed -n 's/^[Vv]era[Dd]roid-\([Kk]obo-\)\{0,1\}[Ll]ibra2-\([0-9][0-9.]*\(-[a-zA-Z0-9][a-zA-Z0-9._]*\)\{0,1\}\)-full\.zip$/\2/p')
+    [ -n "$_zv" ] || _zv=$(printf '%s' "$1" | sed -n 's/^[Vv]era[Dd]roid-\([Kk]obo-\)\{0,1\}[Ll]ibra2-\([0-9][0-9.]*\(-[a-zA-Z0-9][a-zA-Z0-9._]*\)\{0,1\}\)\.zip$/\2/p')
+    [ -n "$_zv" ] || return 1
+    printf '%s' "$_zv"
+}
+
+# Lightweight install-mode pre-check: signature (SRC sig member if present, otherwise
+# the single README trailer) + manifest hash/version binding against the installed
+# release.pub. Used by find_best_zip so an unsigned newer zip never shadows a signed one.
+zip_verify_candidate() { # $1 = zip, $2 = expected filename version
+    _zvc_want=$2
+    [ -f "$1" ] && [ ! -L "$1" ] || return 1
+    [ -x "$VD/bin/vdsign" ] && [ -f "$VD/boot/release.pub" ] && [ ! -L "$VD/boot/release.pub" ] || return 1
+    _zvc_t=$(mktemp -d "$W/ou.pre.XXXXXX" 2>/dev/null) || return 1
+    _zvc_rc=1
+    _zvc_have=
+    for _zvc_pref in ".adds/Veradroid-Libra2" ".adds/veradroid-libra2"; do
+        unzip -p "$1" "$_zvc_pref/SHA256SUMS" 2>/dev/null | head -c 1048577 > "$_zvc_t/SHA256SUMS"
+        _zvc_ssz=$(wc -c < "$_zvc_t/SHA256SUMS" 2>/dev/null | tr -d ' ')
+        if [ -z "$_zvc_ssz" ] || [ "$_zvc_ssz" -lt 1 ] || [ "$_zvc_ssz" -gt 1048576 ]; then
+            continue
+        fi
+        _zvc_has_sig=0
+        if unzip -l "$1" 2>/dev/null |
+            awk -v m="$_zvc_pref/SHA256SUMS.sig" '$NF == m { found=1 } END { exit !found }'; then
+            _zvc_has_sig=1
+        fi
+        unzip -p "$1" "$_zvc_pref/SHA256SUMS.sig" 2>/dev/null | head -c 513 > "$_zvc_t/SHA256SUMS.sig"
+        _zvc_gsz=$(wc -c < "$_zvc_t/SHA256SUMS.sig" 2>/dev/null | tr -d ' ')
+        _zvc_sigok=0
+        if [ "$_zvc_has_sig" = 1 ]; then
+            [ -n "$_zvc_gsz" ] && [ "$_zvc_gsz" -ge 1 ] && [ "$_zvc_gsz" -le 512 ] && _zvc_sigok=1
+        elif [ "$_zvc_gsz" = 0 ]; then
+            unzip -p "$1" "README-INSTALL.txt" 2>/dev/null | head -c 65537 > "$_zvc_t/README-INSTALL.txt"
+            _zvc_rsz=$(wc -c < "$_zvc_t/README-INSTALL.txt" 2>/dev/null | tr -d ' ')
+            if [ -n "$_zvc_rsz" ] && [ "$_zvc_rsz" -ge 1 ] && [ "$_zvc_rsz" -le 65536 ]; then
+                _zvc_rlines=$(grep -cE '^SHA256SUMS-Ed25519-Sig: [0-9a-f]{128}$' "$_zvc_t/README-INSTALL.txt" 2>/dev/null)
+                if [ "$_zvc_rlines" = 1 ]; then
+                    grep -E '^SHA256SUMS-Ed25519-Sig: [0-9a-f]{128}$' "$_zvc_t/README-INSTALL.txt" |
+                        sed 's/^SHA256SUMS-Ed25519-Sig: //' > "$_zvc_t/SHA256SUMS.sig"
+                    _zvc_sigok=1
+                fi
+            fi
+        fi
+        [ "$_zvc_sigok" = 1 ] || continue
+        if "$VD/bin/vdsign" verify "$VD/boot/release.pub" "$_zvc_t/SHA256SUMS" "$_zvc_t/SHA256SUMS.sig" >/dev/null 2>&1; then
+            _zvc_have=1
+            break
+        fi
+    done
+    if [ "$_zvc_have" = 1 ]; then
+        unzip -p "$1" "$_zvc_pref/manifest.json" 2>/dev/null | head -c 65537 > "$_zvc_t/manifest.json"
+        _zvc_msz=$(wc -c < "$_zvc_t/manifest.json" 2>/dev/null | tr -d ' ')
+        _zvc_msha=$(sha256sum "$_zvc_t/manifest.json" 2>/dev/null | awk '{print $1}')
+        _zvc_want_msha=$(LC_ALL=C awk -v want="manifest.json" '
+            {
+                h = substr($0, 1, 64); m = substr($0, 65, 2); n = substr($0, 67)
+                if (length($0) != 66 + length(n) || h ~ /[^0-9a-fA-F]/ ||
+                    (m != "  " && m != " *")) next
+                if (n == want) { if (found) bad = 1; found = 1; print h }
+            }
+            END { if (!found || bad) exit 1 }
+        ' "$_zvc_t/SHA256SUMS" 2>/dev/null) || _zvc_want_msha=
+        _zvc_prod=$(grep -cE '"product"[[:space:]]*:[[:space:]]*"veradroid-kobo-libra2"' "$_zvc_t/manifest.json" 2>/dev/null || true)
+        _zvc_mver=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$_zvc_t/manifest.json" 2>/dev/null | head -n 1)
+        _zvc_mver=$(norm_ver "$_zvc_mver")
+        if [ -n "$_zvc_msz" ] && [ "$_zvc_msz" -ge 1 ] && [ "$_zvc_msz" -le 65536 ] &&
+            [ -n "$_zvc_msha" ] && [ -n "$_zvc_want_msha" ] && [ "$_zvc_msha" = "$_zvc_want_msha" ] &&
+            [ "$_zvc_prod" = 1 ] && [ -n "$_zvc_mver" ] && [ "$_zvc_mver" = "$_zvc_want" ]; then
+            _zvc_rc=0
+        fi
+    fi
+    rm -rf "$_zvc_t" 2>/dev/null
+    return "$_zvc_rc"
+}
+
 find_best_zip() {
     best=
     bestver=
     for f in "$UPD"/Veradroid-Libra2-*.zip "$UPD"/VeraDroid-Kobo-Libra2-*.zip "$UPD"/veradroid-kobo-libra2-*.zip; do
         [ -f "$f" ] || continue
         bn=${f##*/}
-        v=$(printf '%s' "$bn" | sed -n 's/.*-\([0-9][0-9.]*\)\(-[a-zA-Z0-9_]*\)\{0,1\}\.zip$/\1/p')
-        [ -n "$v" ] || continue
+        v=$(zip_ver_from_name "$bn") || continue
+        # Install mode only: verify candidates so an unsigned/forged newer zip can
+        # never shadow a valid signed one on automatic boot. check mode stays fast.
+        if [ "${FINDBEST_VERIFY_SIG:-0}" = 1 ] && [ "$ALLOW_UNSIGNED" != 1 ] &&
+            [ -x "$VD/bin/vdsign" ] && [ -f "$VD/boot/release.pub" ] && [ ! -L "$VD/boot/release.pub" ]; then
+            zip_verify_candidate "$f" "$v" || { lg "find_best_zip: skipping unverified ${bn}"; continue; }
+        fi
         if [ -z "$best" ] || ver_gt "$v" "$bestver"; then
             best=$f
             bestver=$v
@@ -82,6 +203,7 @@ find_best_zip() {
 }
 
 if [ "$MODE" = check ]; then
+    FINDBEST_VERIFY_SIG=0
     cv=$(cur_ver)
     echo "installed=${cv:-unknown}"
     found=$(find_best_zip || true)
@@ -99,7 +221,7 @@ if [ "$MODE" = check ]; then
     exit 0
 fi
 
-[ "$MODE" = install ] || { echo "usage: localupdate.sh check | install [--force] [--quiet]"; exit 2; }
+[ "$MODE" = install ] || { echo "usage: localupdate.sh check | install [--force] [--quiet] [--allow-unsigned]"; exit 2; }
 
 VD_COMMON_HELPERS_ONLY=1
 . "$VD/boot/lib/common.sh" || exit 1
@@ -126,7 +248,25 @@ if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
     exit 1
 fi
 
-found=$(find_best_zip || true)
+# Honor the exact package cmd.sh verified (one-shot .target marker) before any
+# best-effort scan. This prevents a newer forged/unsigned zip from being picked.
+found=
+if [ -f "$UPD/.target" ] && [ ! -L "$UPD/.target" ]; then
+    target_bn=$(head -n 1 "$UPD/.target" 2>/dev/null | tr -d '\r\n')
+    rm -f "$UPD/.target" 2>/dev/null || true
+    case "$target_bn" in ''|.|..|*/*) target_bn= ;; esac
+    if [ -n "$target_bn" ] && [ -f "$UPD/$target_bn" ] && [ ! -L "$UPD/$target_bn" ]; then
+        target_ver=$(zip_ver_from_name "$target_bn") || target_ver=
+        if [ -n "$target_ver" ]; then
+            found=$(printf '%s\t%s\n' "$UPD/$target_bn" "$target_ver")
+            lg "using requested update target $target_bn ($target_ver)"
+        fi
+    fi
+fi
+if [ -z "$found" ]; then
+    FINDBEST_VERIFY_SIG=1
+    found=$(find_best_zip || true)
+fi
 if [ -z "$found" ]; then
     say "未在 update/ 目录发现升级包（Veradroid-Libra2-*.zip）。"
     exit 3
@@ -263,10 +403,47 @@ for cand in "$stage/.adds/Veradroid-Libra2" "$stage/.adds/veradroid-libra2"; do
     [ -d "$cand" ] && { SRC=$cand; break; }
 done
 [ -n "$SRC" ] || fail "升级包目录结构无效（缺少 .adds/Veradroid-Libra2）"
+
+# FAIL CLOSED: verify SHA256SUMS against the CURRENTLY INSTALLED release.pub before
+# any hash check, version decision or backup/install work. Never trust the zip's own
+# boot/release.pub (that would let an attacker re-sign a forged package).
+# Signature location: $SRC/SHA256SUMS.sig (newer layout) OR the single
+# "SHA256SUMS-Ed25519-Sig: <128 hex>" trailer in README-INSTALL.txt (1.2.0-compatible
+# layout; README lives outside $vd so old updaters accept the payload file list).
+if [ "$ALLOW_UNSIGNED" != 1 ]; then
+    _lu_sig=
+    if [ -x "$VD/bin/vdsign" ] &&
+        [ -f "$VD/boot/release.pub" ] && [ ! -L "$VD/boot/release.pub" ]; then
+        if [ -e "$SRC/SHA256SUMS.sig" ] || [ -L "$SRC/SHA256SUMS.sig" ]; then
+            # Present (even as a symlink/oversized file): never fall back to README.
+            [ -f "$SRC/SHA256SUMS.sig" ] && [ ! -L "$SRC/SHA256SUMS.sig" ] && _lu_sig=$SRC/SHA256SUMS.sig
+        elif [ -f "$stage/README-INSTALL.txt" ] && [ ! -L "$stage/README-INSTALL.txt" ] &&
+            [ "$(wc -c < "$stage/README-INSTALL.txt" 2>/dev/null | tr -d ' ')" -le 65536 ]; then
+            _lu_lines=$(grep -cE '^SHA256SUMS-Ed25519-Sig: [0-9a-f]{128}$' "$stage/README-INSTALL.txt" 2>/dev/null)
+            if [ "$_lu_lines" = 1 ]; then
+                if grep -E '^SHA256SUMS-Ed25519-Sig: [0-9a-f]{128}$' "$stage/README-INSTALL.txt" |
+                    sed 's/^SHA256SUMS-Ed25519-Sig: //' > "$STAGE/readme.sig"; then
+                    _lu_sig=$STAGE/readme.sig
+                fi
+            fi
+        fi
+        if [ -n "$_lu_sig" ] &&
+            "$VD/bin/vdsign" verify "$VD/boot/release.pub" "$SRC/SHA256SUMS" "$_lu_sig"; then
+            lg "SHA256SUMS signature verified against installed boot/release.pub"
+        else
+            fail "升级包数字签名无效或缺失"
+        fi
+    else
+        fail "升级包数字签名无效或缺失"
+    fi
+else
+    lg "ALLOW_UNSIGNED=1: signature verification skipped by manual override"
+fi
+
 [ -f "$SRC/manifest.json" ] || fail "升级包缺少 manifest.json"
 grep -q '"product"[[:space:]]*:[[:space:]]*"veradroid-kobo-libra2"' "$SRC/manifest.json" || fail "非 Kobo Libra 2 专用安装包"
 mver=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$SRC/manifest.json" | head -n 1)
-mver=${mver%%-*}
+mver=$(norm_ver "$mver")
 [ -n "$mver" ] && [ "$mver" = "$NEWVER" ] || fail "manifest.json 版本与文件名不匹配"
 
 if [ "$FORCE" = 0 ] && [ -n "$CURVER" ] && ! ver_gt "$mver" "$CURVER"; then
@@ -286,7 +463,7 @@ fi
 find "$stage" -type f > "$STAGE/payload.paths" || fail "无法列出升级包文件"
 while IFS= read -r file; do
     case "$file" in
-        "$stage/README-INSTALL.txt"|"$SRC/SHA256SUMS") ;;
+        "$stage/README-INSTALL.txt"|"$SRC/SHA256SUMS"|"$SRC/SHA256SUMS.sig") ;;
         "$SRC/"*) printf '%s\n' "${file#"$SRC/"}" ;;
         "$stage/.adds/nm/Veradroid-Libra2")
             cmp -s "$file" "$SRC/nm/Veradroid-Libra2" || fail "NickelMenu 入口文件与校验副本不一致" ;;
@@ -312,7 +489,7 @@ LC_ALL=C sort "$STAGE/actual.paths" > "$STAGE/actual.sorted" &&
 lg "SHA256SUMS verified ok"
 
 [ -f "$SRC/VERSION" ] &&
-    [ "$(head -1 "$SRC/VERSION" | sed 's/-.*//' | tr -cd '0-9.')" = "$mver" ] ||
+    [ "$(norm_ver "$(head -1 "$SRC/VERSION" | tr -d '\r')")" = "$mver" ] ||
     fail "VERSION 与 manifest.json 版本不匹配"
 [ -f "$SRC/boot/veradroid.sh" ] || fail "升级包缺少启动脚本"
 for script in "$SRC"/boot/*.sh "$SRC"/boot/lib/*.sh; do

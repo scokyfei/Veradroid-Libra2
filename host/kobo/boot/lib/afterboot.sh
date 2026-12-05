@@ -309,13 +309,23 @@ RDME
     # 网页正文永远空白；GPU 线程拿空 GLES2 建上下文，网页由 CPU 画。关掉要媒体服务的视频编解码探测（没有 mediaserver，
     # 探测会抛异常让 WebView 崩），关掉会画到 GPU 纹理里的加速 canvas / WebGL（空 GLES2 画不出东西，页面会自己退回软件）。
     # 旧镜像没有这个库：保持原来的 --disable-gpu（至少不崩）。
-    mkdir -p $SYS/data/local/tmp
-    if [ -f $SYS/rootfs/system/lib/libGLESv2_vdnull.so ]; then
-        echo "webview --skip-gpu-data-loading --disable-accelerated-video-decode --disable-webrtc-hw-encoding --disable-webrtc-hw-decoding --disable-accelerated-2d-canvas --disable-webgl --disable-gpu-rasterization" > $SYS/data/local/tmp/webview-command-line
-    else
-        echo "webview --skip-gpu-data-loading --disable-gpu" > $SYS/data/local/tmp/webview-command-line
+    mkdir -p "$SYS/data/local/tmp" 2>/dev/null
+    chown 0:0 "$SYS/data/local/tmp" 2>/dev/null || true
+    chmod 755 "$SYS/data/local/tmp" 2>/dev/null || true
+    wv_tmp=$(mktemp "$SYS/data/local/tmp/.wv.XXXXXX" 2>/dev/null) || wv_tmp=
+    if [ -n "$wv_tmp" ]; then
+        if [ -f "$SYS/rootfs/system/lib/libGLESv2_vdnull.so" ]; then
+            echo "webview --skip-gpu-data-loading --disable-accelerated-video-decode --disable-webrtc-hw-encoding --disable-webrtc-hw-decoding --disable-accelerated-2d-canvas --disable-webgl --disable-gpu-rasterization" > "$wv_tmp"
+        else
+            echo "webview --skip-gpu-data-loading --disable-gpu" > "$wv_tmp"
+        fi
+        chmod 644 "$wv_tmp" 2>/dev/null
+        if [ -L "$SYS/data/local/tmp/webview-command-line" ] ||
+            { [ -e "$SYS/data/local/tmp/webview-command-line" ] && [ ! -f "$SYS/data/local/tmp/webview-command-line" ]; }; then
+            rm -rf "$SYS/data/local/tmp/webview-command-line" 2>/dev/null
+        fi
+        mv -f "$wv_tmp" "$SYS/data/local/tmp/webview-command-line" 2>/dev/null || rm -f "$wv_tmp" 2>/dev/null
     fi
-    chmod 644 $SYS/data/local/tmp/webview-command-line
     local d=$VD/apps f
     # 装好后删不掉的安装包（KT6 / Scribe 5.17+ 的加密存储上，中文文件名的 rm 会失败：用户诊断，
     # 每次进 Android 都把微信读书重装一遍，正在看书时被强制关掉）：按 名字 大小 修改时间 记下，以后跳过
@@ -345,8 +355,17 @@ RDME
         fi
         # /data/local/tmp 在容器内可写；pm 需要读得到文件
         ensure_installd_dirs
-        mkdir -p $SYS/data/local/tmp 2>/dev/null
-        cp "$f" $SYS/data/local/tmp/vdinst.apk
+        mkdir -p "$SYS/data/local/tmp" 2>/dev/null
+        chown 0:0 "$SYS/data/local/tmp" 2>/dev/null || true
+        chmod 755 "$SYS/data/local/tmp" 2>/dev/null || true
+        rm -rf "$SYS/data/local/tmp/vdinst.apk" 2>/dev/null
+        vdinst_tmp=$(mktemp "$SYS/data/local/tmp/.vdinst.XXXXXX" 2>/dev/null) || vdinst_tmp=
+        if [ -n "$vdinst_tmp" ] && cp "$f" "$vdinst_tmp" 2>/dev/null; then
+            chmod 644 "$vdinst_tmp" 2>/dev/null
+            mv -f "$vdinst_tmp" "$SYS/data/local/tmp/vdinst.apk" 2>/dev/null || rm -f "$vdinst_tmp" 2>/dev/null
+        else
+            rm -f "$vdinst_tmp" 2>/dev/null
+        fi
         # 安装期间不要冻结 Android（屏保 / 休眠时 sleep.sh 看这个标记）：冻在 dex2oat 中间，解冻后 PackageManager
         # 的线程还卡着，system_server 会被自己的 Watchdog 杀掉（用户诊断：屏保 4.5 小时后解冻，Android 重启）
         read -r mypid _ < /proc/self/stat; echo "$mypid" > $W/installing    # 本进程（after_boot 是后台子 shell，$$ 是早已退出的父进程）

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# 看门狗：每 10 秒看一次容器还在不在。桌面的命令走 lib/cmd.sh 的 FIFO（即时），这里只留旧的“命令文件”作后备：
-#   $X/ctl/exit 返回 Kindle   $X/ctl/stop 关机   $X/ctl/restart 只重启系统   $X/ctl/diag 存诊断日志
+# 看门狗：每 10 秒看一次容器还在不在。桌面的命令全部走 lib/cmd.sh 的 FIFO（$X/ctl/cmd，即时）；
+# 退出 / 关机 / 重启 / 诊断日志只接受该 FIFO 上经过鉴权的命令，不再轮询 ctl/ 命令文件。
 # 诊断日志：存进 Android 存储的 Diagnostics/<时间>/，不含书的文件
 diag_save() {
     log_persist || t "diagnostics: could not persist $LOG"
@@ -424,9 +424,5 @@ watchdog() {
             BAT_POKE_T=0
         fi
         [ $((_wt % 2)) -eq 0 ] && { type bat_log >/dev/null 2>&1 && bat_log; }
-        if [ -f "$X/ctl/diag" ]; then rm -f "$X/ctl/diag"; ( ( diag_save; touch "$X/ctl/diag.done" ) </dev/null >>"$LOG" 2>&1 & ); fi
-        [ -f "$X/ctl/stop" ] && { rm -f "$X/ctl/stop"; do_stop; }
-        [ -f "$X/ctl/restart" ] && { rm -f "$X/ctl/restart"; do_restart; }
-        [ -f "$X/ctl/exit" ] && { rm -f "$X/ctl/exit"; do_exit; }
     done
 }

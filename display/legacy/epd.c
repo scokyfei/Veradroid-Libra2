@@ -1216,31 +1216,39 @@ static int push_region(int x0, int y0, int x1, int y1, int mode);
 static int push(const uint8_t *rgba, int x, int y, int w, int h, int mode)
 {
     if (g_rot) {
-        /* rotated: clip in the logical picture, convert into the panel-space picture, send the panel rectangle */
-        if (x < 0) { w += x; x = 0; }
-        if (y < 0) { h += y; y = 0; }
-        if (x + w > LW) w = LW - x;
-        if (y + h > LH) h = LH - y;
-        if (g_rot == 180 && x + w > VW) w = VW - x;
-        if (w <= 0 || h <= 0 || !cur_y8) return 0;
+        /* rotated: clip in the logical picture, convert into the panel-space picture, send the panel rectangle.
+           All arithmetic is int64: a hostile/overflowing x + w must never wrap back into the panel. */
+        long long lx0 = x, ly0 = y, lx1 = (long long)x + w, ly1 = (long long)y + h;
+        if (lx0 < 0) lx0 = 0;
+        if (ly0 < 0) ly0 = 0;
+        if (lx1 > LW) lx1 = LW;
+        if (ly1 > LH) ly1 = LH;
+        if (g_rot == 180 && lx1 > VW) lx1 = VW;
+        if (lx1 <= lx0 || ly1 <= ly0 || !cur_y8) return 0;
+        x = (int)lx0; y = (int)ly0; w = (int)(lx1 - lx0); h = (int)(ly1 - ly0);
         rgba_to_y8_rot(rgba, x, y, w, h, cur_y8);
         int px, py, pw, ph;
         rot_rect(x, y, w, h, &px, &py, &pw, &ph);
-        if (px < 0) { pw += px; px = 0; }
-        if (py < 0) { ph += py; py = 0; }
-        if (px + pw > W) pw = W - px;
-        if (py + ph > H) ph = H - py;
-        if (pw <= 0 || ph <= 0) return 0;
+        long long px0 = px, py0 = py, px1 = (long long)px + pw, py1 = (long long)py + ph;
+        if (px0 < 0) px0 = 0;
+        if (py0 < 0) py0 = 0;
+        if (px1 > W) px1 = W;
+        if (py1 > H) py1 = H;
+        if (px1 <= px0 || py1 <= py0) return 0;
+        px = (int)px0; py = (int)py0; pw = (int)(px1 - px0); ph = (int)(py1 - py0);
         lightf_pass(cur_y8, W, W, H, py, py + ph);
         push_region(px, py, px + pw, py + ph, mode);
         return 0;
     }
-    if (x < 0) { w += x; x = 0; }
-    if (y < 0) { h += y; y = 0; }
-    if (x + w > W) w = W - x;
-    if (y + h > H) h = H - y;
-    if (w <= 0 || h <= 0) return 0;
+    long long x0 = x, y0 = y, x1 = (long long)x + w, y1 = (long long)y + h;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > W) x1 = W;
+    if (y1 > H) y1 = H;
+    if (x1 <= x0 || y1 <= y0) return 0;
+    x = (int)x0; y = (int)y0; w = (int)(x1 - x0); h = (int)(y1 - y0);
 
+    if (h <= 0 || (size_t)w > SIZE_MAX / (size_t)h) return -1;
     uint8_t *buf = malloc((size_t)w * h);
     if (!buf) return -1;
     rgba_to_y8(rgba, W * 4, x, y, w, h, buf);
@@ -2522,6 +2530,7 @@ static void bg_draw(void)
     if (x1 <= x0 || y1 - y0 < 8) return;
     if (bg_drawn && (bg_px0 < x0 || bg_py0 < y0 || bg_px1 > x1 || bg_py1 > y1)) bg_restore();   /* the old one sticks out */
     int w = x1 - x0, h = y1 - y0;
+    if (h <= 0 || (size_t)w > SIZE_MAX / (size_t)h) return;
     uint8_t *buf = malloc((size_t)w * h);
     if (!buf) return;
     for (int j = 0; j < h; j++) memcpy(buf + (size_t)j * w, cur_y8 + (size_t)(y0 + j) * W + x0, (size_t)w);
@@ -2652,6 +2661,7 @@ static void qp_run(long long now)
     int w = x1 - x0, h = y1 - y0, n = qp_n, lq = qp_lowq;
     qp_valid = 0; qp_n = 0; qp_lowq = 0;
     if (w <= 0 || h <= 0 || !prev_valid) return;
+    if ((size_t)w > SIZE_MAX / (size_t)h) return;
     uint8_t *tmp = malloc((size_t)w * h);
     if (!tmp) return;
     for (int j = 0; j < h; j++) memcpy(tmp + (size_t)j * w, prev_y8 + (size_t)(y0 + j) * W + x0, (size_t)w);
@@ -2791,7 +2801,7 @@ static size_t init_y8(const char *shm, int sfd)
                 if (map != MAP_FAILED) {
                     y8_hdr = map;
                     if (same_size && y8_hdr->magic == VD_Y8_MAGIC && y8_hdr->version == VD_Y8_VERSION &&
-                        y8_hdr->width == LW && y8_hdr->height == LH && y8_hdr->stride == LW &&
+                        y8_hdr->width == (uint32_t)LW && y8_hdr->height == (uint32_t)LH && y8_hdr->stride == (uint32_t)LW &&
                         y8_hdr->slot_bytes == slot_bytes && y8_hdr->slot_count == 2 &&
                         __atomic_load_n(&y8_hdr->commit_seq, __ATOMIC_ACQUIRE) > 0) {
                         __atomic_store_n(&y8_hdr->reader_slot, VD_Y8_SLOT_NONE, __ATOMIC_RELEASE);
@@ -3397,23 +3407,54 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                 fmt = VD_Y8_FMT_RGBX;
                 seq = 0;
                 page = x == 2 ? (fb2_ok() ? 2 : last_page) : x & 1;
-                { int a, b; if (sscanf(line, "P %*d %d %d", &a, &b) == 2 && b > a) { if (a < ry0) ry0 = a; if (b > ry1) ry1 = b; } else rall = 1; }
+                { int a, b; if (sscanf(line, "P %*d %d %d", &a, &b) == 2 && b > a) {
+                      if (a < 0) a = 0;
+                      if (b > LH) b = LH;
+                      if (b > a) { if (a < ry0) ry0 = a; if (b > ry1) ry1 = b; }
+                  } else rall = 1; }
                 int mm = (sscanf(line, "P %*d %c", &m) == 1) ? (m == 'F' ? M_FULL : m == 'D' ? M_DU : m == 'G' ? M_GC16 : m == 'R' ? M_REAGL : M_AUTO) : M_AUTO;
                 if (mm == M_FULL || mode == M_AUTO) mode = mm;
             }
             else if (sscanf(line, "D %d %d %d %d %c", &x, &y, &w, &h, &m) >= 4) {
-                wipe_interrupted |= interrupt_wipe();
-                y8_streak = rgba_punched = 0;
-                punch_retry_at = -1;
-                if (!have) { bx0 = x; by0 = y; bx1 = x + w; by1 = y + h; have = 1; }
-                else {
-                    if (x < bx0) bx0 = x;
-                    if (y < by0) by0 = y;
-                    if (x + w > bx1) bx1 = x + w;
-                    if (y + h > by1) by1 = y + h;
+                /* Clip to the logical picture with int64 math: stride-wide and partially
+                   off-screen damage rects must still refresh their visible part; only an
+                   empty rect (or one entirely off-screen) is dropped. */
+                int d_bad = 0;
+                long long dx0 = 0, dy0 = 0, dx1 = 0, dy1 = 0;
+                if (w <= 0 || h <= 0) {
+                    d_bad = 1;
+                } else {
+                    dx0 = x; dy0 = y;
+                    dx1 = (long long)x + w; dy1 = (long long)y + h;
+                    if (dx0 < 0) dx0 = 0;
+                    if (dy0 < 0) dy0 = 0;
+                    if (dx1 > LW) dx1 = LW;
+                    if (dy1 > LH) dy1 = LH;
+                    if (dx1 <= dx0 || dy1 <= dy0) d_bad = 1;
                 }
-                int mm = m == 'F' ? M_FULL : m == 'D' ? M_DU : m == 'G' ? M_GC16 : m == 'R' ? M_REAGL : M_AUTO;
-                if (mm == M_FULL || mode == M_AUTO) mode = mm;
+                if (d_bad) {
+                    static long long d_reject_ms;
+                    long long d_now = now_ms();
+                    if (d_now - d_reject_ms > 5000) {
+                        d_reject_ms = d_now;
+                        fprintf(stderr, "epd: D rejected empty/off-screen rect %d+%d %dx%d (logical %dx%d)\n",
+                                x, y, w, h, LW, LH);
+                    }
+                } else {
+                    int cx0 = (int)dx0, cy0 = (int)dy0, cx1 = (int)dx1, cy1 = (int)dy1;
+                    wipe_interrupted |= interrupt_wipe();
+                    y8_streak = rgba_punched = 0;
+                    punch_retry_at = -1;
+                    if (!have) { bx0 = cx0; by0 = cy0; bx1 = cx1; by1 = cy1; have = 1; }
+                    else {
+                        if (cx0 < bx0) bx0 = cx0;
+                        if (cy0 < by0) by0 = cy0;
+                        if (cx1 > bx1) bx1 = cx1;
+                        if (cy1 > by1) by1 = cy1;
+                    }
+                    int mm = m == 'F' ? M_FULL : m == 'D' ? M_DU : m == 'G' ? M_GC16 : m == 'R' ? M_REAGL : M_AUTO;
+                    if (mm == M_FULL || mode == M_AUTO) mode = mm;
+                }
             }
             line = nl + 1;
         }

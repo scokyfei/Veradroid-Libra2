@@ -222,6 +222,7 @@ public class HostService extends Service {
         try {
             android.system.StructStat st = android.system.Os.lstat(f.getPath());
             if (st != null && (st.st_uid == 0 || st.st_uid == android.system.Os.getuid())
+                    && st.st_nlink == 1
                     && android.system.OsConstants.S_ISREG(st.st_mode)) return st;
             android.util.Log.w("VeraHome", "ctl rejected (untrusted owner/type): " + f.getName());
             f.delete();
@@ -337,12 +338,27 @@ public class HostService extends Service {
     }
 
     private void handle(String name) {
+        // 只处理 HostService 认识的 ctl 名字。cmd（FIFO）、status、settings.new、
+        // storage、bt.status、offlineupd.result 等由宿主自己消费，必须先在这里返回：
+        // CtlWatch 对 ctl/ 里每次写都会回调，若先 lstat/delete 会误删 FIFO（Batch B 后还会删得掉）。
+        boolean handled = name.equals("app")
+                || name.equals("storage.notice")
+                || (name.startsWith("notice.") && !name.endsWith(".tmp"))
+                || name.equals("usb.ask")
+                || name.equals("usb.gone")
+                || name.equals("lock.reset")
+                || name.startsWith("act.");
+        if (!handled) return;
         File f = new File(HostLink.CTL + name);
         if (!f.exists()) return;
+        // 所有被受理的 ctl/ 请求都必须先过信任检查：普通单链接文件、属主是 root 或 VeraHome 自己。
+        // 不信任的直接删掉，绝不执行。
+        android.system.StructStat st = statTrustedCtl(f);
+        if (st == null) return;
         if (name.equals("app")) {
             String want = null;
             try { BufferedReader r = new BufferedReader(new FileReader(f)); want = r.readLine(); r.close(); } catch (Exception ignored) { }
-            f.delete();
+            deleteCtl(f);
             if (want == null) return;
             want = want.trim();
             if (want.length() == 0) return;
@@ -356,11 +372,10 @@ public class HostService extends Service {
             // 宿主调整了存储空间（自动扩容、离线调整的结果、断电后的收尾）：告诉用户一声（boot/lib/storage.sh 的 st_notify）
             String l = null;
             try { BufferedReader r = new BufferedReader(new FileReader(f)); l = r.readLine(); r.close(); } catch (Exception ignored) { }
-            f.delete();
+            deleteCtl(f);
             String msg = storageNotice(l);
             if (msg != null) VeraToast.show(this, msg);
         } else if (name.startsWith("notice.")) {
-            if (name.endsWith(".tmp")) return;
             String title = null; StringBuilder body = new StringBuilder();
             try {
                 BufferedReader r = new BufferedReader(new FileReader(f));
@@ -369,23 +384,21 @@ public class HostService extends Service {
                 while ((line = r.readLine()) != null && body.length() < 1000) { if (body.length() > 0) body.append('\n'); body.append(line); }
                 r.close();
             } catch (Exception ignored) { }
-            f.delete();
+            deleteCtl(f);
             if (title == null || title.trim().length() == 0) return;
             notice(title.trim(), body.toString().trim());
         } else if (name.equals("usb.ask")) {
             // 插上了 USB 线（宿主 boot/lib/usb.sh 的 usb_ask）：问要不要切到 USB 传输
-            f.delete();
+            deleteCtl(f);
             usbAsk();
         } else if (name.equals("usb.gone")) {
             // 线拔了：还开着的插线提示收起来
-            f.delete();
+            deleteCtl(f);
             if (usbDialog != null) { try { usbDialog.dismiss(); } catch (Throwable ignored) { } usbDialog = null; }
         } else if (name.equals("lock.reset")) {
-            f.delete();
+            deleteCtl(f);
             if (LockScreen.enabled(this)) { LockScreen.clear(this); VeraToast.show(this, "锁屏密码已清除"); }
         } else if (name.startsWith("act.")) {
-            android.system.StructStat st = statTrustedCtl(f);
-            if (st == null) return;
             writeActAck(name, st.st_ino);
             deleteCtl(f);
             Perf.begin();   // 宿主手势到达：从这里算面板 / 切换器打开用了多久

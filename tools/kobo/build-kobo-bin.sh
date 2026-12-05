@@ -36,6 +36,12 @@ echo "[2/5] veradroid-input & vdbtkeys"
 $CC "$TOP/input/legacy/vinput.c" -lm -o "$OUT/veradroid-input"
 $CC "$TOP/bluetooth/vdbtkeys.c" -o "$OUT/vdbtkeys"
 
+echo "[2b/5] vdsign (Ed25519 release signature verifier)"
+"$ZIG" build-exe "$TOP/tools/kobo/vdsign.zig" \
+    -target arm-linux-musleabihf -mcpu=cortex_a9 -OReleaseSmall -fstrip \
+    -femit-bin="$OUT/vdsign"
+rm -f "$OUT/vdsign.o"
+
 echo "[3/5] pivot_init, vdlmk, vdloopdio, vdmkswap, vdsqueeze, vdnocap, vdwdhold, vdwifiscan"
 for p in pivot_init vdlmk vdloopdio vdmkswap vdsqueeze; do
     $CC "$TOP/tools/src/$p.c" -o "$OUT/$p"
