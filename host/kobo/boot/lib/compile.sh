@@ -13,7 +13,7 @@
 #
 # 什么时候编（0.89 用户诊断：系统更新后微信读书的 odex 失效，宿主在用户正读书时给微信读书本身重编 357 秒——dex2oat 173 MB
 # + 微信读书 221 MB，MemAvailable 掉到 zram 换页、system_server lowmem、微信读书的 :seg 服务 ANR、WindowManager 锁等了 8.9 秒）：
-# - 前台的应用（$X/fg，VeraHome 的 HostService 在任务栈一变时写）不编：跳过它先编别的，它离开前台再编。
+# - 前台的应用（$X/home/fg，VeraHome 的 HostService 在任务栈一变时写）不编：跳过它先编别的，它离开前台再编。
 #   编着的时候它到了前台：马上停掉 dex2oat（和给安装让路一样），重新排队。
 # - 用户在用（COMPILE_IDLE_S 秒内摸过屏：action.sh 的 poke 每 20 秒最多 touch 一次 $W/lastinput）：dex2oat 单线程，
 #   可用内存不到 COMPILE_ACTIVE_MB（1 GB 机型 400，512 MB 机型 200）不开始；编着时掉到 COMPILE_ACTIVE_ABORT_MB
@@ -130,8 +130,9 @@ compile_needed() { # pkg [force|stale]
 
 compile_status() { # KEY=value...
     [ -d $X/ctl ] || return 0
-    _cst_tmp="$CST.tmp.$$"
-    printf '%s\n' "$@" > "$_cst_tmp" 2>/dev/null && chmod 644 "$_cst_tmp" 2>/dev/null && mv -f "$_cst_tmp" "$CST" || rm -f "$_cst_tmp" 2>/dev/null
+    _cst_tmp=$(mktemp "$W/compile.status.XXXXXX") || return 0
+    printf '%s\n' "$@" > "$_cst_tmp" 2>/dev/null &&
+        kfb_replace_file "$_cst_tmp" "$CST" 0644 || rm -f "$_cst_tmp" 2>/dev/null
 }
 # 排队（去重）。$2=force：强制重编；stale：Android 说这份 odex 不能用，绕过过滤器检查
 compile_enqueue() { # pkg [force|stale]
@@ -352,8 +353,8 @@ compile_battery_ok() {
     [ "$b" -ge 20 ]
 }
 mem_avail_mb() { awk '/^MemAvailable:/{a=$2} /^MemFree:/{f=$2} /^Cached:/{c=$2} END{print int((a ? a : f + c) / 1024)}' /proc/meminfo; }
-# 前台应用的包名（VeraHome 写的 $X/fg；没有就空）
-compile_fg() { head -n 1 $X/fg 2>/dev/null | tr -d '\r '; }
+# 前台应用的包名（VeraHome 写的 $X/home/fg；没有就空）
+compile_fg() { [ -f "$X/home/fg" ] && [ ! -L "$X/home/fg" ] || return 0; head -n 1 "$X/home/fg" 2>/dev/null | tr -d '\r '; }
 # 应用有没有进程在跑（前台、后台服务、:push / :seg 这类子进程都算）：按 packages.list 里的 uid 找 /proc（宿主看得见容器里的进程），
 # 一次 awk 读完，不为每个进程 fork。dex2oat 是 installd 用 5xxxx 的共享 gid 起的，不会被算成应用自己。
 # 为什么要看（0.98 门禁 PW6 模拟器 0.97 -> 0.98 第一次开机）：cmd package compile -f 先删掉应用的 odex 再从头写新的，写完前

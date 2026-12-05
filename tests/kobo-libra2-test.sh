@@ -482,7 +482,7 @@ if grep -q '^offlineupd_worker()' "$CMD" \
     && grep -q 'pid_lock_acquire "$W/offlineupd.lock" 2 20' "$CMD" \
     && grep -q 'pid_lock_release' "$CMD" \
     && grep -qF 'rm -f "$X/ctl/offlineupd.result" "$X/ctl/offlineupd.result.tmp"*' "$CMD" \
-    && grep -q 'OUD_RESULT.tmp.$OUD_PID' "$CMD" \
+    && grep -q 'mktemp "$W/offlineupd.result.XXXXXX"' "$CMD" \
     && grep -q 'state=restarting' "$CMD" \
     && grep -q 'restarting directly' "$CMD"; then
     ok "cmd.sh: offlineupd runs detached under a pid lock with atomic ok=0/ok=1 receipts and a restart fallback"
@@ -496,7 +496,7 @@ if grep -q 'wa_apkinst_status installing' "$CMD" \
     && grep -q 'Unknown option' "$CMD" \
     && grep -q 'transient error' "$CMD" \
     && grep -q 'storage/emulated/0/' "$CMD" \
-    && grep -qF 'inst.$iname.tmp.$iwpid' "$CMD" \
+    && grep -qF 'mktemp "$W/inst.$iname.XXXXXX"' "$CMD" \
     && grep -q 'Failure \[未知错误\]' "$CMD" \
     && grep -q 'iheld=0' "$CMD" \
     && grep -qF '[ "$iheld" = 1 ]' "$CMD" \
@@ -754,6 +754,7 @@ check_appslim_behaviour() (
     VD=$TOP/host/kobo; SYS=$T/as-sys; X=$T/as-x; W=$T/as-w
     rm -rf "$SYS" "$X" "$W"
     mkdir -p "$SYS/data/system" "$X" "$W" || exit 1
+    VD_COMMON_HELPERS_ONLY=1 . "$TOP/host/kobo/boot/lib/common.sh" || exit 1
     cat > "$SYS/data/system/packages.xml" <<'XML'
 <packages>
 <package name="com.dragon.read" codePath="/data/app/com.dragon.read-1" version="74532" />
@@ -1657,6 +1658,7 @@ fi
 #     wake node + IRQ accounting, and the stop.sh restore for Nickel.
 check_hall_cover() (
     set +eu
+    VD_COMMON_HELPERS_ONLY=1 . "$TOP/host/kobo/boot/lib/common.sh" || exit 1
     ST=$TOP/host/kobo/boot/lib/settings.sh
     SL=$TOP/host/kobo/boot/lib/sleep.sh
     SOP=$TOP/host/kobo/boot/stop.sh
@@ -1778,6 +1780,7 @@ fi
 #     vinput long-press timer with wake safety, action.sh dispatch + recent_wake guard, UI wiring.
 check_power_buttons() (
     set +eu
+    VD_COMMON_HELPERS_ONLY=1 . "$TOP/host/kobo/boot/lib/common.sh" || exit 1
     ST=$TOP/host/kobo/boot/lib/settings.sh
     SL=$TOP/host/kobo/boot/lib/sleep.sh
     AC=$TOP/host/kobo/boot/action.sh
@@ -2295,15 +2298,17 @@ fi
 
 # -- 4A-2 ctl trust (root OR VeraHome uid + inode) + act.ack in kfb/home + fresh act.lock/act.panel
 b4_fixed "$CT" 'mkdir -p "$X/home"' 'container does not create kfb/home'
-b4_fixed "$CT" 'chmod 1777 "$X" "$X/ctl"' 'display_prepare no longer leaves kfb + ctl sticky/writable'
-if grep -qF 'chmod 1777 "$X" "$X/ctl" "$X/home"' "$CT"; then
+b4_fixed "$CT" 'chmod 1777 "$X"' 'display_prepare no longer leaves kfb sticky/writable'
+if grep -qF 'chmod 1777 "$X" "$X/ctl"' "$CT" ||
+    grep -qF 'chmod 1777 "$X" "$X/ctl" "$X/home"' "$CT"; then
     fail "Batch 4: display_prepare resets kfb/home to 1777 (undoes cmd_fifo_permissions 0700)"
 fi
 b4_fixed "$CT" 'chown "$vh_uid:$vh_uid" "$X/home"' 'cmd_fifo_permissions does not give kfb/home to VeraHome'
 b4_fixed "$CT" 'chmod 0700 "$X/home"' 'kfb/home is never tightened to 0700'
 b4_fixed "$CT" 'chmod 1777 "$X/home"' 'first boot cannot give VeraHome a writable kfb/home'
 b4_fixed "$CT" 'chown 0:0 "$X/home"' 'UID-unavailable fallback leaves kfb/home unrestricted'
-b4_fixed "$CT" 'rm -f "$X/home/act.ack"' 'a foreign/symlinked act.ack is never dropped'
+b4_fixed "$CT" '[ -L "$entry" ] || [ ! -f "$entry" ]' 'home sweep does not reject symlinks / non-regular entries'
+b4_fixed "$CT" 'rm -rf "$entry"' 'home sweep does not drop foreign/non-regular entries'
 b4_fixed "$HS" 'new File(HostLink.KFB + "home/act.ack")' 'HostService does not write home/act.ack'
 b4_fixed "$HS" 'android.system.StructStat statTrustedCtl(File f)' 'HostService lost statTrustedCtl()'
 b4_fixed "$HS" 'st.st_uid == android.system.Os.getuid()' 'HostService does not accept its own uid for ctl files'
@@ -3427,6 +3432,481 @@ AEOF
     fi
 else
     ok "S4 vdsign/localupdate E2E skipped (Zig, zip, unzip or sha256sum not available)"
+fi
+
+# 16d. Batch B: trust-boundary hardening (S6-S10): private ctl/, atomic W-staged
+#      writes, symlink-safe lasttouch/fg/settings, authenticated fb2/sleep flags.
+CTB=$TOP/host/kobo/boot/lib/container.sh
+COMB=$TOP/host/kobo/boot/lib/common.sh
+STOR=$TOP/host/kobo/boot/lib/storage.sh
+ASLIM=$TOP/host/kobo/boot/lib/appslim.sh
+WGB=$TOP/host/kobo/boot/lib/watchdog.sh
+BTS=$TOP/host/kobo/boot/lib/bt.sh
+STB=$TOP/host/kobo/boot/lib/status.sh
+SLP=$TOP/host/kobo/boot/lib/sleep.sh
+ACTB=$TOP/host/kobo/boot/action.sh
+HWC=$TOP/android/hwcomposer/hwc_kindle.c
+EPDB=$TOP/display/legacy/epd.c
+VINB=$TOP/input/legacy/vinput.c
+HLB=$J/HostLink.java
+HSB=$J/HostService.java
+HAB=$J/HomeActivity.java
+
+bB_fixed() { grep -qF -- "$2" "$1" || fail "Batch B: $3 (missing in ${1#$TOP/})"; }
+bB_none()  { if grep -qF -- "$2" "$1"; then fail "Batch B: $3 (still in ${1#$TOP/})"; fi; }
+bB_mode()  { ls -ld "$1" 2>/dev/null | awk '{print $1}' | sed 's/[@+]//g'; }
+
+# -- B-S6a: display_prepare pre-creates the two 1777-race targets, and the only
+#           1777 directory it resets is $X (cmd_fifo_permissions owns ctl/home).
+if grep -qF 'chmod 1777 "$X" "$X/ctl"' "$CTB" || grep -qF 'chmod 1777 "$X" "$X/ctl" "$X/home"' "$CTB"; then
+    fail "Batch B: display_prepare still resets \$X/ctl (or home) to 1777"
+else
+    ok "Batch B: display_prepare resets only sticky \$X; ctl/home stay owned by cmd_fifo_permissions"
+fi
+bB_fixed "$CTB" ': > "$X/lasttouch" && chown 0:0 "$X/lasttouch" && chmod 0644 "$X/lasttouch"' \
+    'display_prepare does not pre-create root:root 0644 lasttouch'
+bB_fixed "$CTB" ': > "$X/fb2" && chown 1000:1003 "$X/fb2" && chmod 0660 "$X/fb2"' \
+    'display_prepare does not pre-create system:graphics 0660 fb2'
+bB_fixed "$CTB" ': > "$X/page" && chown 1000:1003 "$X/page" && chmod 0660 "$X/page"' \
+    'display_prepare does not pre-create system:graphics 0660 page'
+bB_fixed "$CTB" 'for _pf in appknobs.pkg appprof appknobs density.apps density.fg hostnet settings wrmaint.txt; do' \
+    'display_prepare does not pre-create the host-published root files'
+bB_fixed "$CTB" ': > "$X/$_pf" && chown 0:0 "$X/$_pf" && chmod 0644 "$X/$_pf"' \
+    'pre-created host files are not root-owned 0644'
+bB_fixed "$CTB" 'mkdir -m 0755 "$X/saver" && chown 0:0 "$X/saver"' \
+    'display_prepare does not pre-create root-owned 0755 X/saver'
+bB_fixed "$CTB" 'rm -rf "$W"/saver.* 2>/dev/null || true' \
+    'display_prepare does not clean stale W/saver.* staging dirs'
+
+# -- B-S6b: cmd_fifo_permissions tightens + sweeps ctl, keeps first-boot 1777,
+#           and locks ctl+home to 0:0 0700 when the VeraHome uid is unavailable.
+bB_fixed "$CTB" 'chown "$vh_uid:$vh_uid" "$X/ctl" && chmod 0700 "$X/ctl"' \
+    'known uid does not tighten ctl to 0700 $vh_uid:$vh_uid'
+bB_fixed "$CTB" 'for entry in "$X/ctl"/* "$X/ctl"/.[!.]* "$X/ctl"/..?*' \
+    'ctl sweep does not cover dotfiles'
+bB_fixed "$CTB" 'if [ -L "$entry" ]; then' 'ctl sweep never rejects symlinks'
+bB_fixed "$CTB" 'rm -rf "$entry" || return 1' 'ctl sweep does not rm -rf untrusted entries'
+bB_fixed "$CTB" '0|"$vh_uid") ;;' 'ctl sweep does not accept root / VeraHome owners'
+bB_fixed "$CTB" '[ "$entry" != "$X/ctl/cmd" ] || continue' \
+    'ctl sweep can remove the authenticated cmd FIFO'
+bB_fixed "$CTB" 'chown "0:$vh_uid" "$X/ctl/cmd" && chmod 0660 "$X/ctl/cmd"' \
+    'cmd FIFO is not root:VeraHome 0660'
+bB_fixed "$CTB" '[ ! -d "$X/ctl" ] || [ -L "$X/ctl" ] || { chmod 1777 "$X/ctl" || return 1; }' \
+    'first boot does not leave ctl at 1777 for VeraHome'
+bB_fixed "$CTB" 'chown 0:0 "$X/ctl" && chmod 0755 "$X/ctl"' \
+    'UID-unavailable fallback does not lock ctl to 0:0 0755'
+bB_fixed "$CTB" 'chown 0:0 "$X/ctl/cmd" && chmod 0600 "$X/ctl/cmd"' \
+    'UID-unavailable fallback does not lock the FIFO to 0:0 0600'
+bB_fixed "$CTB" 'rm -f "$X/home/fg" || return 1' \
+    'UID-unavailable fallback leaves a stale home/fg'
+bB_fixed "$CTB" 'for entry in "$X/home"/* "$X/home"/.[!.]* "$X/home"/..?*' \
+    'home sweep does not cover dotfiles'
+bB_fixed "$CTB" '[ -L "$entry" ] || [ ! -f "$entry" ]' \
+    'home sweep does not reject symlinks / non-regular entries'
+bB_fixed "$CTB" 'cmd_uid=$(stat -c '\''%u'\'' "$X/ctl/cmd"' \
+    'FIFO ownership is not read before the mode change'
+bB_fixed "$CTB" 'cmd_mode=$(stat -c '\''%a'\'' "$X/ctl/cmd"' \
+    'FIFO mode is not read before the mode change'
+bB_fixed "$CTB" '[ "$cmd_mode" != 660 ] && [ "$cmd_mode" != 0660 ]' \
+    'already-secured FIFO still bounces through 0600'
+bB_fixed "$CTB" '[ "$cached_uid" -gt 0 ]' 'cached VeraHome uid is not validated numeric > 0'
+bB_fixed "$CTB" 'IFS= read -r cached_uid < "$W/verahome.uid"' \
+    'listen/booted do not fall back to $W/verahome.uid'
+b_ctl_fn=$(awk '/^cmd_fifo_permissions\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$CTB")
+b_ctl_sweep=$(printf '%s\n' "$b_ctl_fn" | grep -n 'for entry in "$X/ctl"' | head -1 | cut -d: -f1)
+b_home_sweep=$(printf '%s\n' "$b_ctl_fn" | grep -n 'for entry in "$X/home"' | head -1 | cut -d: -f1)
+b_cmd_mode=$(printf '%s\n' "$b_ctl_fn" | grep -n 'cmd_uid=$(stat' | head -1 | cut -d: -f1)
+if [ -n "$b_ctl_sweep" ] && [ -n "$b_home_sweep" ] && [ -n "$b_cmd_mode" ] &&
+    [ "$b_ctl_sweep" -lt "$b_cmd_mode" ] && [ "$b_home_sweep" -lt "$b_cmd_mode" ]; then
+    ok "Batch B: ctl/home sweeps run before the cmd FIFO mode change"
+else
+    fail "Batch B: cmd FIFO mode is changed before the ctl/home sweeps"
+fi
+bB_fixed "$AB" 'chmod 1777 "$X" 2>/dev/null || true' \
+    'after_boot does not leave only $X sticky'
+bB_none "$AB" 'chmod 1777 "$X" "$X/ctl"' 'after_boot still reopens ctl to 1777'
+
+check_b_ctl_permissions() (
+    set +eu
+    R=$T/b-ctl; rm -rf "$R"
+    mkdir -p "$R/w" "$R/x/ctl" "$R/x/home" "$R/sys/data/system" || exit 1
+    W=$R/w; X=$R/x; SYS=$R/sys
+    t() { :; }
+    eval "$(sed -n '/^cmd_fifo_permissions() {$/,/^}$/p' "$CTB")" || exit 1
+    verahome_uid() { id -u; }
+    chown() { printf '%s %s\n' "$1" "$2" >> "$R/chown.log"; return 0; }
+    chmod() { printf '%s %s\n' "$1" "$2" >> "$R/chmod.log"; command chmod "$@"; }
+    stat() {
+        if [ "$1" = "-c" ]; then
+            case "$2" in
+                %u)
+                    case "$3" in
+                        "$X/ctl/cmd") echo 0 ;;
+                        "$X/ctl/foreign"|"$X/home/foreign") echo 1234 ;;
+                        "$W/verahome.uid") echo 0 ;;
+                        *) id -u ;;
+                    esac
+                    return 0 ;;
+                %g)
+                    case "$3" in
+                        "$X/ctl/cmd") id -u ;;
+                        *) command stat -c %g "$3" 2>/dev/null || command stat -f %g "$3" ;;
+                    esac
+                    return 0 ;;
+                %a)
+                    command stat -c %a "$3" 2>/dev/null || command stat -f %Lp "$3"
+                    return 0 ;;
+            esac
+        fi
+        command stat "$@"
+    }
+    mkfifo "$X/ctl/cmd" || exit 1
+    printf 'keep\n' > "$X/ctl/status" || exit 1
+    printf 'target\n' > "$R/target" || exit 1
+    ln -s "$R/target" "$X/ctl/evil.link" || exit 1
+    printf 'foreign\n' > "$X/ctl/foreign" || exit 1
+    printf 'ack\n' > "$X/home/act.ack" || exit 1
+    printf 'foreign\n' > "$X/home/foreign" || exit 1
+    ln -s "$R/target" "$X/home/evil.link" || exit 1
+    mkfifo "$X/home/fg" || exit 1
+    cmd_fifo_permissions booted || exit 1
+    [ -p "$X/ctl/cmd" ] || exit 1
+    [ -f "$X/ctl/status" ] || exit 1
+    [ ! -e "$X/ctl/evil.link" ] && [ ! -L "$X/ctl/evil.link" ] || exit 1
+    [ "$(cat "$R/target")" = target ] || exit 1
+    [ ! -e "$X/ctl/foreign" ] || exit 1
+    [ -f "$X/home/act.ack" ] || exit 1
+    [ ! -e "$X/home/foreign" ] || exit 1
+    [ ! -e "$X/home/evil.link" ] && [ ! -L "$X/home/evil.link" ] || exit 1
+    [ ! -e "$X/home/fg" ] && [ ! -p "$X/home/fg" ] || exit 1
+    [ "$(bB_mode "$X/ctl")" = "drwx------" ] || exit 1
+    [ "$(bB_mode "$X/home")" = "drwx------" ] || exit 1
+    grep -qF -- "$(id -u):$(id -u) $X/ctl" "$R/chown.log" || exit 1
+    grep -qF -- "0:$(id -u) $X/ctl/cmd" "$R/chown.log" || exit 1
+    # cached uid on listen: no 1777 reopen, and an already-secured FIFO is not bounced through 0600.
+    rm -f "$R/chmod.log"
+    verahome_uid() { :; }
+    cmd_fifo_permissions listen || exit 1
+    [ "$(bB_mode "$X/ctl")" = "drwx------" ] || exit 1
+    if grep -qF -- "0600 $X/ctl/cmd" "$R/chmod.log"; then exit 1; fi
+    # first boot: no uid + no cache -> ctl + home stay 1777, FIFO 0666 until after_boot.
+    rm -rf "$X/ctl" "$X/home"; mkdir -p "$X/ctl" "$X/home" || exit 1
+    mkfifo "$X/ctl/cmd" || exit 1
+    : > "$SYS/data/system/packages.list"
+    rm -f "$W/boot_completed"
+    cmd_fifo_permissions prepare || exit 1
+    [ "$(bB_mode "$X/ctl")" = "drwxrwxrwt" ] || exit 1
+    [ "$(bB_mode "$X/home")" = "drwxrwxrwt" ] || exit 1
+    case "$(bB_mode "$X/ctl/cmd")" in prw-rw-rw-*) ;; *) exit 1 ;; esac
+    # true UID unavailable after boot: ctl 0755, home 0700, FIFO 0600, stale fg removed.
+    printf 'com.stale.fg\n' > "$X/home/fg" || exit 1
+    : > "$W/boot_completed"
+    cmd_fifo_permissions booted || exit 1
+    [ ! -e "$X/home/fg" ] && [ ! -L "$X/home/fg" ] || exit 1
+    [ "$(bB_mode "$X/ctl")" = "drwxr-xr-x" ] || exit 1
+    [ "$(bB_mode "$X/home")" = "drwx------" ] || exit 1
+    case "$(bB_mode "$X/ctl/cmd")" in prw-------*) ;; *) exit 1 ;; esac
+    grep -qF -- "0:0 $X/ctl" "$R/chown.log" || exit 1
+    exit 0
+)
+if check_b_ctl_permissions; then
+    ok "Batch B ctl fixture: cached-uid listen, 0700 ctl/home sweep (FIFO/symlink/foreign), no 0600 bounce, first boot 1777, uid-down ctl 0755/FIFO 0600"
+else
+    fail "Batch B ctl fixture: tighten/sweep/cache/first-boot/uid-unavailable behaviour is wrong"
+fi
+
+# -- B-S6c: kfb_atomic_write / kfb_touch_lasttouch never follow a symlink at <dest>.
+check_b_kfb_helpers() (
+    set +eu
+    R=$T/b-helpers; rm -rf "$R"; mkdir -p "$R/w" "$R/x/ctl" || exit 1
+    W=$R/w; X=$R/x
+    VD_COMMON_HELPERS_ONLY=1 . "$COMB" || exit 1
+    chown() { return 0; }
+    mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"; }
+    ino() { stat -c %i "$1" 2>/dev/null || stat -f %i "$1"; }
+    links() { stat -c %h "$1" 2>/dev/null || stat -f %l "$1"; }
+    printf 'original\n' > "$R/target" || exit 1
+    ln -s "$R/target" "$X/ctl/out" || exit 1
+    printf 'replacement\n' | kfb_atomic_write "$X/ctl/out" 0640 || exit 1
+    [ ! -L "$X/ctl/out" ] && [ -f "$X/ctl/out" ] || exit 1
+    [ "$(cat "$X/ctl/out")" = replacement ] || exit 1
+    [ "$(cat "$R/target")" = original ] || exit 1
+    [ "$(bB_mode "$X/ctl/out")" = "-rw-r-----" ] || exit 1
+    # planted directory at <dest>: removed, never moved into.
+    mkdir -p "$X/ctl/destdir" || exit 1
+    printf 'inside\n' > "$X/ctl/destdir/inside" || exit 1
+    printf 'dir-replacement\n' | kfb_atomic_write "$X/ctl/destdir" 0644 || exit 1
+    [ -f "$X/ctl/destdir" ] && [ ! -L "$X/ctl/destdir" ] || exit 1
+    [ "$(cat "$X/ctl/destdir")" = dir-replacement ] || exit 1
+    [ ! -e "$X/ctl/destdir/inside" ] || exit 1
+    # symlink to a directory: link removed, target directory untouched.
+    mkdir -p "$R/dirtarget" || exit 1
+    printf 'keep-dir\n' > "$R/dirtarget/keep" || exit 1
+    ln -s "$R/dirtarget" "$X/ctl/linkdir" || exit 1
+    printf 'link-replacement\n' | kfb_atomic_write "$X/ctl/linkdir" 0644 || exit 1
+    [ -f "$X/ctl/linkdir" ] && [ ! -L "$X/ctl/linkdir" ] || exit 1
+    [ "$(cat "$X/ctl/linkdir")" = link-replacement ] || exit 1
+    [ "$(cat "$R/dirtarget/keep")" = keep-dir ] || exit 1
+    # lasttouch symlink -> target: replaced atomically, target mtime untouched.
+    ln -s "$R/target" "$X/lasttouch" || exit 1
+    before=$(mtime "$R/target") || exit 1
+    sleep 1
+    kfb_touch_lasttouch || exit 1
+    [ ! -L "$X/lasttouch" ] && [ -f "$X/lasttouch" ] || exit 1
+    [ "$(cat "$R/target")" = original ] || exit 1
+    [ "$(mtime "$R/target")" = "$before" ] || exit 1
+    # root-owned regular file: touched in place (same inode) instead of replaced.
+    first=$(ino "$X/lasttouch") || exit 1
+    stat() {
+        if [ "$1" = "-c" ] && [ "$2" = "%u" ]; then echo 0; return 0; fi
+        command stat "$@"
+    }
+    kfb_touch_lasttouch || exit 1
+    [ "$(ino "$X/lasttouch")" = "$first" ] || exit 1
+    # sleep flag: foreign file, symlink and directory are all replaced by an empty regular file.
+    printf 'foreign-sleep\n' > "$X/ctl/sleep" || exit 1
+    kfb_sleep_flag_set || exit 1
+    [ -f "$X/ctl/sleep" ] && [ ! -L "$X/ctl/sleep" ] && [ ! -s "$X/ctl/sleep" ] || exit 1
+    [ "$(links "$X/ctl/sleep")" = 1 ] || exit 1
+    rm -f "$X/ctl/sleep"; mkdir "$X/ctl/sleep" || exit 1
+    kfb_sleep_flag_set || exit 1
+    [ -f "$X/ctl/sleep" ] && [ ! -d "$X/ctl/sleep" ] && [ ! -s "$X/ctl/sleep" ] || exit 1
+    rm -f "$X/ctl/sleep"; ln -s "$R/target" "$X/ctl/sleep" || exit 1
+    kfb_sleep_flag_set || exit 1
+    [ -f "$X/ctl/sleep" ] && [ ! -L "$X/ctl/sleep" ] && [ ! -s "$X/ctl/sleep" ] || exit 1
+    [ "$(cat "$R/target")" = original ] || exit 1
+    # no temp files left behind in X
+    [ -z "$(ls -A "$X/ctl" | grep -Ev '^(out|destdir|linkdir|sleep)$')" ] || exit 1
+    exit 0
+)
+if check_b_kfb_helpers; then
+    ok "Batch B helpers: atomic writes replace symlinks, planted dirs and symlink-to-dirs; sleep flag replaces foreign/symlink/dir"
+else
+    fail "Batch B helpers: atomic replace, symlink-safe lasttouch or sleep-flag install is wrong"
+fi
+
+# -- B-R3: saver dir staging/cleanup and storage detail/info publishing.
+SAVERB=$TOP/host/kobo/boot/lib/saver.sh
+bB_fixed "$SAVERB" '_saver_tmp=$(mktemp -d "$W/saver.XXXXXX")' \
+    'saver list does not stage in W'
+bB_fixed "$SAVERB" "trap 'rm -rf \"\$_saver_tmp\"' EXIT INT TERM" \
+    'saver staging has no EXIT/INT/TERM cleanup trap'
+bB_fixed "$SAVERB" 'rm -rf "$X/saver"/* "$X/saver"/.[!.]* "$X/saver"/..?*' \
+    'saver does not clear only the contents of X/saver'
+bB_fixed "$SAVERB" 'rm -rf "$W"/saver.* "$X/ctl/saver.listed"' \
+    'saver done does not clean W/saver.* + saver.listed'
+bB_fixed "$STOP" 'rm -rf "$W"/saver.*' \
+    'stop.sh does not clean W/saver.* staging dirs'
+b_saver_done=$(sed -n '/^    done)/p' "$SAVERB")
+if printf '%s\n' "$b_saver_done" | grep -qF 'rm -rf "$X/saver"/*' &&
+    ! printf '%s\n' "$b_saver_done" | grep -qE 'rm -rf "\$X/saver"([^/]|$)'; then
+    ok "Batch B: saver done keeps X/saver itself and only clears its contents"
+else
+    fail "Batch B: saver done deletes/replaces X/saver itself"
+fi
+if grep -qF 'rm -rf "$X/saver" && mkdir -m 0755 "$X/saver" && chown 0:0 "$X/saver"' "$SAVERB" &&
+    grep -qF '[ -L "$X/saver" ] || [ ! -d "$X/saver" ]' "$SAVERB"; then
+    ok "Batch B: saver repairs a foreign/symlinked X/saver before staging"
+else
+    fail "Batch B: saver does not authenticate/repair X/saver"
+fi
+bB_fixed "$STOR" 'tmp=$(mktemp "$W/storage.detail.XXXXXX") || exit 0' \
+    'storage.detail is not W-staged'
+bB_fixed "$STOR" 'kfb_replace_file "$tmp" "$X/ctl/storage.detail" 0644' \
+    'storage.detail install is not guarded'
+bB_fixed "$STOR" '_st_tmp=$(mktemp "$W/storage.XXXXXX") || return 0' \
+    'storage info is not W-staged'
+bB_fixed "$STOR" 'if st_info > "$_st_tmp" 2>/dev/null; then' \
+    'storage info publishes even when st_info fails'
+bB_fixed "$COMB" 'chmod "${3:-0644}" "$1" || { rm -rf "$1"; return 1; }' \
+    'kfb_replace_file failure cleanup does not rm -rf a directory temp'
+
+# -- B-S6d: no fixed-name *.tmp writes left directly in $X or $X/ctl.
+b_tmp_bad=$(grep -nE '\$X/[^" ]*\.tmp' \
+    "$STOR" "$ASLIM" "$WGB" "$CMD" "$BTS" "$STB" "$TOP/host/kobo/boot/lib/appprof.sh" \
+    "$TOP/host/kobo/boot/lib/network.sh" "$TOP/host/kobo/boot/lib/settings.sh" \
+    "$TOP/host/kobo/boot/lib/saver.sh" "$TOP/host/kobo/boot/lib/compile.sh" \
+    "$TOP/host/kobo/boot/lib/webadmin.sh" "$TOP/host/kobo/boot/lib/progress.sh" |
+    grep -Ev 'rm -f|rm -rf' || true)
+if [ -z "$b_tmp_bad" ]; then
+    ok "Batch B: no fixed-name *.tmp write remains under \$X/ or \$X/ctl/ (only rm cleanup)"
+else
+    fail "Batch B: fixed-name tmp write still under \$X: $b_tmp_bad"
+fi
+bB_fixed "$STOR" 'kfb_replace_file "$_st_tmp" "$X/ctl/storage" 0644' 'storage info is not W-staged atomic'
+bB_fixed "$STOR" 'kfb_atomic_write "$X/ctl/storage.result" 0644' 'storage resize result is not W-staged atomic'
+bB_fixed "$ASLIM" 'kfb_atomic_write "$X/appknobs.pkg" 0644' 'appknobs.pkg is not W-staged atomic'
+bB_fixed "$WGB" '| kfb_atomic_write "$X/ctl/diag.export" 0644' 'diag.export is not W-staged atomic'
+bB_fixed "$CMD" 'mktemp "$W/offlineupd.result.XXXXXX"' 'offlineupd receipt is not W-staged'
+bB_fixed "$CMD" 'mktemp "$W/inst.$iname.XXXXXX"' 'install receipt is not W-staged'
+bB_fixed "$CMD" 'mktemp "$W/uninst.$a.XXXXXX"' 'uninstall receipt is not W-staged'
+bB_fixed "$CMD" 'mktemp "$W/cfgbackup.result.XXXXXX"' 'cfgbackup result is not W-staged'
+bB_fixed "$CMD" 'mktemp "$W/cfgbackup.list.XXXXXX"' 'cfgbackup list is not W-staged'
+bB_fixed "$CMD" 'kfb_replace_file "$_dd" "$X/ctl/diag.done" 0644' 'diag.done is not W-staged'
+bB_fixed "$BTS" 'mktemp "$W/bt.result.XXXXXX"' 'bt.result is not W-staged'
+bB_fixed "$BTS" 'mktemp "$W/bt.list.XXXXXX"' 'bt.list is not W-staged'
+bB_fixed "$STB" 'mktemp "$W/status.XXXXXX"' 'status is not W-staged'
+bB_none "$STB" 'status.tmp.$status_pid' 'status still uses a ctl/-local fixed temp'
+bB_fixed "$TOP/host/kobo/boot/lib/appprof.sh" 'kfb_atomic_write "$X/appprof" 0644' 'appprof is not W-staged'
+bB_fixed "$TOP/host/kobo/boot/lib/appprof.sh" 'kfb_atomic_write "$X/appknobs.d/epd" 0644' 'appknobs.d/epd is not W-staged'
+bB_fixed "$TOP/host/kobo/boot/lib/appprof.sh" 'kfb_atomic_write "$X/appknobs" 0644' 'appknobs is not W-staged'
+bB_fixed "$TOP/host/kobo/boot/lib/appprof.sh" 'kfb_atomic_write "$X/density.apps" 0644' 'density.apps is not W-staged'
+bB_fixed "$TOP/host/kobo/boot/lib/appprof.sh" 'kfb_replace_file "$_df_tmp" "$X/density.fg" 0644' 'density.fg is not W-staged'
+bB_fixed "$TOP/host/kobo/boot/lib/network.sh" 'mktemp "$W/hostnet.XXXXXX"' 'hostnet is not W-staged'
+bB_fixed "$TOP/host/kobo/boot/lib/network.sh" 'kfb_replace_file "$_hn_tmp" "$X/hostnet" 0644' 'hostnet install is not guarded'
+bB_fixed "$TOP/host/kobo/boot/lib/settings.sh" 'mktemp "$W/settings.XXXXXX"' 'settings publish is not W-staged'
+bB_fixed "$TOP/host/kobo/boot/lib/settings.sh" 'kfb_replace_file "$_sptmp" "$X/settings" 0644' 'settings install is not guarded'
+bB_fixed "$TOP/host/kobo/boot/lib/saver.sh" 'mktemp -d "$W/saver.XXXXXX"' 'saver dir is not W-staged'
+bB_fixed "$TOP/host/kobo/boot/lib/saver.sh" 'mv -f "$_sf" "$X/saver/"' 'saver does not move staged files into X/saver'
+bB_fixed "$TOP/host/kobo/boot/lib/saver.sh" 'kfb_atomic_write "$X/ctl/saver.listed" 0644' 'saver.listed is not W-staged'
+bB_fixed "$TOP/host/kobo/boot/lib/compile.sh" 'mktemp "$W/compile.status.XXXXXX"' 'compile.status is not W-staged'
+bB_fixed "$TOP/host/kobo/boot/lib/compile.sh" 'kfb_replace_file "$_cst_tmp" "$CST" 0644' 'compile.status install is not guarded'
+bB_fixed "$TOP/host/kobo/boot/lib/webadmin.sh" 'mktemp "$W/apkinst.status.XXXXXX"' 'apkinst.status is not W-staged'
+bB_fixed "$TOP/host/kobo/boot/lib/webadmin.sh" 'kfb_replace_file "$_as_t" "$X/ctl/apkinst.status" 0644' 'apkinst.status install is not guarded'
+bB_fixed "$TOP/host/kobo/boot/lib/progress.sh" 'mktemp "$W/vp.XXXXXX"' 'vp_kvw is not W-staged'
+bB_fixed "$TOP/host/kobo/boot/lib/progress.sh" 'kfb_replace_file "$_vp_tmp" "$kf" 0644' 'vp_kvw install is not guarded'
+bB_none "$SLP" 'chmod 644 "$X/lasttouch"' 'sleep.sh still chmods lasttouch (follows a symlink)'
+if [ "$(grep -c 'kfb_touch_lasttouch' "$SLP")" -ge 4 ] &&
+    [ "$(grep -c 'kfb_touch_lasttouch' "$ACTB")" -ge 2 ]; then
+    ok "Batch B: sleep.sh/action.sh use kfb_touch_lasttouch (never touch+chmod a symlink)"
+else
+    fail "Batch B: sleep.sh/action.sh still touch/chmod lasttouch directly"
+fi
+bB_fixed "$COMB" 'kfb_replace_file() { # <tmp> <dest> [mode]' 'shared kfb_replace_file missing'
+bB_fixed "$COMB" 'kfb_atomic_write() { # <dest> [mode]  (content on stdin)' 'shared kfb_atomic_write missing'
+bB_fixed "$COMB" 'kfb_touch_lasttouch() {' 'shared kfb_touch_lasttouch missing'
+bB_fixed "$COMB" 'kfb_sleep_flag_set() {' 'shared kfb_sleep_flag_set missing'
+bB_fixed "$COMB" 'chown 0:0 "$_kfb_sf"' 'sleep flag temp is not made root-owned'
+bB_fixed "$ACTB" 'kfb_replace_file() {' 'action.sh does not guard its atomic publishers'
+bB_fixed "$ACTB" '[ ! -L "$X/lasttouch" ]' 'action.sh fast path does not reject a lasttouch symlink'
+bB_fixed "$TOP/host/kobo/boot/lib/input.sh" '--touch-stamp2 "$X/lasttouch"' 'vinput touch-stamp2 is not $X/lasttouch'
+for b_sf in "$SLP" "$TOP/host/kobo/boot/lib/splash.sh" "$TOP/host/kobo/boot/veradroid.sh" "$TOP/host/kobo/boot/resize.sh"; do
+    bB_fixed "$b_sf" 'kfb_sleep_flag_set' "sleep flag writer not atomic in ${b_sf#$TOP/}"
+done
+bB_none "$SLP" 'touch "$W/sleeping" "$X/ctl/sleep"' 'sleep.sh still touches ctl/sleep directly'
+bB_none "$TOP/host/kobo/boot/lib/splash.sh" 'touch $X/ctl/sleep' 'splash.sh still touches ctl/sleep directly'
+bB_none "$TOP/host/kobo/boot/veradroid.sh" 'touch "$X/ctl/sleep"' 'veradroid.sh still touches ctl/sleep directly'
+bB_none "$TOP/host/kobo/boot/resize.sh" 'touch "$X/ctl/sleep"' 'resize.sh still touches ctl/sleep directly'
+
+# -- B-S7/S8: fb2 and fb2.ok are opened O_NOFOLLOW, 0660 (never 0666), and epd
+#              authenticates uid / nlink / regular-file / non-world-writable.
+b_hwc_fb2=$(awk '/^static int fb2_map\(struct ctx \*c\)/{f=1} f{print} f&&/^}$/{exit}' "$HWC")
+b_hwc_bad=0
+printf '%s\n' "$b_hwc_fb2" | grep -qF 'O_RDWR | O_NOFOLLOW | O_CLOEXEC' || b_hwc_bad=1
+printf '%s\n' "$b_hwc_fb2" | grep -qF 'O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0660' || b_hwc_bad=1
+printf '%s\n' "$b_hwc_fb2" | grep -qF 'errno == ENOENT' || b_hwc_bad=1
+printf '%s\n' "$b_hwc_fb2" | grep -qF 'S_ISREG(sb.st_mode)' || b_hwc_bad=1
+printf '%s\n' "$b_hwc_fb2" | grep -qF '(sb.st_mode & 0002) != 0' || b_hwc_bad=1
+printf '%s\n' "$b_hwc_fb2" | grep -q '0666' && b_hwc_bad=1
+if [ "$b_hwc_bad" -eq 0 ]; then
+    ok "Batch B hwc: fb2 opened O_NOFOLLOW, created 0660 only on ENOENT, host fstat regular/non-world-writable (no 0666)"
+else
+    fail "Batch B hwc: fb2_map no longer O_NOFOLLOW/0660/ENOENT-only or still uses 0666"
+fi
+
+b_epd_fb2=$(awk '/^static int fb2_ok\(void\)/{f=1} f{print} f&&/^}$/{exit}' "$EPDB")
+b_epd_sleep=$(awk '/^static int sleep_active\(const char \*sleepf\)/{f=1} f{print} f&&/^}$/{exit}' "$EPDB")
+b_epd_punch=$(awk '/^static int punch_rgbx\(int sfd\)/{f=1} f{print} f&&/^}$/{exit}' "$EPDB")
+b_epd_page=$(awk '/char \*sl = strrchr\(pf, .\/.\);/{f=1} f{print} f&&/^    }$/{exit}' "$EPDB")
+b_epd_bad=0
+printf '%s\n' "$b_epd_fb2" | grep -qF 'O_RDWR | O_NOFOLLOW | O_CLOEXEC' || b_epd_bad=1
+printf '%s\n' "$b_epd_fb2" | grep -qF 'PROT_READ, MAP_SHARED, fd, 0' || b_epd_bad=1
+printf '%s\n' "$b_epd_fb2" | grep -qF 'S_ISREG(sb.st_mode)' || b_epd_bad=1
+printf '%s\n' "$b_epd_fb2" | grep -qF 'sb.st_nlink == 1' || b_epd_bad=1
+printf '%s\n' "$b_epd_fb2" | grep -qF '(sb.st_uid == 0 || sb.st_uid == 1000)' || b_epd_bad=1
+printf '%s\n' "$b_epd_fb2" | grep -qF '(sb.st_mode & 0002) == 0' || b_epd_bad=1
+printf '%s\n' "$b_epd_punch" | grep -qF 'if (fb2_fd < 0) fb2_ok();' || b_epd_bad=1
+printf '%s\n' "$b_epd_punch" | grep -qF 'FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE' || b_epd_bad=1
+if printf '%s\n' "$b_epd_punch" | grep -q 'EBADF'; then b_epd_bad=1; fi
+b_epd_fb2ok=$(awk '/if \(fb2_ready\[0\]\)/{f=1} f{print} f&&/^    }$/{exit}' "$EPDB")
+printf '%s\n' "$b_epd_fb2ok" | grep -qF 'O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644' || b_epd_bad=1
+printf '%s\n' "$b_epd_fb2ok" | grep -qF 'fstat(okfd, &okst) != 0 || !S_ISREG(okst.st_mode)' || b_epd_bad=1
+printf '%s\n' "$b_epd_fb2ok" | grep -qF 'okst.st_uid != 0 || okst.st_nlink != 1' || b_epd_bad=1
+printf '%s\n' "$b_epd_fb2ok" | grep -qF 'unlink(fb2_ready);' || b_epd_bad=1
+printf '%s\n' "$b_epd_fb2ok" | grep -qF 'O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644' || b_epd_bad=1
+printf '%s\n' "$b_epd_fb2ok" | grep -qF 'cannot create %s' || b_epd_bad=1
+printf '%s\n' "$b_epd_sleep" | grep -qF 'lstat(sleepf, &st) == 0' || b_epd_bad=1
+printf '%s\n' "$b_epd_sleep" | grep -qF 'st.st_uid == 0 && st.st_nlink == 1' || b_epd_bad=1
+printf '%s\n' "$b_epd_page" | grep -qF 'O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC' || b_epd_bad=1
+printf '%s\n' "$b_epd_page" | grep -qF 'S_ISREG(psb.st_mode)' || b_epd_bad=1
+printf '%s\n' "$b_epd_page" | grep -qF 'psb.st_nlink == 1' || b_epd_bad=1
+printf '%s\n' "$b_epd_page" | grep -qF '(psb.st_uid == 0 || psb.st_uid == 1000)' || b_epd_bad=1
+if grep -q 'access(sleepf' "$EPDB"; then b_epd_bad=1; fi
+if [ "$b_epd_bad" -eq 0 ]; then
+    ok "Batch B epd: fb2 O_RDWR|O_NOFOLLOW (PROT_READ mmap) + punch fb2_ok, page O_RDONLY|O_NOFOLLOW auth, fb2.ok O_EXCL, sleep_active lstat uid0 nlink1"
+else
+    fail "Batch B epd: fb2/punch/page/fb2.ok/sleep authentication regressed"
+fi
+
+b_hwc_page=$(awk '/^static void notify\(struct ctx \*c, int page, int y0, int y1\)/{f=1} f{print} f&&/^}$/{exit}' "$HWC")
+b_page_bad=0
+printf '%s\n' "$b_hwc_page" | grep -qF 'O_WRONLY | O_NOFOLLOW | O_TRUNC | O_NONBLOCK | O_CLOEXEC' || b_page_bad=1
+printf '%s\n' "$b_hwc_page" | grep -qF 'O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0660' || b_page_bad=1
+printf '%s\n' "$b_hwc_page" | grep -qF 'errno == ENOENT' || b_page_bad=1
+if [ "$b_page_bad" -eq 0 ]; then
+    ok "Batch B hwc: page is written O_WRONLY|O_NOFOLLOW|O_TRUNC, created 0660 only on ENOENT"
+else
+    fail "Batch B hwc: page write is not O_NOFOLLOW or lacks the ENOENT-only 0660 create"
+fi
+
+b_v_sleep=$(awk '/^static int is_sleeping\(void\)/{f=1} f{print} f&&/^}$/{exit}' "$VINB")
+b_v_stamp=$(awk '/^static void touch_stamp\(const char \*path\)/{f=1} f{print} f&&/^}$/{exit}' "$VINB")
+b_v_bad=0
+printf '%s\n' "$b_v_sleep" | grep -qF 'lstat(SLEEP_FLAG, &st) == 0' || b_v_bad=1
+printf '%s\n' "$b_v_sleep" | grep -qF 'S_ISREG(st.st_mode)' || b_v_bad=1
+printf '%s\n' "$b_v_sleep" | grep -qF 'st.st_uid == 0 && st.st_nlink == 1' || b_v_bad=1
+printf '%s\n' "$b_v_stamp" | grep -qF 'O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK' || b_v_bad=1
+printf '%s\n' "$b_v_stamp" | grep -qF 'fstat(fd, &st) == 0 && S_ISREG(st.st_mode)' || b_v_bad=1
+printf '%s\n' "$b_v_stamp" | grep -qF 'futimens(fd, NULL)' || b_v_bad=1
+b_v_fg=$(awk '/^static int back_excluded\(void\)/{f=1} f{print} f&&/^}$/{exit}' "$VINB")
+printf '%s\n' "$b_v_fg" | grep -qF 'O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC' || b_v_bad=1
+printf '%s\n' "$b_v_fg" | grep -qF 'fstat(fd, &st) == 0 && S_ISREG(st.st_mode)' || b_v_bad=1
+printf '%s\n' "$b_v_fg" | grep -qF 'close(fd);' || b_v_bad=1
+if [ "$b_v_bad" -eq 0 ]; then
+    ok "Batch B vinput: is_sleeping lstat regular root single-link; --touch-stamp2 and --fg open O_NOFOLLOW on regular fds"
+else
+    fail "Batch B vinput: sleep flag, touch-stamp or fg FIFO/symlink handling regressed"
+fi
+b_fg_guard_bad=
+for b_fg_f in "$TOP/host/kobo/boot/lib/bgnice.sh" "$CMD" "$TOP/host/kobo/boot/lib/compile.sh" \
+              "$TOP/host/kobo/boot/lib/energy.sh" "$WGB"; do
+    grep -qF '[ -f "$X/home/fg" ] && [ ! -L "$X/home/fg" ]' "$b_fg_f" ||
+        b_fg_guard_bad="$b_fg_guard_bad ${b_fg_f##*/}"
+done
+if [ -z "$b_fg_guard_bad" ]; then
+    ok "Batch B: all host fg readers require a regular non-symlink \$X/home/fg (FIFO cannot block)"
+else
+    fail "Batch B: unguarded fg reader:$b_fg_guard_bad"
+fi
+
+# -- B-S9: settings.tmp/fg are unique O_EXCL|O_NOFOLLOW files; fg lives in the
+#           private $X/home and every host reader follows it there.
+b_hl_settings=$(awk '/static synchronized boolean settings\(String lines\)/{f=1} f{print} f&&/^    }$/{exit}' "$HLB")
+b_hl_bad=0
+printf '%s\n' "$b_hl_settings" | grep -qF 'O_CREAT' || b_hl_bad=1
+printf '%s\n' "$b_hl_settings" | grep -qF 'O_EXCL | android.system.OsConstants.O_NOFOLLOW' || b_hl_bad=1
+printf '%s\n' "$b_hl_settings" | grep -qF 'android.system.Os.lstat(cur.getPath())' || b_hl_bad=1
+printf '%s\n' "$b_hl_settings" | grep -qF 'S_ISREG(st.st_mode)' || b_hl_bad=1
+printf '%s\n' "$b_hl_settings" | grep -qF 'st.st_uid == android.system.Os.getuid()' || b_hl_bad=1
+printf '%s\n' "$b_hl_settings" | grep -qF 'st.st_nlink == 1' || b_hl_bad=1
+if grep -qF 'CTL + "settings.tmp"' "$HLB"; then b_hl_bad=1; fi
+bB_fixed "$HLB" 'static final String HOME = KFB + "home/";' 'HostLink.HOME is missing'
+bB_fixed "$HSB" 'new File(HostLink.HOME + "fg." + System.nanoTime() + ".tmp")' 'HostService fg temp is not in HOME'
+bB_fixed "$HSB" 'O_WRONLY' 'HostService fg open lacks O_WRONLY'
+bB_fixed "$HSB" '| android.system.OsConstants.O_EXCL' 'HostService fg open lacks O_EXCL'
+bB_fixed "$HSB" '| android.system.OsConstants.O_NOFOLLOW' 'HostService fg open lacks O_NOFOLLOW'
+bB_fixed "$HSB" 'fgTmp.renameTo(new File(HostLink.HOME + "fg"))' 'HostService does not publish HOME/fg atomically'
+bB_fixed "$HAB" 'new java.io.FileReader(HostLink.HOME + "fg")' 'HomeActivity still reads KFB/fg'
+b_fg_bad=$(grep -rn '\$X/fg\b\|KFB + "fg"\|KFB + "fg.tmp"' "$TOP/host/kobo" "$J" 2>/dev/null || true)
+if [ -z "$b_fg_bad" ]; then
+    ok "Batch B: ctl settings unique O_EXCL|O_NOFOLLOW + settings.new lstat merge; fg writers/readers all use HOME/fg"
+else
+    fail "Batch B: stale \$X/fg or KFB/fg reference: $b_fg_bad"
+fi
+if [ "$b_hl_bad" -eq 0 ]; then
+    ok "Batch B settings(): unique ctl temp, O_CREAT|O_EXCL|O_NOFOLLOW 0600, own regular single-link merge only"
+else
+    fail "Batch B settings(): fixed settings.tmp or missing O_EXCL|O_NOFOLLOW/lstat checks"
 fi
 
 # 9. Development version bump: only the -kobo-* platform suffix is stripped and the

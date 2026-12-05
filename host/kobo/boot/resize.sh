@@ -55,7 +55,7 @@ if [ -n "$WAS" ]; then
       i=0; while pgrep -f "$SYSTEM_IMG" >/dev/null 2>&1 && [ $i -lt 900 ]; do sleep 2; i=$((i + 1)); done
       st_unlock
       restart_after ) </dev/null >/dev/null 2>&1 &
-    [ -f "$W/frozen" ] || touch "$X/ctl/sleep" 2>/dev/null
+    [ -f "$W/frozen" ] || kfb_sleep_flag_set
     splash "正在调整存储空间（1/4）：关闭 Android…" 36
     touch "$W/restarting"
     sh "$VD/boot/stop.sh" >/dev/null 2>&1

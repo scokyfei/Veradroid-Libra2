@@ -451,13 +451,12 @@ bt_stop() {
 
 bt_result_write() { # key=val ...
     [ -d "$X/ctl" ] || return 0
-    _tmp="$X/ctl/bt.result.tmp.$$"
+    _tmp=$(mktemp "$W/bt.result.XXXXXX") || return 0
     : > "$_tmp"
     for kv in "$@"; do
         printf '%s\n' "$kv" >> "$_tmp"
     done
-    chmod 644 "$_tmp" 2>/dev/null || true
-    mv -f "$_tmp" "$X/ctl/bt.result" 2>/dev/null || rm -f "$_tmp"
+    kfb_replace_file "$_tmp" "$X/ctl/bt.result" 0644 2>/dev/null || rm -f "$_tmp"
 }
 
 bt_sanitize_name() {
@@ -466,7 +465,7 @@ bt_sanitize_name() {
 
 bt_list_write() {
     [ -d "$X/ctl" ] || return 0
-    _tmp="$X/ctl/bt.list.tmp.$$"
+    _tmp=$(mktemp "$W/bt.list.XXXXXX") || return 0
     _paired="$W/bt.list.p.$$"
     _other="$W/bt.list.o.$$"
     _pmacs="$W/bt.pmacs.$$"
@@ -516,8 +515,7 @@ bt_list_write() {
 
     cat "$_paired" "$_other" > "$_tmp" 2>/dev/null
     rm -f "$_paired" "$_other" "$_pmacs"
-    chmod 644 "$_tmp" 2>/dev/null || true
-    mv -f "$_tmp" "$X/ctl/bt.list" 2>/dev/null || rm -f "$_tmp"
+    kfb_replace_file "$_tmp" "$X/ctl/bt.list" 0644 2>/dev/null || rm -f "$_tmp"
 }
 
 bt_op_lock() {

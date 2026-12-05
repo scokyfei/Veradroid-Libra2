@@ -225,7 +225,10 @@ static void notify(struct ctx *c, int page, int y0, int y1)
     }
     c->last_page = page;
     if (page != c->page_noted) {          /* for a bridge that is started later: which page holds the picture */
-        int pfd = open(KFB_PAGE, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        /* O_NOFOLLOW: a planted /dev/kfb/page must never redirect this write. The host pre-creates it. */
+        int pfd = open(KFB_PAGE, O_WRONLY | O_NOFOLLOW | O_TRUNC | O_NONBLOCK | O_CLOEXEC);
+        if (pfd < 0 && errno == ENOENT)
+            pfd = open(KFB_PAGE, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0660);
         if (pfd >= 0) { char b = (char)('0' + page); if (write(pfd, &b, 1) == 1) c->page_noted = page; close(pfd); }
     }
     /* If an announcement was lost, ask the bridge to compare the whole page. */
@@ -299,25 +302,47 @@ static uint32_t reserve_y8_slot(struct ctx *c)
 /* the picture of page 0, 1 or 2 */
 static uint8_t *page_ptr(struct ctx *c, int page) { return page == 2 ? c->fb2 : c->fb + (size_t)(page & 1) * c->page_bytes; }
 
-/* page 2 (created on the first dim frame; tmpfs, so it costs memory only from then on) */
+/* page 2 (pre-created by the host as 1000:1003 0660; tmpfs, so it costs memory only from the first dim frame) */
 static int fb2_map(struct ctx *c)
 {
     if (c->fb2) return 1;
     if (c->fb2_failed) return 0;
-    int fd = open(KFB_FB2, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+    /* O_NOFOLLOW: an app must never be able to point /dev/kfb/fb2 at another file. The host creates it first;
+       only create it ourselves when it is really missing (old bundle / first boot). */
+    int fd = open(KFB_FB2, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0 && errno == ENOENT) {
+        fd = open(KFB_FB2, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0660);
+        if (fd >= 0 && fchmod(fd, 0660) < 0) {
+            close(fd);
+            fd = -1;
+        }
+    }
+    if (fd < 0) {
+        c->fb2_failed = 1;
+        ALOGW("cannot map %s: dim frames compose into the framebuffer target", KFB_FB2);
+        return 0;
+    }
 #ifdef __VD_BIONIC_ZIG__
-    off_t fsz = (fd >= 0) ? vd_fd_size(fd) : -1;
-    if (fd >= 0 && fchmod(fd, 0666) == 0 && fsz >= 0 &&
-        ((size_t)fsz >= c->page_bytes || ftruncate(fd, (off_t)c->page_bytes) == 0)) {
+    off_t fsz = vd_fd_size(fd);
+    if (fsz < 0 || ((size_t)fsz < c->page_bytes && ftruncate(fd, (off_t)c->page_bytes) < 0)) {
+        close(fd);
+        c->fb2_failed = 1;
+        ALOGW("cannot map %s: dim frames compose into the framebuffer target", KFB_FB2);
+        return 0;
+    }
 #else
     struct stat sb;
-    if (fd >= 0 && fchmod(fd, 0666) == 0 && fstat(fd, &sb) == 0 &&
-        ((size_t)sb.st_size >= c->page_bytes || ftruncate(fd, (off_t)c->page_bytes) == 0)) {
-#endif
-        void *m = mmap(NULL, c->page_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        if (m != MAP_FAILED) c->fb2 = m;
+    if (fstat(fd, &sb) < 0 || !S_ISREG(sb.st_mode) || (sb.st_mode & 0002) != 0 ||
+        ((size_t)sb.st_size < c->page_bytes && ftruncate(fd, (off_t)c->page_bytes) < 0)) {
+        close(fd);
+        c->fb2_failed = 1;
+        ALOGW("cannot map %s: dim frames compose into the framebuffer target", KFB_FB2);
+        return 0;
     }
-    if (fd >= 0) close(fd);
+#endif
+    void *m = mmap(NULL, c->page_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (m != MAP_FAILED) c->fb2 = m;
+    close(fd);
     if (!c->fb2) { c->fb2_failed = 1; ALOGW("cannot map %s: dim frames compose into the framebuffer target", KFB_FB2); }
     return c->fb2 != NULL;
 }

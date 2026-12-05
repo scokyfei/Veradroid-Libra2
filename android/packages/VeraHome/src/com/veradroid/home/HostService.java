@@ -18,7 +18,6 @@ import android.view.KeyEvent;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileReader;
-import java.io.FileWriter;
 import java.lang.reflect.Method;
 import java.util.List;
 
@@ -96,7 +95,8 @@ public class HostService extends Service {
         } catch (Throwable t) { android.util.Log.w("VeraHome", "panel closer: " + t); }
     }
 
-    // 前台应用的包名写到 /dev/kfb/fg，宿主的 veradroid-input 据此在某些应用里关掉“底边上划返回”（微信读书上划 = 工具栏）。
+    // 前台应用的包名写到 /dev/kfb/home/fg（VeraHome 私有的 0700 目录），宿主的 veradroid-input
+    // 据此在某些应用里关掉“底边上划返回”（微信读书上划 = 工具栏）。
     // 用 TaskStackListener（任务栈一变就通知），不轮询。
     private String lastFg = null, lastFgAct = null;
     /** 显示设置按哪个应用算（"home" = 桌面 / 我们自己的页面）；桌面刚替哪个应用发过 LAUNCH（任务栈通知到了就不再发一次） */
@@ -292,13 +292,33 @@ public class HostService extends Service {
             StatusBarService.setAppSuppressed(this, "com.tencent.weread.eink".equals(pkg));
         }
         Cleaner.onForeground(this, pkg);   // 后台保留应用：用户应用到了前台，3 秒后按设置清掉多出来的
+        File fgTmp = null;
         try {
-            File tmp = new File(HostLink.KFB + "fg.tmp");
-            FileWriter w = new FileWriter(tmp);
-            w.write(pkg + "\n");
-            w.close();
-            if (tmp.renameTo(new File(HostLink.KFB + "fg"))) lastFg = pkg;
-        } catch (Exception ignored) { }
+            // $X/home is VeraHome's 0700 directory: a third-party app cannot pre-create fg / fg.tmp there.
+            // O_EXCL | O_NOFOLLOW plus an atomic rename keeps a planted symlink out of the host's reader.
+            fgTmp = new File(HostLink.HOME + "fg." + System.nanoTime() + ".tmp");
+            byte[] data = (pkg + "\n").getBytes("UTF-8");
+            java.io.FileDescriptor fd = null;
+            boolean ok = false;
+            try {
+                int flags = android.system.OsConstants.O_WRONLY | android.system.OsConstants.O_CREAT
+                        | android.system.OsConstants.O_EXCL | android.system.OsConstants.O_NOFOLLOW;
+                fd = android.system.Os.open(fgTmp.getPath(), flags, 0600);
+                int off = 0;
+                while (off < data.length) {
+                    int w = android.system.Os.write(fd, data, off, data.length - off);
+                    if (w <= 0) break;
+                    off += w;
+                }
+                ok = off == data.length;
+            } finally {
+                if (fd != null) try { android.system.Os.close(fd); } catch (Throwable ignored) { }
+            }
+            if (ok && fgTmp.renameTo(new File(HostLink.HOME + "fg"))) lastFg = pkg;
+            else fgTmp.delete();
+        } catch (Exception ignored) {
+            if (fgTmp != null) fgTmp.delete();
+        }
     }
 
     /**

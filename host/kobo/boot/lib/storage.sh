@@ -106,7 +106,7 @@ st_detail() (
     mkdir "$lock" 2>/dev/null || exit 0
     tmp=
     trap '[ -z "$tmp" ] || rm -f "$tmp"; rmdir "$lock"' EXIT
-    tmp=$(mktemp "$X/ctl/storage.detail.XXXXXX") || exit 1
+    tmp=$(mktemp "$W/storage.detail.XXXXXX") || exit 0
 
     nice -n 15 du -skx "$R/system" "$SYS/data/media" "$SYS/data/dalvik-cache" \
         "$SYS"/data/app/* "$SYS"/data/data/* "$SYS"/data/user_de/0/* 2>/dev/null |
@@ -140,7 +140,7 @@ st_detail() (
                 }
             }
         ' > "$tmp"
-    [ -s "$tmp" ] && chmod 644 "$tmp" && mv -f "$tmp" "$X/ctl/storage.detail"
+    [ -s "$tmp" ] && kfb_replace_file "$tmp" "$X/ctl/storage.detail" 0644
 )
 
 st_last() {
@@ -402,11 +402,15 @@ st_auto_tick() {
 
 st_cmd() {
     case "$1" in
-    info)   st_info > "$X/ctl/storage.tmp" 2>/dev/null && chmod 644 "$X/ctl/storage.tmp" && mv -f "$X/ctl/storage.tmp" "$X/ctl/storage" ;;
+    info)   _st_tmp=$(mktemp "$W/storage.XXXXXX") || return 0
+            if st_info > "$_st_tmp" 2>/dev/null; then
+                kfb_replace_file "$_st_tmp" "$X/ctl/storage" 0644 || rm -f "$_st_tmp"
+            else
+                rm -f "$_st_tmp"
+            fi ;;
     detail) st_detail ;;
     resize) rm -f "$X/ctl/storage.result"
-            st_request "$2" > "$X/ctl/storage.result.tmp" 2>/dev/null; chmod 644 "$X/ctl/storage.result.tmp" 2>/dev/null
-            mv -f "$X/ctl/storage.result.tmp" "$X/ctl/storage.result" 2>/dev/null
+            st_request "$2" 2>/dev/null | kfb_atomic_write "$X/ctl/storage.result" 0644
             st_cmd info ;;
     auto)   case "$2" in on|1) v=1 ;; off|0) v=0 ;; *) return 0 ;; esac
             touch "$SYS/settings.conf"

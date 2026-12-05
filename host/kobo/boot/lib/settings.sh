@@ -254,9 +254,7 @@ settings_load() {
 }
 
 settings_publish() {
-    local publish_pid
-    { read -r publish_pid _ < /proc/self/stat; } 2>/dev/null || publish_pid=$$
-    _sptmp="$X/settings.tmp.$publish_pid"
+    _sptmp=$(mktemp "$W/settings.XXXXXX") || return 1
     { for k in KFB_CONTRAST KFB_DITHER KFB_FLASH KFB_INVERT KFB_LIGHTF KFB_DARKEN KFB_MODE KFB_SETTLE KFB_HOLD KFB_ANIM_MODE KFB_ANIM_DIR KFB_ANIM_STEPS KFB_ANIM_MIN KFB_IMG KFB_SMOOTH KFB_REAGL_MIN KFB_SCROLLDU KFB_GCN KFB_NEWWIN KFB_ECLIPSE KFB_DARKCRUSH KFB_HEAVY_FLASH KFB_IMG_DITHER KFB_SKIA_OPT KFB_FONT_GAMMA KFB_SAVER_TRANS IDLE_CAP_MS IDLE_CAP_KHZ FL_TIMEOUT HALL_COVER KFB_GESTURES KFB_ROTATE KFB_AUTO_ROTATE PAGE_KEYS_MAP PAGE_KEYS_SWAP KEY_NEXT_LONG KEY_PREV_LONG KEY_LONG_MS POWER_SHORT POWER_LONG POWER_LONG_MS DNS_MODE G_TL G_TR G_BL G_BR G_EDGE_BACK G_EDGE_PANEL G_EDGE_LIGHT G_EDGE_LIGHT_SWAP G_EDGE_THIRDS G_EB_L G_EB_M G_EB_R G_EB_HOLD G_EB_HOLD_MS G_TWO_TAP G_TWO_LONG G_TWO_BACK G_TWO_SLIDE G_EDGE_SENS G_BACK_EXCLUDE G_TWO_TAP_ACT G_TWO_LONG_ACT STORAGE_AUTO WIFI_PS APP_COMPILE WEREAD_FONT_LOAD TIME_12_24 GESTURE_HINT BOOST_MS BOOST_KHZ KFB_SCROLLDELAY KFB_SCROLLSTYLE KFB_SCROLLWFM FAST_DRAG; do
           eval "echo $k=\${GLOB_$k:-\$$k}"
       done
@@ -266,7 +264,7 @@ settings_publish() {
           echo USB_MTP=0
       fi; } > "$_sptmp" \
         && printf 'SYSTEM_FONT=%s\nSYSTEM_FONT_LIVE=%s\n' "$SYSTEM_FONT" "$(cat "$W/sysfont/android" 2>/dev/null)" >> "$_sptmp" \
-        && mv -f "$_sptmp" "$X/settings" \
+        && kfb_replace_file "$_sptmp" "$X/settings" 0644 \
         || rm -f "$_sptmp" 2>/dev/null
     return 0
 }

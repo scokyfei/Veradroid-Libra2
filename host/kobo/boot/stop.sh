@@ -73,6 +73,7 @@ rm -rf "$W/appslim.lock" 2>/dev/null || true
 rm -f "$W/appslim.sig" "$W/appslim.mtime" 2>/dev/null || true
 # 异步任务留下的锁 / 临时文件：下次启动前清掉，免得离线升级 / 网页请求一直以为有人在跑
 rm -rf "$W/wa.lock."* "$W/offlineupd.lock" 2>/dev/null || true
+rm -rf "$W"/saver.* 2>/dev/null || true
 rm -f "$W/wa.du" "$W/wa.du.tmp".* "$W/installing" "$W/aot.pid" 2>/dev/null || true
 
 croot=$(chroot_root)

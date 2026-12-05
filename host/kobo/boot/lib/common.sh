@@ -87,6 +87,54 @@ safe_path_no_symlink() {
     done
 }
 
+# Install a fully-written temp file at <dest>. A symlink or a directory planted
+# at <dest> is removed first: mv -f would otherwise move the temp file *inside* a
+# directory (or follow a symlink to one) instead of replacing the entry itself.
+kfb_replace_file() { # <tmp> <dest> [mode]
+    chmod "${3:-0644}" "$1" || { rm -rf "$1"; return 1; }
+    if [ -L "$2" ] || [ -d "$2" ]; then
+        rm -rf "$2" || { rm -rf "$1"; return 1; }
+    fi
+    mv -f "$1" "$2" || { rm -rf "$1"; return 1; }
+    return 0
+}
+
+# Publish a complete file in a 1777 $X/ (or $X/ctl/) without ever following a
+# symlink planted at <dest>: $W and $X are on the same tmpfs, so mv -f is an
+# atomic POSIX rename(2) that replaces the directory entry itself.
+kfb_atomic_write() { # <dest> [mode]  (content on stdin)
+    _kfb_tmp=$(mktemp "$W/kfb.XXXXXX") || return 1
+    if ! cat > "$_kfb_tmp"; then
+        rm -f "$_kfb_tmp"
+        return 1
+    fi
+    kfb_replace_file "$_kfb_tmp" "$1" "${2:-0644}" || return 1
+    return 0
+}
+
+# Update $X/lasttouch without following a symlink or changing a foreign file.
+# A root-owned regular file is touched in place; anything else is replaced by
+# a fresh $W-staged file through an atomic rename.
+kfb_touch_lasttouch() {
+    if [ -f "$X/lasttouch" ] && [ ! -L "$X/lasttouch" ] &&
+        [ "$(stat -c '%u' "$X/lasttouch" 2>/dev/null)" = 0 ]; then
+        touch "$X/lasttouch" 2>/dev/null || true
+        return 0
+    fi
+    _kfb_lt=$(mktemp "$W/lt.XXXXXX") || return 0
+    kfb_replace_file "$_kfb_lt" "$X/lasttouch" 0644
+    return 0
+}
+
+# Install the screensaver / boot-splash gate as a root-owned 0644 regular file.
+# Existing foreign files, symlinks and directories are replaced atomically.
+kfb_sleep_flag_set() {
+    [ -d "$X/ctl" ] && [ ! -L "$X/ctl" ] || return 0
+    _kfb_sf=$(mktemp "$W/sleep.XXXXXX") || return 1
+    chown 0:0 "$_kfb_sf" || { rm -f "$_kfb_sf"; return 1; }
+    kfb_replace_file "$_kfb_sf" "$X/ctl/sleep" 0644
+}
+
 [ "${VD_COMMON_HELPERS_ONLY:-0}" = 1 ] && return 0
 
 PATH=/usr/bin:/bin:/usr/sbin:/sbin:$PATH; export PATH
@@ -125,7 +173,7 @@ ctl_emit() {
     esac
     chmod "$mode" "$tmp" &&
         { [ "$mode" = 0644 ] || chown "$vh_uid:$vh_uid" "$tmp"; } &&
-        mv -f "$tmp" "$X/ctl/$1" && return 0
+        kfb_replace_file "$tmp" "$X/ctl/$1" "$mode" && return 0
     rm -f "$tmp"
     return 1
 }

@@ -214,7 +214,7 @@ status_write() {
         ou_f=${_ou_p##*/}
         if [ -z "$sver" ] || vd_ver_gt "$ou_v" "$sver"; then ou_new=1; fi
     fi
-    _stmp="$X/ctl/status.tmp.$status_pid"
+    _stmp=$(mktemp "$W/status.XXXXXX") || return 1
     {
         echo "battery=${bat:-0}"
         echo "charging=${chg:-0}"
@@ -251,5 +251,5 @@ status_write() {
         [ -n "$ps" ] && echo "wifips=$ps"
         echo "wifipsmode=${WIFI_PS:-auto}"
         echo "model=libra2"
-    } > "$_stmp" && mv -f "$_stmp" "$X/ctl/status" || rm -f "$_stmp"
+    } > "$_stmp" && kfb_replace_file "$_stmp" "$X/ctl/status" 0644 || rm -f "$_stmp"
 }

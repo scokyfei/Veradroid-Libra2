@@ -160,16 +160,29 @@ static int LW = 1272, LH = 1696; /* logical (Android) size: W x H, or H x VW for
 static const uint8_t *fb2map = NULL;
 static int fb2_fd = -1;
 static char fb2path[600];
+/* The host writes ctl/sleep as root; a symlink or a foreign file must never pause the bridge. */
+static int sleep_active(const char *sleepf)
+{
+    struct stat st;
+    return sleepf && sleepf[0] && lstat(sleepf, &st) == 0 && S_ISREG(st.st_mode) &&
+        st.st_uid == 0 && st.st_nlink == 1;
+}
+
 static int fb2_ok(void)
 {
     if (fb2map) return 1;
     if (!fb2path[0]) return 0;
-    int fd = open(fb2path, O_RDWR | O_CLOEXEC);
+    /* O_RDWR for fallocate(PUNCH_HOLE); mmap itself stays PROT_READ. O_NOFOLLOW plus the
+       ownership checks below keep a planted symlink/file out. */
+    int fd = open(fb2path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return 0;
     struct stat sb;
     void *m = MAP_FAILED;
     size_t pb = (size_t)LW * LH * 4;
-    if (fstat(fd, &sb) == 0 && (size_t)sb.st_size >= pb) m = mmap(NULL, pb, PROT_READ, MAP_SHARED, fd, 0);
+    if (fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode) && sb.st_nlink == 1 &&
+        (sb.st_uid == 0 || sb.st_uid == 1000) && (sb.st_mode & 0002) == 0 &&
+        (size_t)sb.st_size >= pb)
+        m = mmap(NULL, pb, PROT_READ, MAP_SHARED, fd, 0);
     if (m == MAP_FAILED) { close(fd); return 0; }
     fb2_fd = fd;
     fb2map = m;
@@ -2592,7 +2605,7 @@ static void bg_command(const char *args, int is_launch)
 static void bg_tick(const char *sleepf)
 {
     if (!bg_on && !bg_restore_pending) return;
-    if (access(sleepf, F_OK) == 0 || !prev_valid) { bg_on = bg_is_launch = bg_drawn = bg_restore_pending = 0; return; }   /* the next frame redraws everything */
+    if (sleep_active(sleepf) || !prev_valid) { bg_on = bg_is_launch = bg_drawn = bg_restore_pending = 0; return; }   /* the next frame redraws everything */
     if (bg_restore_pending) bg_restore();
     if (!bg_on) return;
     if (!bg_is_launch && now_ms() >= bg_until) { bg_on = 0; bg_restore(); return; }
@@ -2843,7 +2856,8 @@ static int punch_rgbx(int sfd)
         if (fb2_fd < 0) fb2_ok();
         int rc = fallocate(sfd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, fb_map_sz);
         if (fb2_fd >= 0 && fallocate(fb2_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
-                                      0, (off_t)LW * LH * 4) < 0) rc = -1;
+                                      0, (off_t)LW * LH * 4) < 0)
+            rc = -1;
         if (rc == 0) {
             punched = 1;
             fprintf(stderr, "epd: y8 active, punched RGBA fb (%zu KB reclaimed)\n", fb_map_sz / 1024);
@@ -2896,9 +2910,21 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
         char *sl = strrchr(pf, '/');
         if (sl && (size_t)(sl - pf) < sizeof(pf) - 8) {
             strcpy(sl, "/page");
-            FILE *f = fopen(pf, "r");
-            int v;
-            if (f) { if (fscanf(f, "%d", &v) == 1) last_page = v == 2 ? 2 : v & 1; fclose(f); }
+            int pfd = open(pf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+            if (pfd >= 0) {
+                struct stat psb;
+                char pbuf[16];
+                ssize_t pn = -1;
+                if (fstat(pfd, &psb) == 0 && S_ISREG(psb.st_mode) && psb.st_nlink == 1 &&
+                    (psb.st_uid == 0 || psb.st_uid == 1000))
+                    pn = read(pfd, pbuf, sizeof(pbuf) - 1);
+                close(pfd);
+                if (pn > 0) {
+                    int v;
+                    pbuf[pn] = 0;
+                    if (sscanf(pbuf, "%d", &v) == 1) last_page = v == 2 ? 2 : v & 1;
+                }
+            }
             strcpy(sl, "/fb2");
             snprintf(fb2path, sizeof(fb2path), "%s", pf);
             strcpy(sl, "/fb2.ok");
@@ -2907,8 +2933,22 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
     }
     size_t y8_bytes = init_y8(shm, sfd);
     if (fb2_ready[0]) {
-        /* Tell HWC that this bridge shows RGBX page 2. */
-        int okfd = open(fb2_ready, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        /* Tell HWC that this bridge shows RGBX page 2. Never follow a planted symlink. */
+        struct stat okst;
+        int okfd = open(fb2_ready, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644);
+        if (okfd >= 0 &&
+            (fstat(okfd, &okst) != 0 || !S_ISREG(okst.st_mode) ||
+             okst.st_uid != 0 || okst.st_nlink != 1)) {
+            close(okfd);
+            okfd = -1;
+        }
+        if (okfd < 0) {
+            /* A foreign file/symlink raced us: drop it and create a fresh root-owned single-link file. */
+            unlink(fb2_ready);
+            okfd = open(fb2_ready, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+            if (okfd < 0)
+                fprintf(stderr, "epd: cannot create %s: %s\n", fb2_ready, strerror(errno));
+        }
         if (okfd >= 0) close(okfd);
     }
 
@@ -2947,7 +2987,7 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
         schedule_submit(VD_Y8_FMT_Y8, last_page, 0, M_REAGL, 1, 0);
     while (!quit) {
 #ifdef FBINK_FOR_KOBO
-        if (wipe.active && access(sleepf, F_OK) == 0) interrupt_wipe();
+        if (wipe.active && sleep_active(sleepf)) interrupt_wipe();
         if (!wipe.active)
 #endif
         bg_tick(sleepf);    /* gesture badge (BADGE) */
@@ -2956,7 +2996,7 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
             launch_end("timeout");
             int hp = held_page;
             held_page = -1;
-            if (access(sleepf, F_OK) != 0) {
+            if (!sleep_active(sleepf)) {
                 req_y0 = -1;
                 unsigned long sent = n_sent;
                 show_page(fbmem, held_fmt, hp, held_seq, held_mode, 0, 0, 0, 1);
@@ -2964,7 +3004,7 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
             }
         } else if (held_page < 0 && pending_submit.at && nowt >= pending_submit.at) {
             pending_submit.at = 0;
-            if (access(sleepf, F_OK) != 0) {
+            if (!sleep_active(sleepf)) {
                 pending_submit.attempts++;
                 request_pending_rows();
                 unsigned long sent = n_sent;
@@ -3037,7 +3077,7 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
                 rgba_punched = punch_rgbx(sfd) == 1;
             }
             if (launch_until && nowt >= launch_until) launch_end("timeout");
-            if (access(sleepf, F_OK) == 0) { interrupt_wipe(); held_page = -1; pending_submit.at = 0; cl_valid = 0; burst_dirty = 0;
+            if (sleep_active(sleepf)) { interrupt_wipe(); held_page = -1; pending_submit.at = 0; cl_valid = 0; burst_dirty = 0;
 #ifdef FBINK_FOR_KOBO
                 coll_dirty = 0;
 #endif
@@ -3490,7 +3530,7 @@ static int cmd_run(const char *shm, const char *fifo, const char *ctl)
             rgba_punched = rc == 1;
             punch_retry_at = rc < 0 ? now_ms() + 30 : -1;
         }
-        if (access(sleepf, F_OK) == 0) {   /* screensaver / boot splash: drop, but remember which page is the newest */
+        if (sleep_active(sleepf)) {   /* screensaver / boot splash: drop, but remember which page is the newest */
             interrupt_wipe();
             if (page >= 0 && fmt == VD_Y8_FMT_RGBX && shared_format() == VD_Y8_FMT_RGBX) last_page = page;
             held_page = -1; pending_submit.at = 0; cl_valid = 0; burst_dirty = 0; need_full = 1; pend_y0 = -1; qp_valid = 0; scroll_dirty = 0; scroll_frames = 0; scroll_on = 0; scroll_raw_y8 = 0;

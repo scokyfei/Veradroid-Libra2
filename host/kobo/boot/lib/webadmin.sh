@@ -51,12 +51,11 @@ wa_request() {
     ( ( exec 3>&- 3<&- 2>&1; wa_do "$n" "$u" "$verb" "$arg" "$l2" ) </dev/null & )
 }
 
-# 原子写 $X/ctl/apkinst.status（不依赖外部 progress.sh / vp_kvw，PID 临时文件防并发覆盖）
+# 原子写 $X/ctl/apkinst.status（不依赖外部 progress.sh / vp_kvw，$W 临时文件防并发覆盖）
 wa_apkinst_status() { # state name [key=val ...]
     _as_s=$1; _as_n=$2; shift 2
     [ -n "${X:-}" ] && [ -d "$X/ctl" ] || return 0
-    _as_p=$$; [ -r /proc/self/stat ] && read -r _as_p _ < /proc/self/stat 2>/dev/null || true
-    _as_t="$X/ctl/apkinst.status.tmp.$_as_p"
+    _as_t=$(mktemp "$W/apkinst.status.XXXXXX") || return 0
     {
         printf 'state=%s\nname=%s\n' "$_as_s" "$_as_n"
         for _as_kv in "$@"; do
@@ -64,7 +63,9 @@ wa_apkinst_status() { # state name [key=val ...]
             printf '\n'
         done
         printf 'time=%s\n' "$(date +%s)"
-    } > "$_as_t" 2>/dev/null && chmod 644 "$_as_t" 2>/dev/null && mv -f "$_as_t" "$X/ctl/apkinst.status" 2>/dev/null || rm -f "$_as_t" 2>/dev/null
+    } > "$_as_t" 2>/dev/null &&
+        kfb_replace_file "$_as_t" "$X/ctl/apkinst.status" 0644 ||
+        rm -f "$_as_t" 2>/dev/null
     return 0
 }
 

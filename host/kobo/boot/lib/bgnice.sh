@@ -110,7 +110,8 @@ _bgtrim_worker() {
         . "$VD/boot/lib/bgnice.sh"
         _bgtrim_third_party "$1" || exit 1
         _bgtrim_demoted "$1" || exit 1
-        { IFS= read -r current < "$X/fg"; } 2>/dev/null && [ "$current" = "$2" ] && [ "$current" != "$1" ] || exit 1
+        [ -f "$X/home/fg" ] && [ ! -L "$X/home/fg" ] || exit 1
+        { IFS= read -r current < "$X/home/fg"; } 2>/dev/null && [ "$current" = "$2" ] && [ "$current" != "$1" ] || exit 1
         _bgtrim_clock && _bgtrim_quiet || exit 1
         (
             _out=$(adb_sh "am send-trim-memory $1 COMPLETE" 2>&1) || exit 1
@@ -141,7 +142,8 @@ bgnice_trim_tick() {
     if [ "$_bgtrim_now" -ge "${_bgtrim_watch_until:-0}" ]; then
         _bgtrim_watch_until= _bgtrim_expected=
     fi
-    if ! { IFS= read -r current < "$X/fg"; } 2>/dev/null || [ -z "$current" ]; then
+    if ! [ -f "$X/home/fg" ] || [ -L "$X/home/fg" ] ||
+        ! { IFS= read -r current < "$X/home/fg"; } 2>/dev/null || [ -z "$current" ]; then
         _bgtrim_pending= _bgtrim_fg=
         return 0
     fi
@@ -192,7 +194,7 @@ bgnice_tick() {
     fi
     zy=${BGNICE_ZY:-}
     fg_now=
-    [ -r "$X/fg" ] && read -r fg_now < "$X/fg" 2>/dev/null || true
+    [ -f "$X/home/fg" ] && [ ! -L "$X/home/fg" ] && read -r fg_now < "$X/home/fg" 2>/dev/null || true
     # 记过的进程：没了就删记录；adj 变小了（或关掉了）就放回
     for f in "$W"/bgnice/*; do
         [ -f "$f" ] || continue

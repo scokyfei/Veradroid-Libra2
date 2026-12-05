@@ -209,7 +209,7 @@ framework_stop || { t "cannot pause kobo ui"; exit 1; }
 splash_update 12
 
 display_prepare
-touch "$X/ctl/sleep"
+kfb_sleep_flag_set
 rm -f "$W/epd.restarts" "$W/input.restarts"
 display_start || { t "display_start failed"; sh "$VD/boot/stop.sh" >/dev/null 2>&1; exit 1; }
 settings_publish

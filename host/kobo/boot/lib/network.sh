@@ -151,19 +151,19 @@ hostnet_write() {
         ip4=$(kobo_wifi_ip)
         [ -n "$ip4" ] && addr="$ip4/24"
     fi
+    _hn_tmp=$(mktemp "$W/hostnet.XXXXXX") || return 0
     {
         echo "iface=$dev"
         [ -n "$addr" ] && echo "addr=$addr"
         [ -n "$gw" ] && echo "gw=$gw"
         for d in $ANDROID_DNS; do echo "dns=$d"; done
         sed -n 's/^nameserver[[:space:]]*\([0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\)[[:space:]]*$/dns=\1/p' "$(readlink -f /etc/resolv.conf 2>/dev/null || echo /etc/resolv.conf)" 2>/dev/null
-    } > "$X/hostnet.tmp"
-    if [ -f "$X/hostnet" ] && cmp -s "$X/hostnet.tmp" "$X/hostnet"; then
-        rm -f "$X/hostnet.tmp"
+    } > "$_hn_tmp"
+    if [ -f "$X/hostnet" ] && [ ! -L "$X/hostnet" ] && cmp -s "$_hn_tmp" "$X/hostnet"; then
+        rm -f "$_hn_tmp"
         return 0
     fi
-    chmod 644 "$X/hostnet.tmp"
-    mv -f "$X/hostnet.tmp" "$X/hostnet"
+    kfb_replace_file "$_hn_tmp" "$X/hostnet" 0644 || return 1
     t "net: hostnet $(tr '\n' ' ' < "$X/hostnet")"
 }
 

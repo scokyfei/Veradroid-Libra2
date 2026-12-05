@@ -227,8 +227,7 @@ appslim_knobs() {
         if [ "$ak_n" -gt 0 ]; then ak_st="现在停用了 $ak_n 个"; else ak_st="现在没有停用"; fi
         ak_df=关; [ "$ak_d" = on ] && ak_df=开
         echo "$ak_p SLIM|后台瘦身：停掉推送、保活、日志上传等自己另开进程的后台部件，省内存、少占 CPU（不改应用本身；${ak_st}；跟随 = 本机默认${ak_df}）|开=1,关（恢复原样）=0"
-    done > $X/appknobs.pkg.tmp 2>/dev/null
-    chmod 644 $X/appknobs.pkg.tmp 2>/dev/null; mv -f $X/appknobs.pkg.tmp $X/appknobs.pkg 2>/dev/null
+    done 2>/dev/null | kfb_atomic_write "$X/appknobs.pkg" 0644
     return 0
 }
 

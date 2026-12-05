@@ -124,7 +124,7 @@ input_touch_start() {
         --edge-hold "$gehold" --edge-swipe $((ge * 2 / 3)) \
         --edge-back "${KFB_EDGE_BACK:-1}" --corner-ms 2000 \
         --flag "$W/nogestures" --inject "$W/inject" \
-        --gconf "$W/gestures" --fg "$X/fg" \
+        --gconf "$W/gestures" --fg "$X/home/fg" \
         --epd-fifo "$X/epd.fifo" --sleep-flag "$X/ctl/sleep" \
         --touch-stamp "$W/lastinput" --touch-stamp2 "$X/lasttouch" --state "$W/input.state" \
         --rt "${INPUT_RT:-5}" $(input_cpufreq_arg) $(rot_args) $extra >"$W/input.err" 2>&1 &

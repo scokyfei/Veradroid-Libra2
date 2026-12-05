@@ -42,10 +42,9 @@ verahome_uid() {
 }
 
 cmd_fifo_permissions() {
-    local vh_uid uid_tmp trigger
+    local vh_uid uid_tmp trigger entry e_uid cmd_uid cmd_gid cmd_mode cached_uid
     [ -p "$X/ctl/cmd" ] && [ ! -L "$X/ctl/cmd" ] &&
         [ "$(stat -c %u "$X/ctl/cmd" 2>/dev/null)" = 0 ] || return 1
-    chmod 0600 "$X/ctl/cmd" || return 1
     # A listener (re)start can overlap a freshly published first-boot request.
     if [ "$1" != listen ]; then
         for trigger in "$X"/ctl/act.* "$X/ctl/app" "$X/ctl/lock.reset" \
@@ -57,19 +56,62 @@ cmd_fifo_permissions() {
         done
     fi
     vh_uid=$(verahome_uid)
+    # packages.xml is rewritten by PackageManager on install/update; during that
+    # window verahome_uid is empty. Trust the root-owned cache instead of blinding
+    # VeraHome (or reopening ctl to 1777) on listen/booted.
+    if [ -z "$vh_uid" ] && { [ "$1" = listen ] || [ "$1" = booted ]; }; then
+        cached_uid=
+        if [ -f "$W/verahome.uid" ] && [ ! -L "$W/verahome.uid" ] &&
+            [ "$(stat -c '%u' "$W/verahome.uid" 2>/dev/null)" = 0 ]; then
+            { IFS= read -r cached_uid < "$W/verahome.uid"; } 2>/dev/null || cached_uid=
+        fi
+        case "$cached_uid" in
+            ''|*[!0-9]*) ;;
+            *) [ "$cached_uid" -gt 0 ] 2>/dev/null && vh_uid=$cached_uid ;;
+        esac
+    fi
     if [ -n "$vh_uid" ]; then
-        chown "0:$vh_uid" "$X/ctl/cmd" && chmod 0660 "$X/ctl/cmd" || return 1
-        # $X/home holds VeraHome's act.ack: private to VeraHome, and a planted/foreign act.ack is dropped here so
-        # watch_ctl can never be fooled by a symlink or a file written by another app.
+        # $X/ctl is private to root and VeraHome only. Tighten the directory before the sweep so a
+        # process that raced the first-boot 1777 window can no longer add entries while we clean up.
+        if [ -d "$X/ctl" ] && [ ! -L "$X/ctl" ]; then
+            chown "$vh_uid:$vh_uid" "$X/ctl" && chmod 0700 "$X/ctl" || return 1
+            for entry in "$X/ctl"/* "$X/ctl"/.[!.]* "$X/ctl"/..?*; do
+                [ -e "$entry" ] || [ -L "$entry" ] || continue
+                # Never remove the authenticated root-owned command FIFO.
+                [ "$entry" != "$X/ctl/cmd" ] || continue
+                if [ -L "$entry" ]; then
+                    rm -rf "$entry" || return 1
+                    continue
+                fi
+                e_uid=$(stat -c '%u' "$entry" 2>/dev/null)
+                case "$e_uid" in
+                    0|"$vh_uid") ;;
+                    *) rm -rf "$entry" || return 1 ;;
+                esac
+            done
+        fi
+        # $X/home is VeraHome's private dir: only its own regular files (act.ack, fg) may exist.
+        # A symlink, a FIFO planted at fg, a directory or a foreign-owned file is removed.
         if [ -d "$X/home" ] && [ ! -L "$X/home" ]; then
             chown "$vh_uid:$vh_uid" "$X/home" && chmod 0700 "$X/home" || return 1
-            if [ -e "$X/home/act.ack" ] || [ -L "$X/home/act.ack" ]; then
-                if [ -L "$X/home/act.ack" ] ||
-                    [ "$(stat -c '%u' "$X/home/act.ack" 2>/dev/null)" != "$vh_uid" ]; then
-                    rm -f "$X/home/act.ack" || return 1
+            for entry in "$X/home"/* "$X/home"/.[!.]* "$X/home"/..?*; do
+                [ -e "$entry" ] || [ -L "$entry" ] || continue
+                if [ -L "$entry" ] || [ ! -f "$entry" ] ||
+                    [ "$(stat -c '%u' "$entry" 2>/dev/null)" != "$vh_uid" ]; then
+                    rm -rf "$entry" || return 1
                 fi
-            fi
+            done
         fi
+        # Secure the FIFO only after the directories are private. If it already has the final
+        # 0:$vh_uid 0660 mode, do not bounce it through 0600 (HostLink.cmd would see EACCES).
+        cmd_uid=$(stat -c '%u' "$X/ctl/cmd" 2>/dev/null)
+        cmd_gid=$(stat -c '%g' "$X/ctl/cmd" 2>/dev/null)
+        cmd_mode=$(stat -c '%a' "$X/ctl/cmd" 2>/dev/null)
+        if [ "$cmd_uid" != 0 ] || [ "$cmd_gid" != "$vh_uid" ] ||
+            { [ "$cmd_mode" != 660 ] && [ "$cmd_mode" != 0660 ]; }; then
+            chmod 0600 "$X/ctl/cmd" || return 1
+        fi
+        chown "0:$vh_uid" "$X/ctl/cmd" && chmod 0660 "$X/ctl/cmd" || return 1
         uid_tmp=$(mktemp "$W/verahome.uid.XXXXXX") || return 1
         printf '%s\n' "$vh_uid" > "$uid_tmp" && chmod 0644 "$uid_tmp" &&
             mv -f "$uid_tmp" "$W/verahome.uid" && return 0
@@ -80,16 +122,24 @@ cmd_fifo_permissions() {
         [ ! -e "$SYS/data/system/packages.xml.bak" ] &&
         [ ! -s "$SYS/data/system/packages.list" ]; then
         rm -f "$W/verahome.uid" && chmod 0666 "$X/ctl/cmd" || return 1
-        # First boot: VeraHome's uid is not known yet, so it must still be able to create act.ack in $X/home.
-        # after_boot calls cmd_fifo_permissions booted, which tightens it to 0700 $vh_uid:$vh_uid.
+        # First boot: VeraHome's uid is not known yet, so it must still be able to create act.ack in $X/home
+        # and publish settings.new / delete its triggers in $X/ctl. after_boot calls
+        # cmd_fifo_permissions booted, which sweeps and tightens both to 0700 $vh_uid:$vh_uid.
+        [ ! -d "$X/ctl" ] || [ -L "$X/ctl" ] || { chmod 1777 "$X/ctl" || return 1; }
         [ ! -d "$X/home" ] || [ -L "$X/home" ] || { chmod 1777 "$X/home" || return 1; }
     else
         rm -f "$W/verahome.uid" || return 1
-        chown 0:0 "$X/ctl/cmd" || return 1
+        chown 0:0 "$X/ctl/cmd" && chmod 0600 "$X/ctl/cmd" || return 1
+        # UID unavailable: ctl is root-only but readable/traversable so VeraHome can keep
+        # watching status/settings; nothing but root may write into it.
+        if [ -d "$X/ctl" ] && [ ! -L "$X/ctl" ]; then
+            chown 0:0 "$X/ctl" && chmod 0755 "$X/ctl" || return 1
+        fi
         if [ -d "$X/home" ] && [ ! -L "$X/home" ]; then
             chown 0:0 "$X/home" && chmod 0700 "$X/home" || return 1
         fi
-        t "cmd: VeraHome UID unavailable; FIFO restricted to root"
+        rm -f "$X/home/fg" || return 1
+        t "cmd: VeraHome UID unavailable; FIFO/ctl restricted to root"
     fi
 }
 
@@ -103,6 +153,7 @@ overlay_root_owned() {
 
 display_prepare() {
     rm -rf "$X"
+    rm -rf "$W"/saver.* 2>/dev/null || true
     mkdir -p "$X/ctl" && mkdir -p "$X/home" && mkdir -m 0711 "$X/wa" || return 1
     # $X/home is VeraHome's own scratch dir (act.ack). It must stay separate from $X/ctl:
     # CtlWatch scans ctl/ and would otherwise see act.ack as a gesture request in a loop.
@@ -129,12 +180,25 @@ display_prepare() {
     hwc_prepare
     rm -f "$X/audio.fifo" "$X/audio.active"
     mkfifo -m 666 "$X/audio.fifo" 2>/dev/null || true
-    # VeraHome creates settings.tmp and renames it to settings.new in ctl.
+    # VeraHome creates a unique settings.<n>.tmp and renames it to settings.new in ctl.
     if ! mkfifo -m 0600 "$X/ctl/cmd" || ! cmd_fifo_permissions prepare; then
         t "cmd: failed to prepare trusted FIFO"
         return 1
     fi
-    chmod 1777 "$X" "$X/ctl"
+    # Pre-create the files every app can otherwise plant in the sticky 1777 $X/:
+    #   lasttouch  root-owned 0644, updated by action/input without following symlinks.
+    #   fb2/page   0 bytes, system:graphics 0660: tmpfs costs no RAM until hwcomposer ftruncates them.
+    : > "$X/lasttouch" && chown 0:0 "$X/lasttouch" && chmod 0644 "$X/lasttouch" || return 1
+    : > "$X/fb2" && chown 1000:1003 "$X/fb2" && chmod 0660 "$X/fb2" || return 1
+    : > "$X/page" && chown 1000:1003 "$X/page" && chmod 0660 "$X/page" || return 1
+    # Root-owned entries in sticky 1777 $X can never be unlinked/replaced by an app, so every
+    # publisher's mv -f is a zero-TOCTOU rename(2) onto a known regular file.
+    for _pf in appknobs.pkg appprof appknobs density.apps density.fg hostnet settings wrmaint.txt; do
+        : > "$X/$_pf" && chown 0:0 "$X/$_pf" && chmod 0644 "$X/$_pf" || return 1
+    done
+    mkdir -m 0755 "$X/saver" && chown 0:0 "$X/saver" || return 1
+    # cmd_fifo_permissions() exclusively owns $X/ctl permissions (like $X/home); only $X itself is sticky.
+    chmod 1777 "$X"
     chmod 0644 "$X/info" "$X/model" "$X/hz" "$X/hwc.dim"
     chmod 0666 "$X/audio.fifo"
     t "display: prepared ${viewWidth}x${viewHeight} (${deviceName}), rot=$(rot_deg)"

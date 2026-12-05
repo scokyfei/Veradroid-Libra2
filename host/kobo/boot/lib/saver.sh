@@ -28,30 +28,46 @@ saver_choice() {
 saver_cmd() {
     case "$1" in
     list)
-        rm -rf $X/saver; mkdir -p $X/saver.tmp || return 0
-        n=0
-        for f in "$VD"/screensaver/*.[pP][nN][gG] "$VD"/screensaver/*.[jJ][pP][gG] "$VD"/screensaver/*.[jJ][pP][eE][gG] \
-                 "$VD"/screensaver/*.[bB][mM][pP] "$VD"/screensaver/*.[gG][iI][fF] "$VD"/screensaver/*.[wW][eE][bB][pP]; do
-            [ -f "$f" ] && [ ! -L "$f" ] || continue
-            case "$f" in */default.png|*/default.PNG) continue ;; esac
-            [ "$(wc -c < "$f")" -le 33554432 ] || continue
-            cp "$f" $X/saver.tmp/ 2>/dev/null && n=$((n + 1))
-            [ $n -ge 60 ] && break
-        done
-        for d in /mnt/onboard/.kobo/screensaver /mnt/onboard/.adds/koreader/screensaver; do
-            [ -d "$d" ] || continue
-            for f in "$d"/*.[pP][nN][gG] "$d"/*.[jJ][pP][gG] "$d"/*.[jJ][pP][eE][gG] "$d"/*.[bB][mM][pP] "$d"/*.[gG][iI][fF]; do
-                [ -f "$f" ] && [ ! -L "$f" ] && { cp "$f" "$X/saver.tmp/.kindle-preview.png"; break 2; }
-            done
-        done
-        if [ -x "$FBINK" ]; then
-            eval "$("$FBINK" -e 2>/dev/null)" 2>/dev/null || true
-            [ -n "${viewWidth:-}" ] && [ -n "${viewHeight:-}" ] && echo "$viewWidth $viewHeight" > "$X/saver.tmp/.panel"
+        if [ -L "$X/saver" ] || [ ! -d "$X/saver" ] ||
+            [ "$(stat -c '%u' "$X/saver" 2>/dev/null)" != 0 ]; then
+            rm -rf "$X/saver" && mkdir -m 0755 "$X/saver" && chown 0:0 "$X/saver" || return 0
         fi
-        chmod 755 "$X/saver.tmp"; chmod 644 "$X/saver.tmp"/* "$X/saver.tmp/.kindle-preview.png" "$X/saver.tmp/.panel" 2>/dev/null
-        mv "$X/saver.tmp" "$X/saver"; : > "$X/ctl/saver.listed"
-        t "screensaver: exported $n image(s) from screensaver dir for picker" ;;
-    done) rm -rf $X/saver $X/saver.tmp $X/ctl/saver.listed ;;
+        _saver_tmp=$(mktemp -d "$W/saver.XXXXXX") || return 0
+        (
+            trap 'rm -rf "$_saver_tmp"' EXIT INT TERM
+            n=0
+            for f in "$VD"/screensaver/*.[pP][nN][gG] "$VD"/screensaver/*.[jJ][pP][gG] "$VD"/screensaver/*.[jJ][pP][eE][gG] \
+                     "$VD"/screensaver/*.[bB][mM][pP] "$VD"/screensaver/*.[gG][iI][fF] "$VD"/screensaver/*.[wW][eE][bB][pP]; do
+                [ -f "$f" ] && [ ! -L "$f" ] || continue
+                case "$f" in */default.png|*/default.PNG) continue ;; esac
+                [ "$(wc -c < "$f")" -le 33554432 ] || continue
+                cp "$f" "$_saver_tmp/" 2>/dev/null && n=$((n + 1))
+                [ $n -ge 60 ] && break
+            done
+            for d in /mnt/onboard/.kobo/screensaver /mnt/onboard/.adds/koreader/screensaver; do
+                [ -d "$d" ] || continue
+                for f in "$d"/*.[pP][nN][gG] "$d"/*.[jJ][pP][gG] "$d"/*.[jJ][pP][eE][gG] "$d"/*.[bB][mM][pP] "$d"/*.[gG][iI][fF]; do
+                    [ -f "$f" ] && [ ! -L "$f" ] && { cp "$f" "$_saver_tmp/.kindle-preview.png"; break 2; }
+                done
+            done
+            if [ -x "$FBINK" ]; then
+                eval "$("$FBINK" -e 2>/dev/null)" 2>/dev/null || true
+                [ -n "${viewWidth:-}" ] && [ -n "${viewHeight:-}" ] && echo "$viewWidth $viewHeight" > "$_saver_tmp/.panel"
+            fi
+            chmod 755 "$_saver_tmp"; chmod 644 "$_saver_tmp"/* "$_saver_tmp/.kindle-preview.png" "$_saver_tmp/.panel" 2>/dev/null
+            # $X/saver stays the same root-owned 0755 directory; only its contents change.
+            rm -rf "$X/saver"/* "$X/saver"/.[!.]* "$X/saver"/..?* 2>/dev/null || true
+            for _sf in "$_saver_tmp"/* "$_saver_tmp"/.[!.]* "$_saver_tmp"/..?*; do
+                [ -e "$_sf" ] || [ -L "$_sf" ] || continue
+                mv -f "$_sf" "$X/saver/" || exit 1
+            done
+            rm -rf "$_saver_tmp"
+            kfb_atomic_write "$X/ctl/saver.listed" 0644 < /dev/null
+            t "screensaver: exported $n image(s) from screensaver dir for picker"
+        )
+        return 0 ;;
+    done) rm -rf "$X/saver"/* "$X/saver"/.[!.]* "$X/saver"/..?* 2>/dev/null || true
+          rm -rf "$W"/saver.* "$X/ctl/saver.listed" 2>/dev/null || true ;;
     esac
 }
 

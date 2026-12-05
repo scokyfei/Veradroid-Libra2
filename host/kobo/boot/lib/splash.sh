@@ -17,7 +17,7 @@ splash_begin() {
     # the early common.sh probe can fail while awesome is still holding fb0.
     fbink_probe || return 0
     [ -n "$SPLASH_KEEP" ] || splash_pick
-    touch $X/ctl/sleep 2>/dev/null     # 显示桥：开机期间不要画 Android 的帧
+    kfb_sleep_flag_set     # 显示桥：开机期间不要画 Android 的帧
     T="regular=$KFONT"
     # 位置和字号按 PW6（1696 高）定的：小屏（PW3 1448、PW2 1024）按高度等比缩，否则上下边距之和超过屏高，
     # FBInk 拒绝画字（"Opposing margins sum to greater than the viewport"），开机画面只剩进度条

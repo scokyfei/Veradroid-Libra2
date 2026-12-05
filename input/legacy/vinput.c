@@ -369,10 +369,16 @@ static int back_excluded(void)
 {
     if (!FGF || !G_BACK_EXCLUDE[0]) return 0;
     char pkg[256] = "";
-    FILE *f = fopen(FGF, "r");
-    if (!f) return 0;
-    if (!fgets(pkg, sizeof(pkg), f)) pkg[0] = 0;
-    fclose(f);
+    /* $X/home/fg is host-written, but never let a planted FIFO block touch input or a
+       symlink redirect the read: O_NOFOLLOW + O_NONBLOCK + regular-file check. */
+    int fd = open(FGF, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct stat st;
+    ssize_t n = -1;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) n = read(fd, pkg, sizeof(pkg) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    pkg[n] = 0;
     pkg[strcspn(pkg, "\r\n /")] = 0;
     if (!pkg[0]) return 0;
     size_t l = strlen(pkg);
@@ -959,6 +965,7 @@ static unsigned long n_thaw = 0;
 static void touch_stamp(const char *path)
 {
     if (!path) return;
+    /* O_NOFOLLOW on every open: a symlink planted at --touch-stamp2 is never followed. */
     const int flags = O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
     int fd = open(path, flags);
     if (fd < 0 && errno == ENOENT) {
@@ -967,7 +974,9 @@ static void touch_stamp(const char *path)
         else if (errno == EEXIST) fd = open(path, flags);
     }
     if (fd >= 0) {
-        futimens(fd, NULL);
+        struct stat st;
+        /* Only a regular file is a stamp; ELOOP (symlink), a FIFO or a directory is left alone. */
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) futimens(fd, NULL);
         close(fd);
     }
 }
@@ -1978,7 +1987,11 @@ static void tap_read(void)
 
 static int is_sleeping(void)
 {
-    return SLEEP_FLAG && SLEEP_FLAG[0] && access(SLEEP_FLAG, F_OK) == 0;
+    struct stat st;
+    /* Authenticate the host's sleep gate: a root-owned single-link regular file.
+       lstat() so a symlink (AT_SYMLINK_NOFOLLOW semantics) never counts as sleeping. */
+    return SLEEP_FLAG && SLEEP_FLAG[0] && lstat(SLEEP_FLAG, &st) == 0 &&
+        S_ISREG(st.st_mode) && st.st_uid == 0 && st.st_nlink == 1;
 }
 
 static void gyro_report(int deg, int raw)

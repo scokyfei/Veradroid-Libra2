@@ -6,11 +6,33 @@
 W=/tmp/veradroid
 X=$W/kfb
 
+# Keep these helpers in sync with lib/common.sh without loading it for actions.
+kfb_replace_file() {
+    chmod "${3:-0644}" "$1" || { rm -f "$1"; return 1; }
+    if [ -L "$2" ] || [ -d "$2" ]; then
+        rm -rf "$2" || { rm -f "$1"; return 1; }
+    fi
+    mv -f "$1" "$2" || { rm -f "$1"; return 1; }
+    return 0
+}
+
+kfb_touch_lasttouch() {
+    if [ -f "$X/lasttouch" ] && [ ! -L "$X/lasttouch" ] &&
+        [ "$(stat -c '%u' "$X/lasttouch" 2>/dev/null)" = 0 ]; then
+        touch "$X/lasttouch" 2>/dev/null || true
+        return 0
+    fi
+    local lt
+    lt=$(mktemp "$W/lt.XXXXXX") || return 0
+    kfb_replace_file "$lt" "$X/lasttouch" 0644
+    return 0
+}
+
 # Ultra-fast path for periodic touch/key poke (every 20s during reading):
 # skips loading Kobo helpers and reading settings on single-core Cortex-A9.
 if [ "$1" = poke ]; then
-    touch "$W/lastinput" "$X/lasttouch" 2>/dev/null || true
-    chmod 644 "$X/lasttouch" 2>/dev/null || true
+    touch "$W/lastinput" 2>/dev/null || true
+    kfb_touch_lasttouch
     exit 0
 fi
 
@@ -46,7 +68,7 @@ ctl_emit() {
     if chmod "$mode" "$tmp" && { [ "$mode" = 0644 ] || chown "$vh_uid:$vh_uid" "$tmp"; }; then
         # Capture the inode before VeraHome can consume the published file.
         CTL_EMIT_INO=$(stat -c '%i' "$tmp" 2>/dev/null) || CTL_EMIT_INO=
-        mv -f "$tmp" "$X/ctl/$1" && return 0
+        kfb_replace_file "$tmp" "$X/ctl/$1" "$mode" && return 0
     fi
     CTL_EMIT_INO=
     rm -f "$tmp"
@@ -304,6 +326,6 @@ case "$1" in
     sleep)  power_send sleep ;;
     wake)   power_send wake ;;
     hint)   case "$2" in back) POS=b; hint back "BACK|返回" ;; esac ;;
-    poke)   touch "$W/lastinput" "$X/lasttouch" 2>/dev/null || true
-            chmod 644 "$X/lasttouch" 2>/dev/null || true ;;
+    poke)   touch "$W/lastinput" 2>/dev/null || true
+            kfb_touch_lasttouch ;;
 esac

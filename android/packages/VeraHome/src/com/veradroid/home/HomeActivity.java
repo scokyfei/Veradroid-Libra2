@@ -379,7 +379,7 @@ public class HomeActivity extends Activity {
     private boolean reloadNeeded;
 
     static String foregroundPackage() {
-        try (java.io.BufferedReader in = new java.io.BufferedReader(new java.io.FileReader(HostLink.KFB + "fg"))) {
+        try (java.io.BufferedReader in = new java.io.BufferedReader(new java.io.FileReader(HostLink.HOME + "fg"))) {
             String pkg = in.readLine();
             return pkg == null ? "" : pkg.trim();
         } catch (java.io.IOException ignored) { return ""; }

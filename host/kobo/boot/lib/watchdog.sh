@@ -121,7 +121,7 @@ diag_export() {
     _out="/mnt/onboard/${_name}.tar.gz"
     rm -rf "$_stage"
     mkdir -p "$_stage" 2>/dev/null || {
-        { echo "ok=0"; echo "error=无法创建临时目录"; } > "$X/ctl/diag.export.tmp" && mv -f "$X/ctl/diag.export.tmp" "$X/ctl/diag.export"
+        { echo "ok=0"; echo "error=无法创建临时目录"; } | kfb_atomic_write "$X/ctl/diag.export" 0644
         return 1
     }
     {
@@ -188,13 +188,11 @@ diag_export() {
             echo "path=${_out}"
             echo "size_kb=${_kb}"
             echo "ts=$(date +%s)"
-        } > "$X/ctl/diag.export.tmp" && chmod 644 "$X/ctl/diag.export.tmp" 2>/dev/null && mv -f "$X/ctl/diag.export.tmp" "$X/ctl/diag.export"
+        } | kfb_atomic_write "$X/ctl/diag.export" 0644
         t "diag_export: wrote $_out (${_kb} KB)"
     else
         rm -f "$_out.tmp" 2>/dev/null || true
-        { echo "ok=0"; echo "error=打包失败（检查 Kobo 存储空间）"; } > "$X/ctl/diag.export.tmp" \
-            && chmod 644 "$X/ctl/diag.export.tmp" 2>/dev/null \
-            && mv -f "$X/ctl/diag.export.tmp" "$X/ctl/diag.export"
+        { echo "ok=0"; echo "error=打包失败（检查 Kobo 存储空间）"; } | kfb_atomic_write "$X/ctl/diag.export" 0644
         t "diag_export: failed writing $_out"
     fi
     rm -rf "$_stage" 2>/dev/null || true
@@ -397,7 +395,8 @@ watchdog() {
             [ -f "$W/booted" ] && [ ! -f "$W/sleeping" ] && type weread_fg_protect >/dev/null 2>&1 && weread_fg_protect
             if [ -f "$W/booted" ] && type bgnice_tick >/dev/null 2>&1; then
                 cur_bg_fg=
-                [ -r "$X/fg" ] && read -r cur_bg_fg < "$X/fg" 2>/dev/null || true
+                [ -f "$X/home/fg" ] && [ ! -L "$X/home/fg" ] &&
+                    read -r cur_bg_fg < "$X/home/fg" 2>/dev/null || true
                 if [ "$cur_bg_fg" != "$last_bg_fg" ] || [ $((_wt % 4)) -eq 0 ]; then
                     last_bg_fg=$cur_bg_fg
                     bgnice_tick

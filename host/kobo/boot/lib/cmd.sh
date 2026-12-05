@@ -43,26 +43,25 @@ _subpid() {
 }
 
 wifi_list() {
-    _tp="$X/ctl/wifi.list.tmp.$(_subpid)"
+    _tp=$(mktemp "$W/wifi.list.XXXXXX") || return 0
     cur=$(kobo_wifi_current)
     kobo_wifi_saved | while IFS= read -r n; do
         if [ -n "$cur" ] && [ "$n" = "$cur" ]; then printf '*%s\n' "$n"; else printf ' %s\n' "$n"; fi
     done > "$_tp"
-    chmod 644 "$_tp" 2>/dev/null
-    mv -f "$_tp" "$X/ctl/wifi.list"
+    kfb_replace_file "$_tp" "$X/ctl/wifi.list" 0644
 }
 
 wifi_result() {
-    _tp="$X/ctl/wifi.result.tmp.$(_subpid)"
-    printf '%s\n' "$@" > "$_tp" && chmod 644 "$_tp" 2>/dev/null && mv -f "$_tp" "$X/ctl/wifi.result"
+    _tp=$(mktemp "$W/wifi.result.XXXXXX") || return 0
+    printf '%s\n' "$@" > "$_tp" &&
+        kfb_replace_file "$_tp" "$X/ctl/wifi.result" 0644 || rm -f "$_tp"
 }
 
 wifi_scan() {
     rm -f "$X/ctl/wifi.result" 2>/dev/null || true
-    _tp="$X/ctl/wifi.scan.tmp.$(_subpid)"
+    _tp=$(mktemp "$W/wifi.scan.XXXXXX") || return 0
     kobo_wifi_scan > "$_tp" 2>/dev/null || : > "$_tp"
-    chmod 644 "$_tp" 2>/dev/null
-    mv -f "$_tp" "$X/ctl/wifi.scan"
+    kfb_replace_file "$_tp" "$X/ctl/wifi.scan" 0644
 }
 
 wifi_connect() {
@@ -124,14 +123,16 @@ opt_run() {
     cp=0; [ -s "$W/compile.queue" ] && cp=$(wc -l < "$W/compile.queue" | tr -d ' ')
     ck=0
     if [ "$cp" -gt 0 ] && kobo_is_charging && type compile_kick >/dev/null 2>&1; then compile_kick; ck=1; fi
+    _r_tmp=$(mktemp "$W/optimize.result.XXXXXX") || return 0
     { echo "before=$b"; echo "after=$a"; echo "zram_orig_mb=$zo"; echo "zram_compr_mb=$zc"
-      echo "compile_pending=$cp"; echo "compile_kicked=$ck"; } > "$r.tmp" && chmod 644 "$r.tmp" 2>/dev/null && mv -f "$r.tmp" "$r"
+      echo "compile_pending=$cp"; echo "compile_kicked=$ck"; } > "$_r_tmp" &&
+        kfb_replace_file "$_r_tmp" "$r" 0644 || rm -f "$_r_tmp"
     t "optimize: MemAvailable $b -> $a MB, zram ${zo:-?}/${zc:-?} MB"
 }
 
 # 重建 / 打开命令 FIFO。display_prepare 建好以后可能被解冻竞态里的普通文件顶掉、或被删掉（Java 先建普通文件，
 # mkfifo 随之 File exists），监听进程必须自己会恢复，否则 watchdog 只会一遍遍重启一个永远打不开 FIFO 的监听。
-# 权限只走 container.sh 的 cmd_fifo_permissions（root:VeraHome 0660 / 0600 兜底），绝不放宽成 0622。
+# 权限只走 container.sh 的 cmd_fifo_permissions（0:$vh_uid 0660 / 0600 兜底），绝不放宽成 0622。
 cmd_fifo_open() {
     cmdfifo=${cmdfifo:-$X/ctl/cmd}
     mkdir -p "$X/ctl" 2>/dev/null || true
@@ -152,7 +153,7 @@ cmd_fifo_open() {
 
 # ---- 离线升级：结果写 $X/ctl/offlineupd.result（ok=1|ok=0 + error），桌面 500ms 轮询 ----
 # 复制 / 校验上百 MB 的包要几十秒，放在监听循环里会挡住 status / install / wa 等命令，所以整段在后台子 shell 里跑。
-# 结果用 .tmp.<真实 subshell pid> + mv 原子替换：VeraHome 永远读不到写了一半的文件。
+# 结果先在 $W 里用 mktemp 建好，再 mv 原子替换到 ctl/：VeraHome 永远读不到写了一半的文件。
 OUD_RESULT=
 OUD_PID=
 
@@ -160,11 +161,11 @@ offlineupd_result_write() { # ok [key=value ...]
     _od_ok=$1; shift
     OUD_RESULT=${OUD_RESULT:-$X/ctl/offlineupd.result}
     OUD_PID=${OUD_PID:-$$}
-    _od_tmp="$OUD_RESULT.tmp.$OUD_PID"
+    _od_tmp=$(mktemp "$W/offlineupd.result.XXXXXX") || return 1
     {
         printf 'ok=%s\n' "$_od_ok"
         for _od_kv in "$@"; do printf '%s\n' "$_od_kv"; done
-    } > "$_od_tmp" 2>/dev/null && chmod 644 "$_od_tmp" 2>/dev/null && mv -f "$_od_tmp" "$OUD_RESULT" 2>/dev/null \
+    } > "$_od_tmp" 2>/dev/null && kfb_replace_file "$_od_tmp" "$OUD_RESULT" 0644 2>/dev/null \
         || rm -f "$_od_tmp" 2>/dev/null
     return 0
 }
@@ -370,7 +371,8 @@ cmd_listen() {
     cmdfifo=$X/ctl/cmd
     cmd_fifo_open || return 1
     trap 'exec 3>&- 3<&- 2>/dev/null; exit 0' TERM INT
-    { IFS= read -r _bgtrim_fg < "$X/fg"; } 2>/dev/null || _bgtrim_fg=
+    { [ -f "$X/home/fg" ] && [ ! -L "$X/home/fg" ]; } &&
+        { IFS= read -r _bgtrim_fg < "$X/home/fg"; } 2>/dev/null || _bgtrim_fg=
     while :; do
         [ -z "${_bgtrim_watch_until:-}${_bgtrim_pending:-}${_bgtrim_child:-}" ] || bgnice_trim_tick
         if [ -n "${_bgtrim_watch_until:-}${_bgtrim_pending:-}${_bgtrim_child:-}" ]; then
@@ -396,16 +398,20 @@ cmd_listen() {
         reboot)  do_reboot ;;
         poweroff) do_poweroff ;;
         sleep|sleepnow)   [ -p "$W/power.fifo" ] && ( ( echo sleep > "$W/power.fifo" ) </dev/null >/dev/null 2>&1 3>&- & ) ;;
-        diag)    ( ( diag_save; touch "$X/ctl/diag.done"; chmod 644 "$X/ctl/diag.done" 2>/dev/null ) </dev/null >>"$LOG" 2>&1 & ) ;;
+        diag)    ( ( diag_save
+                    if _dd=$(mktemp "$W/diag.done.XXXXXX"); then
+                        kfb_replace_file "$_dd" "$X/ctl/diag.done" 0644 || rm -f "$_dd"
+                    fi
+                  ) </dev/null >>"$LOG" 2>&1 & ) ;;
         diagexport) ( ( diag_export ) </dev/null >>"$LOG" 2>&1 & ) ;;
         cfgbackup)  ( ( cfg_backup_cmd "$a" ) </dev/null >>"$LOG" 2>&1 & ) ;;
         offlineupd)
             case "$a" in
                 check|'') status_write ;;
                 apply|force)
-                    # 旧的 ok=0 是上一次的结论（$X/ctl 是 1777 sticky，桌面删不掉 root 的结果文件）：先 root 删掉，
+                    # 旧的 ok=0 是上一次的结论（$X/ctl 是 $vh_uid:$vh_uid 0700，桌面删不掉 root 的结果文件）：先 root 删掉，
                     # 后台工作进程再把新的结论原子写回来。
-                    rm -f "$X/ctl/offlineupd.result" "$X/ctl/offlineupd.result.tmp"* 2>/dev/null || true
+                    rm -f "$X/ctl/offlineupd.result" "$X/ctl/offlineupd.result.tmp"* "$W"/offlineupd.result.* 2>/dev/null || true
                     ( ( exec 3>&-; offlineupd_worker "$a" ) </dev/null >>"$LOG" 2>&1 & ) ;;
             esac ;;
         clear)   epd_send FULL ;;
@@ -483,12 +489,15 @@ cmd_listen() {
             esac ;;
         uninstallapp)
             case "$a" in ''|*[!A-Za-z0-9._]*) ;; *)
-                rm -f "$X/ctl/uninst.$a" "$X/ctl/uninst.$a.tmp" 2>/dev/null || true
+                rm -f "$X/ctl/uninst.$a" "$X/ctl/uninst.$a.tmp"* 2>/dev/null || true
                 ( ( type compile_hold >/dev/null 2>&1 && compile_hold
                     r=$(adb_sh "cmd package uninstall --user 0 $a" 2>&1 | tr '\n' ' ')
                     type compile_release >/dev/null 2>&1 && compile_release
-                    printf '%s\n' "$r" > "$X/ctl/uninst.$a.tmp" && chmod 644 "$X/ctl/uninst.$a.tmp" 2>/dev/null
-                    mv -f "$X/ctl/uninst.$a.tmp" "$X/ctl/uninst.$a" ) </dev/null >>"$LOG" 2>&1 & ) ;;
+                    if _ut=$(mktemp "$W/uninst.$a.XXXXXX"); then
+                        printf '%s\n' "$r" > "$_ut" &&
+                            kfb_replace_file "$_ut" "$X/ctl/uninst.$a" 0644 || rm -f "$_ut"
+                    fi
+                ) </dev/null >>"$LOG" 2>&1 & ) ;;
             esac ;;
         install)
             # 传书网页 / 商店 / 本地安装：root 身份 pm install。路径只接受白名单目录（两种 VeraHome 写法）或纯文件名。
@@ -531,8 +540,8 @@ cmd_listen() {
                 # inst.<名字> 只在名字能安全当文件名时写（空 / . / .. / 带斜杠的一律不碰）
                 case "$iname" in
                     ''|.|..|*/*|*[!A-Za-z0-9._-]*) ;;
-                    *) itmp="$X/ctl/inst.$iname.tmp.$(_subpid)"
-                       { printf '%s\n' "$ierr" > "$itmp" && chmod 644 "$itmp" 2>/dev/null && mv -f "$itmp" "$X/ctl/inst.$iname" 2>/dev/null; } || rm -f "$itmp" 2>/dev/null ;;
+                    *) itmp=$(mktemp "$W/inst.$iname.XXXXXX") || continue
+                       { printf '%s\n' "$ierr" > "$itmp" && kfb_replace_file "$itmp" "$X/ctl/inst.$iname" 0644 2>/dev/null; } || rm -f "$itmp" 2>/dev/null ;;
                 esac
                 continue
             fi
@@ -550,9 +559,9 @@ cmd_listen() {
                     [ "$(cat "$W/installing" 2>/dev/null)" = "$iwpid" ] && rm -f "$W/installing"
                     return 0
                 }
-                install_result() { # 输出一行到 ctl/inst.<名字>（.tmp.<pid> + chmod 644 + mv）
-                    _ir_tmp="$X/ctl/inst.$iname.tmp.$iwpid"
-                    { printf '%s\n' "$1" > "$_ir_tmp" && chmod 644 "$_ir_tmp" 2>/dev/null && mv -f "$_ir_tmp" "$X/ctl/inst.$iname" 2>/dev/null; } || rm -f "$_ir_tmp" 2>/dev/null
+                install_result() { # 输出一行到 ctl/inst.<名字>（$W 临时文件 + chmod 644 + mv）
+                    _ir_tmp=$(mktemp "$W/inst.$iname.XXXXXX") || return 0
+                    { printf '%s\n' "$1" > "$_ir_tmp" && kfb_replace_file "$_ir_tmp" "$X/ctl/inst.$iname" 0644 2>/dev/null; } || rm -f "$_ir_tmp" 2>/dev/null
                     return 0
                 }
                 install_status() { # state 结果
@@ -637,7 +646,7 @@ cmd_listen() {
         appslim) type appslim_cmd >/dev/null 2>&1 && ( appslim_lowprio; appslim_cmd "$a" ) </dev/null >>"$LOG" 2>&1 3>&- & ;;   # appslim <包> | all | restore
         wrmaint) ( ( wrmaint_cmd "$a" ) </dev/null >>"$LOG" 2>&1 & ) ;;
         optimize) ( ( opt_run ) </dev/null >>"$LOG" 2>&1 & ) ;;
-        poke)    touch "$W/lastinput" "$X/lasttouch" 2>/dev/null || true; chmod 644 "$X/lasttouch" 2>/dev/null || true ;;
+        poke)    touch "$W/lastinput" 2>/dev/null || true; kfb_touch_lasttouch ;;
         wifi)
             case "$a" in
                 0|1) ( ( kobo_wifi_set "$a"; [ "$a" = 1 ] && { hostnet_write 2>/dev/null || true; dns_apply 2>/dev/null || true; }; status_write ) </dev/null >>"$LOG" 2>&1 & ) ;;
@@ -658,7 +667,7 @@ cmd_listen() {
 }
 
 wrmaint_status() {
-    _status_tmp=$(mktemp "$X/wrmaint.txt.XXXXXX") || return 1
+    _status_tmp=$(mktemp "$W/wrmaint.txt.XXXXXX") || return 1
     _ma=$(awk '/^MemAvailable:/{printf "%.1f MB", $2/1024}' /proc/meminfo 2>/dev/null)
     _zr=$(awk '{printf "%.1f MB", $1/1024/1024}' /sys/block/zram0/compr_data_size 2>/dev/null)
     _cf=$(awk '{printf "%d MHz", $1/1000}' /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq 2>/dev/null)
@@ -700,7 +709,7 @@ wrmaint_status() {
             echo "微信读书热点包 (base.odex)：${_odex:-未编译}"
             echo "微信读书 WAL：${_wal_kb} KB　|　日志：${_log_mb:-0} MB　|　残包：${_zip_mb:-0} MB"
         fi
-    } > "$_status_tmp" && chmod 644 "$_status_tmp" && mv -f "$_status_tmp" "$X/wrmaint.txt" ||
+    } > "$_status_tmp" && kfb_replace_file "$_status_tmp" "$X/wrmaint.txt" 0644 ||
         { rm -f "$_status_tmp"; return 1; }
 }
 
@@ -739,9 +748,9 @@ wrmaint_profile() {
 }
 
 wrmaint_result() {
-    _result_tmp=$(mktemp "$X/ctl/wrmaint.$1.XXXXXX") || return 1
+    _result_tmp=$(mktemp "$W/wrmaint.$1.XXXXXX") || return 1
     printf 'request=%s\nstate=%s\n' "$2" "$3" > "$_result_tmp" &&
-        chmod 644 "$_result_tmp" && mv -f "$_result_tmp" "$X/ctl/wrmaint.$1.result" ||
+        kfb_replace_file "$_result_tmp" "$X/ctl/wrmaint.$1.result" 0644 ||
         { rm -f "$_result_tmp"; return 1; }
 }
 
@@ -770,16 +779,15 @@ wrmaint_cmd() {
 # ---- One-tap Configuration Backup & Restore ($VD/backup/veradroid-cfg-*.tar.gz) ----
 
 cfg_backup_write_result() {
-    _tmp="$X/ctl/cfgbackup.result.tmp.$$"
+    _tmp=$(mktemp "$W/cfgbackup.result.XXXXXX") || return 0
     : > "$_tmp"
     for _kv in "$@"; do printf '%s\n' "$_kv" >> "$_tmp"; done
-    chmod 644 "$_tmp" 2>/dev/null || true
-    mv -f "$_tmp" "$X/ctl/cfgbackup.result" 2>/dev/null || rm -f "$_tmp"
+    kfb_replace_file "$_tmp" "$X/ctl/cfgbackup.result" 0644 2>/dev/null || rm -f "$_tmp"
 }
 
 cfg_backup_list() {
     mkdir -p "$VD/backup" 2>/dev/null || true
-    _tmp="$X/ctl/cfgbackup.list.tmp.$$"
+    _tmp=$(mktemp "$W/cfgbackup.list.XXXXXX") || return 0
     : > "$_tmp"
     for _f in $(ls -1t "$VD/backup"/veradroid-cfg-*.tar.gz 2>/dev/null); do
         [ -f "$_f" ] || continue
@@ -788,8 +796,7 @@ cfg_backup_list() {
         _dt=$(printf '%s' "$_bn" | sed -n 's/^veradroid-cfg-\([0-9]\{4\}\)\([0-9]\{2\}\)\([0-9]\{2\}\)-\([0-9]\{2\}\)\([0-9]\{2\}\)[0-9]\{2\}\.tar\.gz$/\1-\2-\3 \4:\5/p')
         printf '%s\t%s\t%s\n' "$_bn" "$_kb" "${_dt:-$_bn}" >> "$_tmp"
     done
-    chmod 644 "$_tmp" 2>/dev/null || true
-    mv -f "$_tmp" "$X/ctl/cfgbackup.list" 2>/dev/null || rm -f "$_tmp"
+    kfb_replace_file "$_tmp" "$X/ctl/cfgbackup.list" 0644 2>/dev/null || rm -f "$_tmp"
 }
 
 cfg_backup_save() {

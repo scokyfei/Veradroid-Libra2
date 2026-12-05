@@ -3,8 +3,8 @@ package com.veradroid.home;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.FileReader;
-import java.io.FileWriter;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -15,11 +15,15 @@ import java.util.Map;
  *   ctl/settings.new   new settings (KEY=value lines); "apply" makes the host take them at once
  *   ctl/status         battery=NN charging=0|1 light=N lightmax=N warmth=N wifi=0|1 invert=0|1  (host -> here)
  *   settings           the host's current settings                                              (host -> here)
+ *   home/fg            foreground package, written here (private 0700 dir) for veradroid-input
  *   ctl/app, ctl/act.* (host -> here) open an app / gesture actions, watched by HostService
  */
 final class HostLink {
     static final String KFB = "/dev/kfb/";
     static final String CTL = KFB + "ctl/";
+    static final String HOME = KFB + "home/";
+    private static final java.util.concurrent.atomic.AtomicInteger SETTINGS_SEQ =
+        new java.util.concurrent.atomic.AtomicInteger();
 
     private HostLink() { }
 
@@ -156,26 +160,47 @@ final class HostLink {
     /** Hand new settings to the host and make it apply them now. */
     static synchronized boolean settings(String lines) {
         // 同步 + 合并：界面线程和传书网页的线程会同时改设置。以前两次共用一个 settings.tmp，后一次改名失败（网页得到 ok:false），
-        // 或者后一次把宿主还没取走的 settings.new 整个盖掉，前一次的改动就丢了。现在宿主没取走的那份留着，新的行接在后面（后面的优先）。
+        // 或者后一次把宿主还没取走的 settings.new 整个盖掉，前一次的改动就丢了。现在每次都用 ctl/ 里唯一的 O_EXCL 临时文件
+        // （O_NOFOLLOW 防住 1777 窗口里种下的软链），宿主没取走的那份留着，新的行接在后面（后面的优先）。
+        File tmp = null;
+        java.io.FileDescriptor fd = null;
         try {
-            File tmp = new File(CTL + "settings.tmp");
             String pending = "";
             File cur = new File(CTL + "settings.new");
-            if (cur.isFile()) {
-                try {
+            try {
+                // 只合并自己的普通单链接文件：绝不读/跟随别人种下的 settings.new。
+                android.system.StructStat st = android.system.Os.lstat(cur.getPath());
+                if (st != null && android.system.OsConstants.S_ISREG(st.st_mode)
+                        && st.st_uid == android.system.Os.getuid() && st.st_nlink == 1) {
                     byte[] b = HostReq.read(cur, 65536);
                     pending = new String(b, "UTF-8");
                     if (pending.length() > 0 && !pending.endsWith("\n")) pending += "\n";
-                } catch (Exception ignored) { pending = ""; }
+                }
+            } catch (Exception ignored) { pending = ""; }
+            tmp = new File(CTL + "settings." + Long.toHexString(System.nanoTime()) + "."
+                    + SETTINGS_SEQ.incrementAndGet() + ".tmp");
+            int flags = android.system.OsConstants.O_WRONLY | android.system.OsConstants.O_CREAT
+                    | android.system.OsConstants.O_EXCL | android.system.OsConstants.O_NOFOLLOW;
+            fd = android.system.Os.open(tmp.getPath(), flags, 0600);
+            FileOutputStream out = new FileOutputStream(fd);
+            try {
+                out.write((pending + lines).getBytes("UTF-8"));
+                out.flush();
+            } finally {
+                out.close();
+                fd = null;
             }
-            FileWriter w = new FileWriter(tmp);
-            w.write(pending + lines);
-            w.close();
-            if (!tmp.renameTo(new File(CTL + "settings.new"))) return false;
+            if (!tmp.renameTo(new File(CTL + "settings.new"))) {
+                tmp.delete();
+                return false;
+            }
             cmd("apply");
             return true;
         } catch (Exception e) {
+            if (tmp != null) tmp.delete();
             return false;
+        } finally {
+            if (fd != null) try { android.system.Os.close(fd); } catch (Throwable ignored) { }
         }
     }
 

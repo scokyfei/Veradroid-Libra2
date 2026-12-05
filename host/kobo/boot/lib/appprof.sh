@@ -30,8 +30,7 @@ appprof_publish() {
            if (src == "u") { u[p] = s; if (!(p in seen)) { seen[p] = 1; ord[++n] = p } }
            else { b[p] = s; if (!(p in seen)) { seen[p] = 1; ord[++n] = p } } }
          END { for (i = 1; i <= n; i++) { p = ord[i]; if (p in u) print p, (p in b ? "ub" : "u"), u[p]; else print p, "b", b[p] } }' \
-        "$@" 2>/dev/null > $X/appprof.tmp
-    chmod 644 $X/appprof.tmp 2>/dev/null; mv -f $X/appprof.tmp $X/appprof
+        "$@" 2>/dev/null | kfb_atomic_write "$X/appprof" 0644
     # “应用优化”页（VeraHome）认的开关：KEY|标题|选项=值,...（页面自己加“跟随”；同名的盖掉页面内置的那一项）。
     # 每个模块写自己那一份 $X/appknobs.d/<模块>，这里合成 $X/appknobs。显示桥的是 appknobs.d/epd
     mkdir -p $X/appknobs.d
@@ -46,12 +45,10 @@ appprof_publish() {
         'KFB_HEAVY_FLASH|大图后自动清残影|开=1,关=0' \
         'KFB_IMG_DITHER|插图智能抖动|开=1,关=0' \
         'KFB_MONO|快刷黑白分明|关=0,开=128' \
-        'KFB_MAXDEFER|画面最长等待|0.6 秒=600,1.2 秒=1200,不限=0' > $X/appknobs.d/epd.tmp 2>/dev/null \
-        && mv -f $X/appknobs.d/epd.tmp $X/appknobs.d/epd
-    cat $X/appknobs.d/* 2>/dev/null | grep -v '^[[:space:]]*$' > $X/appknobs.tmp; chmod 644 $X/appknobs.tmp 2>/dev/null; mv -f $X/appknobs.tmp $X/appknobs
+        'KFB_MAXDEFER|画面最长等待|0.6 秒=600,1.2 秒=1200,不限=0' 2>/dev/null | kfb_atomic_write "$X/appknobs.d/epd" 0644
+    cat $X/appknobs.d/* 2>/dev/null | grep -v '^[[:space:]]*$' | kfb_atomic_write "$X/appknobs" 0644
     # 要换显示密度的包（内置表里带 DENSITY 的规则，可以以 * 结尾）：桌面打开它们之前等宿主换好密度（/dev/kfb/density.apps）
-    awk '/^[ \t]*(#|$)/ { next } { sub(/[ \t]*#.*/, "") } $2 ~ /(^|;)DENSITY=/ { print $1 }' "$VD/boot/appprofiles.conf" > $X/density.apps.tmp 2>/dev/null
-    chmod 644 $X/density.apps.tmp 2>/dev/null; mv -f $X/density.apps.tmp $X/density.apps
+    awk '/^[ \t]*(#|$)/ { next } { sub(/[ \t]*#.*/, "") } $2 ~ /(^|;)DENSITY=/ { print $1 }' "$VD/boot/appprofiles.conf" 2>/dev/null | kfb_atomic_write "$X/density.apps" 0644
 }
 
 # 这个包现在该用的 spec（没有 = 空）：用户的精确匹配 > 内置精确匹配 > 内置前缀匹配（最长的前缀）
@@ -72,7 +69,12 @@ appprof_src() {
 }
 
 # 告诉桌面这次 fg 处理完了（密度已经换好）：桌面打开要换密度的应用时，先等到这一行再 startActivity（AppProf.launching）
-appprof_ack() { echo "$1" > $X/density.fg.tmp 2>/dev/null && chmod 644 $X/density.fg.tmp && mv -f $X/density.fg.tmp $X/density.fg; }
+appprof_ack() {
+    _df_tmp=$(mktemp "$W/dfg.XXXXXX") || return 0
+    printf '%s\n' "$1" > "$_df_tmp" &&
+        kfb_replace_file "$_df_tmp" "$X/density.fg" 0644 ||
+        rm -f "$_df_tmp"
+}
 
 appprof_fg() {
     ap_pkg=$1

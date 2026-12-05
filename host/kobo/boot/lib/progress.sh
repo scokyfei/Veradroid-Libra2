@@ -5,7 +5,7 @@
 # 用 FBInk 命令行画（-k 画矩形、-t 用 Kindle 自带的 TTF 写字、-s 局部刷新）；没有能用的 FBInk（或它的刷新被驱动拒绝，
 # Scribe 上 FBInk 不认识的机型）就退回 eips 一行行写字。墨水屏每刷一次都看得见：只在有变化时刷，
 # 方格只补新涂黑的那几格，文字至少 5 秒才刷一次（vp_progress 的节流），整屏闪刷只在画面第一次出现时一次。
-# 写给 VeraHome 看的状态文件（VP_STATUS，KEY=value，一行一个，先写 .tmp 再 mv）最多一秒一次。
+# 写给 VeraHome 看的状态文件（VP_STATUS，KEY=value，一行一个，先写 $W 再原子替换）最多一秒一次。
 # 本文件要在 set -eu 下也能用：变量都带默认值，失败的命令都不让它返回非 0。
 VP_FB=; VP_MODE=none; VP_W=0; VP_H=0; VP_REF=0; VP_ON=; VP_STATUS=${VP_STATUS:-}
 VP_TITLE="VeraDroid"; VP_CAPS="VERADROID"; VP_SUB=""; VP_FOOT=""; VP_STEPS=""; VP_CUR=""; VP_CUR_LABEL=""
@@ -213,12 +213,15 @@ vp_upgrade() {
     [ -n "$VP_ON" ] && vp_screen
     return 0
 }
-# KEY=value 文件（一行一个；值里的换行写成 \n 两个字符，VeraHome 读的时候换回来），先写 .tmp 再 mv
+# KEY=value 文件（一行一个；值里的换行写成 \n 两个字符，VeraHome 读的时候换回来），先写 $W 再原子替换
 vp_kvw() {
     kf=$1; shift
     [ -n "$kf" ] && [ -d "$(dirname "$kf")" ] || return 0
+    _vp_tmp=$(mktemp "$W/vp.XXXXXX") || return 0
     { for a in "$@"; do printf '%s\n' "$a" | awk 'NR > 1 { printf "\\n" } { printf "%s", $0 } END { print "" }'; done
-      echo "time=$(date +%s)"; } > "$kf.tmp" 2>/dev/null && chmod 644 "$kf.tmp" 2>/dev/null && mv -f "$kf.tmp" "$kf" 2>/dev/null   # 桌面（普通应用 uid）要能读：安装器的 umask 可能是 077
+      echo "time=$(date +%s)"; } > "$_vp_tmp" 2>/dev/null &&
+        kfb_replace_file "$_vp_tmp" "$kf" 0644 ||
+        rm -f "$_vp_tmp" 2>/dev/null   # 桌面（普通应用 uid）要能读：安装器的 umask 可能是 077
     return 0
 }
 vp_status() { # 写状态文件（KEY=value…）；VP_KV 里是这一步固定带上的键

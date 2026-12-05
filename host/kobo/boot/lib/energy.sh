@@ -74,7 +74,8 @@ bat_detail_tick() {
         case "${flags#0x}" in ''|*[!0-9a-fA-F]*) ;; *) wifi=$((flags & 1)) ;; esac
     fi
     bt_is_on && bt=1
-    { read -r pkg < "$X/fg"; } 2>/dev/null || pkg=-
+    { [ -f "$X/home/fg" ] && [ ! -L "$X/home/fg" ]; } &&
+        { read -r pkg < "$X/home/fg"; } 2>/dev/null || pkg=-
     case "$pkg" in ''|*[!A-Za-z0-9._]*) pkg=- ;; esac
     [ "${#pkg}" -le 100 ] || pkg=-
 
