@@ -31,11 +31,12 @@ mkdir -p "$STAGE/bin" "$STAGE/kmod" "$STAGE/seed" "$STAGE/fonts" "$STAGE/apps" "
 echo "[1/4] Staging host/kobo scripts and models ..."
 cp -a "$TOP/host/kobo/VERSION" "$STAGE/"
 cp -a "$TOP/host/kobo/boot" "$STAGE/"
+cp "$TOP/host/kobo/launch.sh" "$STAGE/launch.sh"
 cp "$TOP/tools/kobo/weread-speed-profile.sh" "$STAGE/boot/weread-speed-profile.sh"
 cp -a "$TOP/host/kobo/models" "$STAGE/"
 cp -a "$TOP/host/kobo/koplugin" "$STAGE/"
 cp -a "$TOP/host/kobo/nm" "$STAGE/"
-chmod 755 "$STAGE/boot/veradroid.sh" "$STAGE/boot/stop.sh" "$STAGE/boot/action.sh" "$STAGE/boot/ashell.sh" "$STAGE/boot/init-sysimg.sh" "$STAGE/boot/resize.sh" "$STAGE/boot/weread-speed-profile.sh" "$STAGE/boot/uninstall.sh"
+chmod 755 "$STAGE/boot/veradroid.sh" "$STAGE/boot/stop.sh" "$STAGE/boot/action.sh" "$STAGE/boot/ashell.sh" "$STAGE/boot/init-sysimg.sh" "$STAGE/boot/resize.sh" "$STAGE/boot/weread-speed-profile.sh" "$STAGE/boot/uninstall.sh" "$STAGE/launch.sh"
 
 echo "[2/4] Staging compiled Kobo ARMv7 binaries ..."
 for b in veradroid-epd veradroid-input pivot_init vdlmk vdloopdio vdmkswap vdnocap vdwifiscan vdsign e2fsck mke2fs; do
@@ -106,4 +107,4 @@ if [ "$INIT_IMG" = 1 ]; then
 fi
 
 echo "[deploy] Complete! Start on Kobo via KOReader -> Tools -> VeraDroid (Libra 2), or SSH:"
-echo "  sh $REMOTE_VD/boot/veradroid.sh home"
+echo "  sh $REMOTE_VD/launch.sh home"

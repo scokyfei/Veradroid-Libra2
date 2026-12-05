@@ -93,7 +93,10 @@ check_koreader() {
     plugin=$TOP/host/kobo/koplugin/$1.koplugin
     grep -Eq "^[[:space:]]*name[[:space:]]*=[[:space:]]*\"$1\"[[:space:]]*,?[[:space:]]*$" "$plugin/_meta.lua" &&
         grep -Fxq "local VD = \"/mnt/onboard/.adds/$2\"" "$plugin/main.lua" &&
-        grep -Fxq 'local BOOT = VD .. "/boot/veradroid.sh"' "$plugin/main.lua"
+        grep -Fxq 'local BOOT = VD .. "/boot/veradroid.sh"' "$plugin/main.lua" &&
+        grep -Fxq 'local LAUNCH = VD .. "/launch.sh"' "$plugin/main.lua" &&
+        grep -Fq 'local launch = fileExists(LAUNCH) and LAUNCH or BOOT' "$plugin/main.lua" &&
+        grep -Fq 'os.execute("setsid /bin/sh " .. launch .. " home </dev/null >/dev/null 2>&1 &")' "$plugin/main.lua"
 }
 check_koreader Veradroid-Libra2 Veradroid-Libra2 &&
     ok "KOReader release entry targets the installed instance" || fail "KOReader release entry missing or incorrect"
@@ -2035,6 +2038,8 @@ check_uninstall_menus() (
     N=$TOP/host/kobo/nm/Veradroid-Libra2
     P=$TOP/host/kobo/koplugin/Veradroid-Libra2.koplugin/main.lua
     if grep -q '检查更新\|localupdate.sh' "$N"; then exit 1; fi
+    grep -Fq "cmd_spawn:/bin/sh -c '[ -f /mnt/onboard/.adds/Veradroid-Libra2/launch.sh ] && exec sh /mnt/onboard/.adds/Veradroid-Libra2/launch.sh home || exec sh /mnt/onboard/.adds/Veradroid-Libra2/boot/veradroid.sh home'" "$N" || exit 1
+    grep -Fq 'menu_item:main:Veradroid-Libra2 停止:cmd_spawn:/bin/sh /mnt/onboard/.adds/Veradroid-Libra2/boot/stop.sh' "$N" || exit 1
     grep -Fq 'menu_item:main:Veradroid-Libra2 卸载:cmd_output:9000:/bin/sh /mnt/onboard/.adds/Veradroid-Libra2/boot/uninstall.sh --nm' "$N" || exit 1
     if grep -q '应用离线升级包\|localupdate.sh' "$P"; then exit 1; fi
     grep -Fq 'local ConfirmBox = require("ui/widget/confirmbox")' "$P" || exit 1
@@ -2056,6 +2061,7 @@ check_dev_uninstall_menus() (
     N=$TOP/host/kobo/nm/veradroid_libra2_dev
     P=$TOP/host/kobo/koplugin/veradroid_libra2_dev.koplugin/main.lua
     if grep -q '检查更新\|localupdate.sh' "$N"; then exit 1; fi
+    grep -Fq "cmd_spawn:/bin/sh -c '[ -f /mnt/onboard/.adds/veradroid-libra2-dev/launch.sh ] && exec sh /mnt/onboard/.adds/veradroid-libra2-dev/launch.sh home || exec sh /mnt/onboard/.adds/veradroid-libra2-dev/boot/veradroid.sh home'" "$N" || exit 1
     grep -Fq 'menu_item:main:VeraDroid Dev 卸载:cmd_output:9000:/bin/sh /mnt/onboard/.adds/veradroid-libra2-dev/boot/uninstall.sh --nm' "$N" || exit 1
     grep -Fq 'local ConfirmBox = require("ui/widget/confirmbox")' "$P" || exit 1
     grep -Fq 'local UNINSTALL = VD .. "/boot/uninstall.sh"' "$P" || exit 1
@@ -3907,6 +3913,1331 @@ if [ "$b_hl_bad" -eq 0 ]; then
     ok "Batch B settings(): unique ctl temp, O_CREAT|O_EXCL|O_NOFOLLOW 0600, own regular single-link merge only"
 else
     fail "Batch B settings(): fixed settings.tmp or missing O_EXCL|O_NOFOLLOW/lstat checks"
+fi
+
+# 16e. Batch C: upgrade/boot/uninstall reliability (R2, R3, R4, R5, R6, R7, M17).
+LAUNCH=$TOP/host/kobo/launch.sh
+IS=$TOP/host/kobo/boot/init-sysimg.sh
+INS=$TOP/host/kobo/install.sh
+VER=$TOP/host/kobo/boot/veradroid.sh
+UNIN=$TOP/host/kobo/boot/uninstall.sh
+NMREL=$TOP/host/kobo/nm/Veradroid-Libra2
+DEP=$TOP/tools/kobo/deploy-kobo.sh
+
+# -- R2 static: outer launcher, entry points, packaging and commit-marker order.
+if [ -x "$LAUNCH" ] &&
+    grep -qF 'if ! boot_complete "$VD/boot"; then' "$LAUNCH" &&
+    grep -qF 'if boot_complete "$_l_try"; then' "$LAUNCH" &&
+    grep -qF '"$STAGE/boot.old"' "$LAUNCH" &&
+    grep -qF '"$BAK/boot"' "$LAUNCH" &&
+    grep -qF 'rm -rf "$VD/boot" &&' "$LAUNCH" &&
+    grep -qF 'chmod 755 "$VD/boot/"*.sh' "$LAUNCH" &&
+    grep -qF 'sh "$VD/boot/lib/localupdate.sh" recover --quiet' "$LAUNCH" &&
+    grep -qF 'VD="$VD" sh "$BAK/boot/lib/localupdate.sh" recover --quiet' "$LAUNCH" &&
+    grep -qF 'refusing to boot a half-applied upgrade' "$LAUNCH" &&
+    grep -qF 'exit 1' "$LAUNCH" &&
+    grep -qF 'exec sh "$VD/boot/veradroid.sh" "$@"' "$LAUNCH"; then
+    ok "R2 launch.sh (0755): boot_complete() restore (stage then BAK), localupdate recover with BAK fallback, and INPROG-still-present refusal before exec"
+else
+    fail "R2 launch.sh missing/broken (boot_complete restore, BAK updater fallback or half-upgrade refusal)"
+fi
+if grep -Fq "cmd_spawn:/bin/sh -c '[ -f /mnt/onboard/.adds/Veradroid-Libra2/launch.sh ] && exec sh /mnt/onboard/.adds/Veradroid-Libra2/launch.sh home || exec sh /mnt/onboard/.adds/Veradroid-Libra2/boot/veradroid.sh home'" "$NMREL" &&
+    grep -Fq 'menu_item:main:Veradroid-Libra2 停止:cmd_spawn:/bin/sh /mnt/onboard/.adds/Veradroid-Libra2/boot/stop.sh' "$NMREL" &&
+    grep -Fq 'menu_item:main:Veradroid-Libra2 卸载:cmd_output:9000:/bin/sh /mnt/onboard/.adds/Veradroid-Libra2/boot/uninstall.sh --nm' "$NMREL"; then
+    ok "R2 NickelMenu: launch entry prefers \$VD/launch.sh and falls back to boot/veradroid.sh (v1.2.0 upgrade safe); stop and uninstall entries kept"
+else
+    fail "R2 NickelMenu launch entry lost its launch.sh -> boot/veradroid.sh fallback or dropped stop/uninstall"
+fi
+if grep -qF 'cp "$TOP/host/kobo/launch.sh" "$vd/launch.sh"' "$BR" &&
+    grep -qF '"$vd/launch.sh"' "$BR" &&
+    grep -qF 'cp "$TOP/host/kobo/launch.sh" "$STAGE/launch.sh"' "$DEP" &&
+    grep -qF '"$STAGE/launch.sh"' "$DEP"; then
+    ok "R2 build-release.sh + deploy-kobo.sh ship launch.sh 0755 outside boot/"
+else
+    fail "R2 build/deploy do not copy+chmod host/kobo/launch.sh"
+fi
+lu_rec=$(grep -n '^recover_interrupted || exit 1$' "$LU" | head -1 | cut -d: -f1)
+lu_rmstage=$(grep -n '^rm -rf "\$STAGE"$' "$LU" | head -1 | cut -d: -f1)
+lu_rmbak=$(grep -n '^rm -rf "\$BAK" && mkdir -p "\$BAK"' "$LU" | head -1 | cut -d: -f1)
+lu_syncbak=$(grep -n '^sync || fail "无法同步回滚备份"$' "$LU" | head -1 | cut -d: -f1)
+lu_inprog=$(grep -n '^: > "\$INPROG" || fail' "$LU" | head -1 | cut -d: -f1)
+lu_apply=$(grep -n '^for item in \$payload; do$' "$LU" | head -1 | cut -d: -f1)
+lu_inprog_done=$(grep -n '^rm -f "\$INPROG" && sync || rollback' "$LU" | head -1 | cut -d: -f1)
+lu_rec_fn=$(awk '/^recover_interrupted\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$LU")
+if [ -n "$lu_rec" ] && [ -n "$lu_rmstage" ] && [ -n "$lu_rmbak" ] &&
+    [ -n "$lu_syncbak" ] && [ -n "$lu_inprog" ] && [ -n "$lu_apply" ] && [ -n "$lu_inprog_done" ] &&
+    [ "$lu_rec" -lt "$lu_rmstage" ] && [ "$lu_rec" -lt "$lu_rmbak" ] &&
+    [ "$lu_syncbak" -lt "$lu_inprog" ] && [ "$lu_inprog" -lt "$lu_apply" ] &&
+    [ "$lu_inprog_done" -gt "$lu_apply" ] &&
+    grep -qF 'recovered interrupted upgrade from $BAK' "$LU" &&
+    grep -qF 'rm -f "$INPROG" && sync || fail' "$LU" &&
+    grep -qF "payload='boot bin models kmod koplugin nm seed rootfs.tar.gz install.sh launch.sh" "$LU" &&
+    grep -qF '[ -f "$VD/launch.sh" ] && chmod 755 "$VD/launch.sh"' "$LU" &&
+    grep -q '^boot_complete() {' "$LU" &&
+    grep -qF 'if ! boot_complete "$VD/boot"; then' "$LU" &&
+    grep -qF 'if boot_complete "$_ri_try"; then' "$LU" &&
+    grep -q '^restore_external_entries_from_bak() {' "$LU" &&
+    grep -qF 'restore_external_entries_from_bak || _ri_failed=' "$LU" &&
+    grep -qF 'restore_external_entries_from_bak || restore_failed=' "$LU" &&
+    ! printf '%s\n' "$lu_rec_fn" | grep -qF 'rm -rf "$BAK"'; then
+    ok "R2 localupdate.sh: INPROG written after backup sync/before payload and cleared after commit/rollback; recover runs before STAGE/BAK deletion and never wipes BAK"
+else
+    fail "R2 localupdate.sh commit-marker/recovery ordering or BAK preservation is wrong"
+fi
+if grep -qF '[ "$MODE" = install ] || [ "$MODE" = recover ]' "$LU" &&
+    grep -qF 'usage: localupdate.sh check | install' "$LU" &&
+    grep -qF 'sh "$VD/boot/lib/localupdate.sh" recover --quiet' "$LAUNCH"; then
+    ok "R2 localupdate.sh: 'recover [--quiet]' mode accepted alongside check/install"
+else
+    fail "R2 localupdate.sh recover mode or usage is missing"
+fi
+
+check_c_launch_recovery() (
+    set +eu
+    for where in stage bak; do
+        R=$T/c-launch-$where; VD=$R/vd
+        rm -rf "$R"; mkdir -p "$VD/logs" "$VD/boot" || exit 1
+        # Incomplete boot/: launcher only, no lib/ — boot_complete() must reject it.
+        printf '#!/bin/sh\nexit 0\n' > "$VD/boot/veradroid.sh" || exit 1
+        if [ "$where" = stage ]; then
+            cand=$VD/state/update.stage/boot.old
+        else
+            cand=$VD/state/upgrade.bak/boot
+        fi
+        mkdir -p "$cand/lib" || exit 1
+        printf '#!/bin/sh\nprintf "%%s\\n" "$*" > "%s/booted"\n' "$R" > "$cand/veradroid.sh" || exit 1
+        printf 'complete common\n' > "$cand/lib/common.sh" || exit 1
+        printf 'complete updater\n' > "$cand/lib/localupdate.sh" || exit 1
+        printf '%s\n' "$where" > "$cand/marker" || exit 1
+        chmod 755 "$cand/veradroid.sh" || exit 1
+        VD=$VD sh "$LAUNCH" home >/dev/null 2>&1 || exit 1
+        [ -x "$VD/boot/veradroid.sh" ] || exit 1
+        [ -f "$VD/boot/lib/common.sh" ] && [ -f "$VD/boot/lib/localupdate.sh" ] || exit 1
+        [ "$(cat "$VD/boot/marker")" = "$where" ] || exit 1
+        [ "$(cat "$R/booted")" = home ] || exit 1
+    done
+    exit 0
+)
+if check_c_launch_recovery; then
+    ok "R2 launch.sh fixture: missing boot/ restored from stage/boot.old first, then upgrade.bak/boot, and boots veradroid.sh home"
+else
+    fail "R2 launch.sh fixture: boot/ recovery order or exec handoff failed"
+fi
+
+check_c_launch_recover_order() (
+    set +eu
+    R=$T/c-launch-recover; VD=$R/vd
+    rm -rf "$R"; mkdir -p "$VD/boot/lib" "$VD/state" "$VD/logs" || exit 1
+    : > "$VD/state/upgrade.in_progress" || exit 1
+    : > "$VD/boot/lib/common.sh" || exit 1
+    printf '#!/bin/sh\necho "localupdate $*" >> "%s/order"\nrm -f "%s/state/upgrade.in_progress"\n' "$R" "$VD" > "$VD/boot/lib/localupdate.sh" || exit 1
+    printf '#!/bin/sh\necho veradroid >> "%s/order"\n' "$R" > "$VD/boot/veradroid.sh" || exit 1
+    VD=$VD sh "$LAUNCH" home >/dev/null 2>&1 || exit 1
+    [ "$(sed -n '1p' "$R/order")" = "localupdate recover --quiet" ] || exit 1
+    [ "$(sed -n '2p' "$R/order")" = "veradroid" ] || exit 1
+    exit 0
+)
+if check_c_launch_recover_order; then
+    ok "R2 launch.sh fixture: localupdate.sh recover --quiet runs before veradroid.sh when upgrade.in_progress exists"
+else
+    fail "R2 launch.sh fixture: recover does not run before Android boot"
+fi
+
+check_c_launch_full_recovery() (
+    set +eu
+    R=$T/c-launch-full; VD=$R/vd
+    rm -rf "$R"
+    mkdir -p "$VD/state/update.stage/boot.old/lib" "$VD/state/upgrade.bak/boot/lib" "$VD/logs" "$R/w" || exit 1
+    # boot.old: the payload boot moved aside mid-swap (new veradroid + new updater).
+    printf '#!/bin/sh\necho new-boot >> "%s/order"\n' "$R" > "$VD/state/update.stage/boot.old/veradroid.sh" || exit 1
+    cp "$TOP/host/kobo/boot/lib/common.sh" "$VD/state/update.stage/boot.old/lib/common.sh" || exit 1
+    sed "s#^W=/tmp/veradroid#W=$R/w#" "$LU" > "$VD/state/update.stage/boot.old/lib/localupdate.sh" || exit 1
+    chmod 755 "$VD/state/update.stage/boot.old/veradroid.sh" || exit 1
+    # Half-updated $VD + intact $BAK + INPROG.
+    printf '2.0.0-kobo-libra2\n' > "$VD/VERSION" || exit 1
+    printf 'new manifest\n' > "$VD/manifest.json" || exit 1
+    printf 'new launch\n' > "$VD/launch.sh" || exit 1
+    : > "$VD/state/upgrade.in_progress" || exit 1
+    printf '1.0.0-kobo-libra2\n' > "$VD/state/upgrade.bak/VERSION" || exit 1
+    printf 'old manifest\n' > "$VD/state/upgrade.bak/manifest.json" || exit 1
+    printf 'old install\n' > "$VD/state/upgrade.bak/install.sh" || exit 1
+    printf '#!/bin/sh\necho old-boot >> "%s/order"\n' "$R" > "$VD/state/upgrade.bak/boot/veradroid.sh" || exit 1
+    printf 'old common\n' > "$VD/state/upgrade.bak/boot/lib/common.sh" || exit 1
+    printf 'old updater\n' > "$VD/state/upgrade.bak/boot/lib/localupdate.sh" || exit 1
+    chmod 755 "$VD/state/upgrade.bak/boot/veradroid.sh" || exit 1
+    VD=$VD sh "$LAUNCH" home >/dev/null 2>&1 || exit 1
+    [ "$(cat "$R/order")" = "old-boot" ] || exit 1
+    [ "$(cat "$VD/VERSION")" = "1.0.0-kobo-libra2" ] || exit 1
+    [ -f "$VD/state/upgrade.bak/VERSION" ] || exit 1
+    [ ! -e "$VD/state/upgrade.in_progress" ] || exit 1
+    [ ! -e "$VD/state/update.stage" ] || exit 1
+    [ ! -e "$VD/launch.sh" ] || exit 1
+    exit 0
+)
+if check_c_launch_full_recovery; then
+    ok "R2 integration fixture: missing boot/ + INPROG + intact BAK -> launch restores stage boot, recover rolls \$VD back, then the OLD veradroid boots"
+else
+    fail "R2 integration fixture: full launch->recover->old-rootfs handoff failed"
+fi
+
+check_c_launch_bak_updater() (
+    set +eu
+    R=$T/c-launch-bak-updater; VD=$R/vd
+    rm -rf "$R"
+    mkdir -p "$VD/boot" "$VD/state/upgrade.bak/boot/lib" "$VD/logs" "$R/w" || exit 1
+    printf '#!/bin/sh\necho booted > "%s/veradroid-ran"\n' "$R" > "$VD/boot/veradroid.sh" || exit 1
+    : > "$VD/state/upgrade.in_progress" || exit 1
+    printf '#!/bin/sh\necho old\n' > "$VD/state/upgrade.bak/boot/veradroid.sh" || exit 1
+    cat > "$VD/state/upgrade.bak/boot/lib/localupdate.sh" <<EOF
+#!/bin/sh
+echo bak-updater > "$R/bak-updater-ran"
+rm -f "\$VD/state/upgrade.in_progress"
+exit 0
+EOF
+    chmod 755 "$VD/state/upgrade.bak/boot/lib/localupdate.sh" || exit 1
+    VD=$VD sh "$LAUNCH" home >/dev/null 2>&1 || exit 1
+    [ -f "$R/bak-updater-ran" ] || exit 1
+    [ -f "$R/veradroid-ran" ] || exit 1
+    [ ! -e "$VD/state/upgrade.in_progress" ] || exit 1
+    exit 0
+)
+if check_c_launch_bak_updater; then
+    ok "R2 launch.sh fixture: an incomplete boot/ runs recover from \$BAK/boot/lib/localupdate.sh when \$VD/boot has no updater"
+else
+    fail "R2 launch.sh fixture: BAK updater fallback was not invoked or handoff failed"
+fi
+
+check_c_launch_half_refuse() (
+    set +eu
+    R=$T/c-launch-half; VD=$R/vd
+    rm -rf "$R"; mkdir -p "$VD/boot/lib" "$VD/state" "$VD/bin" "$VD/logs" || exit 1
+    printf '#!/bin/sh\necho booted > "%s/veradroid-ran"\n' "$R" > "$VD/boot/veradroid.sh" || exit 1
+    : > "$VD/boot/lib/common.sh" || exit 1
+    printf '#!/bin/sh\nexit 1\n' > "$VD/boot/lib/localupdate.sh" || exit 1
+    : > "$VD/state/upgrade.in_progress" || exit 1
+    printf '#!/bin/sh\necho fbink > "%s/fbink-ran"\n' "$R" > "$VD/bin/fbink" || exit 1
+    chmod 755 "$VD/bin/fbink" || exit 1
+    VD=$VD sh "$LAUNCH" home >/dev/null 2>&1
+    [ $? -eq 1 ] || exit 1
+    [ ! -e "$R/veradroid-ran" ] || exit 1
+    [ -f "$R/fbink-ran" ] || exit 1
+    [ -f "$VD/state/upgrade.in_progress" ] || exit 1
+    exit 0
+)
+if check_c_launch_half_refuse; then
+    ok "R2 launch.sh fixture: INPROG still present after failed recovery -> fbink warning + exit 1, veradroid.sh is never exec'd"
+else
+    fail "R2 launch.sh fixture: half-applied payload was booted or no warning/exit 1"
+fi
+
+check_c_localupdate_recover() (
+    set +eu
+    R=$T/c-localupdate-recover; VD=$R/vd
+    rm -rf "$R"; mkdir -p "$VD/boot/lib" "$VD/state" "$VD/logs" "$R/w" "$R/nm" \
+        "$R/ko/plugins/Veradroid-Libra2.koplugin" || exit 1
+    cp "$TOP/host/kobo/boot/lib/common.sh" "$VD/boot/lib/common.sh" || exit 1
+    sed -e "s#^W=/tmp/veradroid#W=$R/w#" -e "s#^NM_DIR=.*#NM_DIR=$R/nm#" \
+        -e "s#^KO_PLUGINS=.*#KO_PLUGINS=$R/ko/plugins#" "$LU" > "$R/localupdate.sh" || exit 1
+    chmod 755 "$R/localupdate.sh" || exit 1
+    # Half-applied new payload.
+    printf '2.0.0-kobo-libra2\n' > "$VD/VERSION" || exit 1
+    printf 'new boot\n' > "$VD/boot/veradroid.sh" || exit 1
+    printf 'new manifest\n' > "$VD/manifest.json" || exit 1
+    printf 'new install\n' > "$VD/install.sh" || exit 1
+    printf 'new launch\n' > "$VD/launch.sh" || exit 1
+    printf 'new nm entry\n' > "$R/nm/Veradroid-Libra2" || exit 1
+    printf 'new ko entry\n' > "$R/ko/plugins/Veradroid-Libra2.koplugin/main.lua" || exit 1
+    : > "$VD/state/upgrade.in_progress" || exit 1
+    # Intact old backup (payload items + external entry sources).
+    mkdir -p "$VD/state/upgrade.bak/boot/lib" "$VD/state/upgrade.bak/bin" \
+        "$VD/state/upgrade.bak/nm" "$VD/state/upgrade.bak/koplugin/Veradroid-Libra2.koplugin" || exit 1
+    printf '1.0.0-kobo-libra2\n' > "$VD/state/upgrade.bak/VERSION" || exit 1
+    printf 'old boot\n' > "$VD/state/upgrade.bak/boot/veradroid.sh" || exit 1
+    printf 'old common\n' > "$VD/state/upgrade.bak/boot/lib/common.sh" || exit 1
+    printf 'old lib\n' > "$VD/state/upgrade.bak/boot/lib/localupdate.sh" || exit 1
+    printf 'old manifest\n' > "$VD/state/upgrade.bak/manifest.json" || exit 1
+    printf 'old install\n' > "$VD/state/upgrade.bak/install.sh" || exit 1
+    printf 'old launch\n' > "$VD/state/upgrade.bak/launch.sh" || exit 1
+    chmod 644 "$VD/state/upgrade.bak/launch.sh" || exit 1
+    printf 'old nm entry\n' > "$VD/state/upgrade.bak/nm/Veradroid-Libra2" || exit 1
+    printf 'old ko entry\n' > "$VD/state/upgrade.bak/koplugin/Veradroid-Libra2.koplugin/main.lua" || exit 1
+    VD=$VD sh "$R/localupdate.sh" recover --quiet >/dev/null 2>&1 || exit 1
+    [ "$(cat "$VD/VERSION")" = "1.0.0-kobo-libra2" ] || exit 1
+    [ "$(cat "$VD/boot/veradroid.sh")" = "old boot" ] || exit 1
+    [ "$(cat "$VD/manifest.json")" = "old manifest" ] || exit 1
+    [ "$(cat "$VD/install.sh")" = "old install" ] || exit 1
+    [ "$(cat "$R/nm/Veradroid-Libra2")" = "old nm entry" ] || exit 1
+    [ "$(cat "$R/ko/plugins/Veradroid-Libra2.koplugin/main.lua")" = "old ko entry" ] || exit 1
+    [ ! -e "$R/ko/plugins/Veradroid-Libra2.koplugin.old" ] || exit 1
+    [ ! -e "$R/ko/plugins/Veradroid-Libra2.koplugin.new" ] || exit 1
+    [ "$(cat "$VD/launch.sh")" = "old launch" ] && [ -x "$VD/launch.sh" ] || exit 1
+    [ ! -e "$VD/launch.sh.tmp" ] || exit 1
+    [ ! -e "$VD/state/upgrade.in_progress" ] || exit 1
+    [ -f "$VD/state/upgrade.bak/VERSION" ] || exit 1
+    [ -f "$VD/state/upgrade.bak/boot/veradroid.sh" ] || exit 1
+    [ ! -e "$VD/state/update.stage" ] || exit 1
+    grep -q 'recovered interrupted upgrade from' "$VD/logs/localupdate.log" || exit 1
+    exit 0
+)
+if check_c_localupdate_recover; then
+    ok "R2 localupdate.sh recover fixture: restores VERSION+payload+external NM/KOReader entries from \$BAK, keeps \$BAK intact, clears INPROG and only then removes the stage"
+else
+    fail "R2 localupdate.sh recover fixture: half-applied upgrade was not rolled back safely, external entries were stale, or \$BAK was lost"
+fi
+
+check_c_install_autorecover() (
+    set +eu
+    R=$T/c-install-recover; VD=$R/vd
+    rm -rf "$R"; mkdir -p "$VD/boot/lib" "$VD/state" "$VD/logs" "$R/w" || exit 1
+    cp "$TOP/host/kobo/boot/lib/common.sh" "$VD/boot/lib/common.sh" || exit 1
+    sed -e "s#^W=/tmp/veradroid#W=$R/w#" -e "s#^NM_DIR=.*#NM_DIR=$R/nm#" \
+        -e "s#^KO_PLUGINS=.*#KO_PLUGINS=$R/ko/plugins#" "$LU" > "$R/localupdate.sh" || exit 1
+    chmod 755 "$R/localupdate.sh" || exit 1
+    printf '2.0.0-kobo-libra2\n' > "$VD/VERSION" || exit 1
+    printf 'new boot\n' > "$VD/boot/veradroid.sh" || exit 1
+    printf 'new manifest\n' > "$VD/manifest.json" || exit 1
+    : > "$VD/state/upgrade.in_progress" || exit 1
+    mkdir -p "$VD/state/upgrade.bak/boot" || exit 1
+    printf '1.0.0-kobo-libra2\n' > "$VD/state/upgrade.bak/VERSION" || exit 1
+    printf 'old boot\n' > "$VD/state/upgrade.bak/boot/veradroid.sh" || exit 1
+    printf 'old manifest\n' > "$VD/state/upgrade.bak/manifest.json" || exit 1
+    VD=$VD sh "$R/localupdate.sh" install --quiet >/dev/null 2>&1
+    [ $? -eq 3 ] || exit 1
+    [ "$(cat "$VD/VERSION")" = "1.0.0-kobo-libra2" ] || exit 1
+    [ "$(cat "$VD/boot/veradroid.sh")" = "old boot" ] || exit 1
+    [ "$(cat "$VD/manifest.json")" = "old manifest" ] || exit 1
+    [ ! -e "$VD/state/upgrade.in_progress" ] || exit 1
+    [ -f "$VD/state/upgrade.bak/VERSION" ] || exit 1
+    grep -q 'recovered interrupted upgrade from' "$VD/logs/localupdate.log" || exit 1
+    exit 0
+)
+if check_c_install_autorecover; then
+    ok "R2 localupdate.sh install fixture: a half-applied upgrade is rolled back (BAK kept) before the no-package early exit"
+else
+    fail "R2 localupdate.sh install fixture: automatic recovery before package selection did not restore \$VD or lost \$BAK"
+fi
+
+check_c_recover_missing_boot() (
+    set +eu
+    for mode in missing incomplete; do
+        R=$T/c-recover-boot-$mode; VD=$R/vd
+        rm -rf "$R"; mkdir -p "$VD/state/update.stage/boot.old/lib" "$VD/logs" "$R/w" || exit 1
+        if [ "$mode" = incomplete ]; then
+            # A launcher-only boot/ must also be rejected by boot_complete().
+            mkdir -p "$VD/boot" || exit 1
+            printf '#!/bin/sh\nexit 0\n' > "$VD/boot/veradroid.sh" || exit 1
+        fi
+        printf '#!/bin/sh\nexit 0\n' > "$VD/state/update.stage/boot.old/veradroid.sh" || exit 1
+        printf 'old common\n' > "$VD/state/update.stage/boot.old/lib/common.sh" || exit 1
+        printf 'old lib\n' > "$VD/state/update.stage/boot.old/lib/localupdate.sh" || exit 1
+        chmod 755 "$VD/state/update.stage/boot.old/veradroid.sh" || exit 1
+        sed -e "s#^W=/tmp/veradroid#W=$R/w#" -e "s#^NM_DIR=.*#NM_DIR=$R/nm#" \
+            -e "s#^KO_PLUGINS=.*#KO_PLUGINS=$R/ko/plugins#" "$LU" > "$R/localupdate.sh" || exit 1
+        chmod 755 "$R/localupdate.sh" || exit 1
+        VD=$VD sh "$R/localupdate.sh" recover --quiet >/dev/null 2>&1 || exit 1
+        [ -f "$VD/boot/veradroid.sh" ] || exit 1
+        [ -f "$VD/boot/lib/common.sh" ] && [ -f "$VD/boot/lib/localupdate.sh" ] || exit 1
+        [ ! -e "$VD/state/update.stage" ] || exit 1
+    done
+    exit 0
+)
+if check_c_recover_missing_boot; then
+    ok "R2 localupdate.sh recover fixture: missing OR launcher-only boot/ is restored from a complete stage/boot.old before the stage is removed"
+else
+    fail "R2 localupdate.sh recover fixture: incomplete boot/ could not be restored before STAGE was removed"
+fi
+
+check_c_recover_failure() (
+    set +eu
+    R=$T/c-recover-fail; VD=$R/vd; STAGE=$R/stage; BAK=$R/bak; INPROG=$VD/state/upgrade.in_progress
+    rm -rf "$R"; mkdir -p "$VD/boot/lib" "$VD/state" "$BAK/boot" "$STAGE" "$R/w" || exit 1
+    printf '1.0.0\n' > "$BAK/VERSION" || exit 1
+    printf 'old\n' > "$BAK/boot/veradroid.sh" || exit 1
+    printf 'new\n' > "$VD/boot/veradroid.sh" || exit 1
+    : > "$INPROG" || exit 1
+    payload='boot install.sh launch.sh'; PRESERVE_STAGE=0
+    NM_DIR=$R/nm; KO_PLUGINS=$R/ko/plugins
+    lg() { echo "$*" >> "$R/log"; }
+    vfat_copy_dir() { mkdir -p "$2" && cp -rf "$1/." "$2/"; }
+    vfat_copy_item() { if [ -d "$1" ]; then vfat_copy_dir "$1" "$2"; else [ ! -d "$2" ] && cp -f "$1" "$2"; fi; }
+    eval "$(awk '/^boot_complete\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$LU")"
+    eval "$(awk '/^restore_external_entries_from_bak\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$LU")"
+    eval "$(awk '/^recover_interrupted\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$LU")"
+    vfat_copy_item() { return 1; }
+    recover_interrupted && exit 1
+    [ -f "$INPROG" ] || exit 1
+    [ -f "$BAK/VERSION" ] && [ -f "$BAK/boot/veradroid.sh" ] || exit 1
+    [ "$PRESERVE_STAGE" = 1 ] || exit 1
+    exit 0
+)
+if check_c_recover_failure; then
+    ok "R2 recover failure fixture: a failed item restore leaves \$BAK + INPROG intact, sets PRESERVE_STAGE and fails loudly"
+else
+    fail "R2 recover failure fixture: failed restore wiped/cleared the only backup or returned success"
+fi
+
+check_c_recover_no_version() (
+    set +eu
+    R=$T/c-recover-nover; VD=$R/vd
+    rm -rf "$R"; mkdir -p "$VD/boot/lib" "$VD/state" "$VD/logs" "$R/w" || exit 1
+    cp "$TOP/host/kobo/boot/lib/common.sh" "$VD/boot/lib/common.sh" || exit 1
+    sed -e "s#^W=/tmp/veradroid#W=$R/w#" -e "s#^NM_DIR=.*#NM_DIR=$R/nm#" \
+        -e "s#^KO_PLUGINS=.*#KO_PLUGINS=$R/ko/plugins#" "$LU" > "$R/localupdate.sh" || exit 1
+    chmod 755 "$R/localupdate.sh" || exit 1
+    printf '2.0.0-kobo-libra2\n' > "$VD/VERSION" || exit 1
+    printf 'new boot\n' > "$VD/boot/veradroid.sh" || exit 1
+    printf 'new manifest\n' > "$VD/manifest.json" || exit 1
+    : > "$VD/state/upgrade.in_progress" || exit 1
+    mkdir -p "$VD/state/upgrade.bak/boot/lib" || exit 1
+    printf 'old boot\n' > "$VD/state/upgrade.bak/boot/veradroid.sh" || exit 1
+    printf 'old common\n' > "$VD/state/upgrade.bak/boot/lib/common.sh" || exit 1
+    printf 'old updater\n' > "$VD/state/upgrade.bak/boot/lib/localupdate.sh" || exit 1
+    VD=$VD sh "$R/localupdate.sh" recover --quiet >/dev/null 2>&1 || exit 1
+    [ ! -e "$VD/VERSION" ] || exit 1
+    [ "$(cat "$VD/boot/veradroid.sh")" = "old boot" ] || exit 1
+    [ ! -e "$VD/state/upgrade.in_progress" ] || exit 1
+    [ -f "$VD/state/upgrade.bak/boot/veradroid.sh" ] || exit 1
+    exit 0
+)
+if check_c_recover_no_version; then
+    ok "R2 localupdate.sh recover fixture: BAK/boot/veradroid.sh (no BAK/VERSION) is usable; VERSION is removed like rollback()"
+else
+    fail "R2 localupdate.sh recover fixture: missing BAK/VERSION was rejected or left a stale \$VD/VERSION"
+fi
+
+check_c_recover_running_refuse() (
+    set +eu
+    R=$T/c-recover-running; VD=$R/vd
+    rm -rf "$R"; mkdir -p "$VD/boot/lib" "$VD/state" "$VD/logs" "$R/w" || exit 1
+    cp "$TOP/host/kobo/boot/lib/common.sh" "$VD/boot/lib/common.sh" || exit 1
+    sed -e "s#^W=/tmp/veradroid#W=$R/w#" -e "s#^NM_DIR=.*#NM_DIR=$R/nm#" \
+        -e "s#^KO_PLUGINS=.*#KO_PLUGINS=$R/ko/plugins#" "$LU" > "$R/localupdate.sh" || exit 1
+    chmod 755 "$R/localupdate.sh" || exit 1
+    printf '2.0.0-kobo-libra2\n' > "$VD/VERSION" || exit 1
+    printf 'new boot\n' > "$VD/boot/veradroid.sh" || exit 1
+    : > "$VD/state/upgrade.in_progress" || exit 1
+    mkdir -p "$VD/state/upgrade.bak/boot" || exit 1
+    printf '1.0.0-kobo-libra2\n' > "$VD/state/upgrade.bak/VERSION" || exit 1
+    printf 'old boot\n' > "$VD/state/upgrade.bak/boot/veradroid.sh" || exit 1
+    sleep 300 & live=$!
+    trap 'kill "$live" 2>/dev/null || true' EXIT
+    echo "$live" > "$R/w/pid" || exit 1
+    VD=$VD sh "$R/localupdate.sh" recover --quiet >/dev/null 2>&1
+    [ $? -eq 1 ] || exit 1
+    [ "$(cat "$VD/VERSION")" = "2.0.0-kobo-libra2" ] && [ -f "$VD/state/upgrade.in_progress" ] || exit 1
+    VD=$VD sh "$R/localupdate.sh" install --quiet >/dev/null 2>&1
+    [ $? -eq 1 ] || exit 1
+    [ "$(cat "$VD/VERSION")" = "2.0.0-kobo-libra2" ] && [ -f "$VD/state/upgrade.in_progress" ] || exit 1
+    exit 0
+)
+if check_c_recover_running_refuse; then
+    ok "R2 localupdate.sh fixture: recover AND install both refuse to touch \$VD while the Android pid is alive"
+else
+    fail "R2 localupdate.sh fixture: recovery ran underneath a live Android pid or install did not refuse first"
+fi
+
+# -- R3 static: early-exit cleanup trap + explicit failure-path unmounts.
+c_ho0=$(grep -n '^BOOT_HANDED_OFF=0$' "$VER" | head -1 | cut -d: -f1)
+c_ho1=$(grep -n '^BOOT_HANDED_OFF=1$' "$VER" | head -1 | cut -d: -f1)
+c_ds=$(grep -n '^display_start ||' "$VER" | head -1 | cut -d: -f1)
+c_kmod_line=$(grep -F 'kmod_load     || {' "$VER" | head -1)
+c_root_line=$(grep -F 'no Android rootfs at' "$VER" | head -1)
+c_fw_line=$(grep -F 'framework_stop || { t "cannot pause kobo ui";' "$VER" | head -1)
+c_cleanup_fn=$(awk '/^veradroid_early_cleanup\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$VER")
+c_r3=1
+[ -n "$c_ho0" ] && [ -n "$c_ho1" ] && [ -n "$c_ds" ] || c_r3=0
+[ -n "$c_ho0" ] && [ "$c_ho0" -lt "$c_ho1" ] 2>/dev/null || c_r3=0
+[ -n "$c_ho1" ] && [ "$c_ho1" -lt "$c_ds" ] 2>/dev/null || c_r3=0
+grep -qF "trap 'veradroid_early_cleanup' 0" "$VER" || c_r3=0
+printf '%s\n' "$c_cleanup_fn" | grep -qF 'storage_umount 2>/dev/null || true' || c_r3=0
+printf '%s\n' "$c_cleanup_fn" | grep -qF 'if [ "$BOOT_HANDED_OFF" = 0 ]; then' || c_r3=0
+printf '%s\n' "$c_cleanup_fn" | grep -qF 'rm -f "$W/instance"' || c_r3=0
+case "$c_kmod_line" in *storage_umount*) ;; *) c_r3=0 ;; esac
+case "$c_root_line" in *storage_umount*) ;; *) c_r3=0 ;; esac
+case "$c_fw_line" in *storage_umount*) ;; *) c_r3=0 ;; esac
+grep -qF '> "$W/instance"' "$VER" || c_r3=0
+if [ "$c_r3" = 1 ]; then
+    ok "R3 veradroid.sh: BOOT_HANDED_OFF flips just before display_start; EXIT trap unmounts \$SYS/clears own \$W/instance while pre-handoff, plus explicit unmounts on kmod/rootfs/framework_stop failures"
+else
+    fail "R3 veradroid.sh: early-exit storage_umount trap, instance marker or explicit failure-path unmounts missing/misordered"
+fi
+c_inst_line=$(grep -n '^printf .* > "\$W/instance"' "$VER" | head -1 | cut -d: -f1)
+c_inst_count=$(grep -cF '> "$W/instance"' "$VER")
+c_vd_line=$(grep -nF 'echo "$VD" > "$W/vd"' "$VER" | head -1 | cut -d: -f1)
+c_stop_inst=$(awk '/^stop_clear_instance\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$TOP/host/kobo/boot/stop.sh")
+if [ -n "$c_inst_line" ] && [ -n "$c_vd_line" ] && [ "$c_inst_count" = 1 ] &&
+    [ "$c_inst_line" -eq "$((c_vd_line - 1))" ] &&
+    printf '%s\n' "$c_stop_inst" | grep -qF '[ -z "$STALE" ]' &&
+    printf '%s\n' "$c_stop_inst" | grep -qF 'rm -f "$W/instance"' &&
+    grep -qx 'stop_clear_instance' "$TOP/host/kobo/boot/stop.sh"; then
+    ok "R6 veradroid.sh writes \$W/instance exactly once, next to \$W/vd (after stop.sh --stale); stop.sh clears it only for its own non-stale instance"
+else
+    fail "R6 \$W/instance marker is written too early/duplicated or stop.sh can clear another/live instance"
+fi
+
+# -- R4/M17 static: corrupt-image guard, trap cleanup, free-space exit 22,
+#    e2fsck-before-rw-mount, failed-tarball rename and old-rootfs continuation.
+c_m17_block=$(awk '/if ! storage_mount 2>\/dev\/null; then/{f=1} f{print} f&&/^        fi$/{exit}' "$VER")
+c_up_branch=$(awk '/if \[ "\$init_mode" = upgrade \]; then/{f=1} f{print} f&&/^            else$/{exit}' "$VER")
+c_fresh_branch=$(awk '/if \[ "\$init_mode" = upgrade \]; then/{u=1} u&&/^            else$/{f=1} f{print} f&&/^            fi$/{exit}' "$VER")
+c_up_unmount=0
+if awk '/need_init=1/{n=NR} /^[[:space:]]*storage_umount 2>\/dev\/null \|\| true$/{if (n && NR==n+2) found=1} END{exit !found}' "$VER"; then
+    c_up_unmount=1
+fi
+c_r4=1
+printf '%s\n' "$c_m17_block" | grep -qF 'storage_mount failed while checking rootfs.tar.gz; refusing unverified rootfs upgrade' || c_r4=0
+printf '%s\n' "$c_m17_block" | grep -qF 'splash' || c_r4=0
+printf '%s\n' "$c_m17_block" | grep -qF 'sleep 5' || c_r4=0
+printf '%s\n' "$c_m17_block" | grep -qF 'exit 1' || c_r4=0
+if grep -qF 'storage_mount 2>/dev/null || true' "$VER"; then c_r4=0; fi
+[ "$c_up_unmount" = 1 ] || c_r4=0
+c_rc23=$(awk '/if \[ "\$init_rc" = 23 \]; then/{f=1} f{print} f&&/^                fi$/{exit}' "$VER")
+c_rc23_line=$(grep -n 'if \[ "\$init_rc" = 23 \]; then' "$VER" | head -1 | cut -d: -f1)
+c_rename_line=$(grep -n 'rootfs.tar.gz.failed' "$VER" | head -1 | cut -d: -f1)
+printf '%s\n' "$c_rc23" | grep -qF 'VeraDroid：rootfs 升级中断，请重启重试（代码 23）' || c_r4=0
+printf '%s\n' "$c_rc23" | grep -qF 'sleep 6' || c_r4=0
+printf '%s\n' "$c_rc23" | grep -qF 'framework_start' || c_r4=0
+printf '%s\n' "$c_rc23" | grep -qF 'exit 1' || c_r4=0
+[ -n "$c_rc23_line" ] && [ -n "$c_rename_line" ] && [ "$c_rc23_line" -lt "$c_rename_line" ] 2>/dev/null || c_r4=0
+printf '%s\n' "$c_up_branch" | grep -qF 'mv -f "$VD/rootfs.tar.gz" "$VD/rootfs.tar.gz.failed" 2>/dev/null || true' || c_r4=0
+printf '%s\n' "$c_up_branch" | grep -qF '镜像剩余空间不足，已保留原系统继续启动' || c_r4=0
+printf '%s\n' "$c_up_branch" | grep -qF 'rootfs 升级失败（代码 $init_rc），已保留原系统继续启动' || c_r4=0
+printf '%s\n' "$c_up_branch" | grep -qF 'sleep 4' || c_r4=0
+printf '%s\n' "$c_fresh_branch" | grep -qF 'framework_start' || c_r4=0
+printf '%s\n' "$c_fresh_branch" | grep -qF 'exit 1' || c_r4=0
+# init-sysimg.sh: trap order, free-space check, FRESH_IMG=0 e2fsck and post-swap 23.
+i_trap=$(grep -n '^trap .rc=\$?; rm -rf "\$MP/rootfs.new"' "$IS" | head -1 | cut -d: -f1)
+i_free=$(grep -n 'df -kP "\$MP"' "$IS" | head -1 | cut -d: -f1)
+i_min=$(grep -n 'ROOTFS_MIN_FREE_MB:-220' "$IS" | head -1 | cut -d: -f1)
+i_e22=$(grep -n '^                exit 22$' "$IS" | head -1 | cut -d: -f1)
+i_tar=$(grep -n '^tar -xzf "\$ROOTFS_TAR"' "$IS" | head -1 | cut -d: -f1)
+i_fsck=$(grep -n '"\$VD/bin/e2fsck" -p "\$IMG"' "$IS" | head -1 | cut -d: -f1)
+i_mount=$(grep -n '^mount -t ext4 -o loop,rw,noatime' "$IS" | head -1 | cut -d: -f1)
+i_swapped=$(grep -n '^ROOTFS_SWAPPED=0$' "$IS" | head -1 | cut -d: -f1)
+[ -n "$i_trap" ] && [ -n "$i_swapped" ] && [ "$i_swapped" -lt "$i_trap" ] 2>/dev/null || c_r4=0
+grep -qF 'rm -rf "$MP/rootfs.new" 2>/dev/null || true; sync; umount' "$IS" || c_r4=0
+grep -qF 'if [ "$rc" -ne 0 ] && [ "$ROOTFS_SWAPPED" = 1 ]; then exit 23; fi' "$IS" || c_r4=0
+grep -qF 'ROOTFS_SWAPPED=1' "$IS" || c_r4=0
+grep -qF 'if [ "$FRESH_IMG" = 0 ] && [ -x "$VD/bin/e2fsck" ]; then' "$IS" || c_r4=0
+grep -qF 'int($4 / 1024)' "$IS" || c_r4=0
+[ -n "$i_free" ] && [ -n "$i_min" ] && [ -n "$i_e22" ] && [ -n "$i_tar" ] || c_r4=0
+[ -n "$i_free" ] && [ "$i_free" -lt "$i_tar" ] 2>/dev/null || c_r4=0
+[ -n "$i_e22" ] && [ "$i_e22" -lt "$i_tar" ] 2>/dev/null || c_r4=0
+[ -n "$i_fsck" ] && [ -n "$i_mount" ] && [ "$i_fsck" -lt "$i_mount" ] 2>/dev/null || c_r4=0
+grep -qF 'if [ "$fsck_rc" -ge 4 ]' "$IS" || c_r4=0
+if [ "$c_r4" = 1 ]; then
+    ok "R4/M17: storage_mount failure refuses upgrade; rc=23 keeps the tarball + exits 1 while pre-swap failures rename .failed and boot the old rootfs; init-sysimg e2fsck runs whenever FRESH_IMG=0, uses df -kP, cleans rootfs.new and exits 23 after a swap"
+else
+    fail "R4/M17: corrupt-image guard, rc=23 pre/post-swap split, rootfs.new trap, free-space exit 22, df -kP or FRESH_IMG=0 e2fsck ordering is missing"
+fi
+
+check_c_init_sysimg() (
+    set +eu
+    # safe_path_no_symlink() rejects a symlinked /tmp or /var (macOS); resolve $T first.
+    R=$(CDPATH= cd -- "$T" && pwd -P)/c-init; VD=$R/vd; MP=$VD/sys
+    rm -rf "$R"
+    mkdir -p "$VD/bin" "$VD/boot/lib" "$R/rootfs/system/bin" "$MP/rootfs" "$VD/logs" || exit 1
+    cp "$TOP/host/kobo/boot/lib/common.sh" "$VD/boot/lib/common.sh" || exit 1
+    printf '#!/bin/sh\nexit 0\n' > "$VD/bin/mke2fs" || exit 1
+    cat > "$VD/bin/e2fsck" <<EOF
+#!/bin/sh
+echo fsck >> "$R/order"
+exit "\${FAKE_FSCK_RC:-0}"
+EOF
+    chmod 755 "$VD/bin/mke2fs" "$VD/bin/e2fsck" || exit 1
+    : > "$VD/veradroid-sys.img" || exit 1
+    printf 'old-init\n' > "$MP/rootfs/init" || exit 1
+    printf 'new-init\n' > "$R/rootfs/init" || exit 1
+    printf 'new-prop\n' > "$R/rootfs/system/build.prop" || exit 1
+    printf '#!/bin/sh\n' > "$R/rootfs/system/bin/sh" || exit 1
+    ( cd "$R/rootfs" && tar -czf "$R/rootfs.tar.gz" . ) || exit 1
+    cat > "$R/run.sh" <<EOF
+#!/bin/sh
+R=$R
+export R
+mount() { echo mount >> "\$R/order"; return 0; }
+umount() { return 0; }
+df() {
+    if [ "\${1:-}" = "-kP" ]; then
+        printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/loop0 300000 100000 %s 34%% %s\n' "\$(( \${FAKE_FREE:-300} * 1024 ))" "\$2"
+    else
+        printf 'Filesystem Size Used Avail Use%% Mounted on\n/dev/loop0 300M 100M 200M 34%% %s\n' "\$1"
+    fi
+}
+. "$IS" "\$@"
+EOF
+    : > "$R/order"
+    FAKE_FREE=200 FAKE_FSCK_RC=0 VD=$VD sh "$R/run.sh" --upgrade-rootfs "$R/rootfs.tar.gz" >"$R/out-low" 2>&1
+    [ $? -eq 22 ] || exit 1
+    [ "$(cat "$MP/rootfs/init")" = "old-init" ] || exit 1
+    [ ! -e "$MP/rootfs.new" ] && [ ! -e "$MP/rootfs.old" ] || exit 1
+    grep -q 'insufficient space' "$R/out-low" || exit 1
+    [ "$(cat "$R/order")" = "$(printf 'fsck\nmount')" ] || exit 1
+    : > "$R/order"
+    FAKE_FREE=300 FAKE_FSCK_RC=4 VD=$VD sh "$R/run.sh" --upgrade-rootfs "$R/rootfs.tar.gz" >"$R/out-fsck" 2>&1
+    [ $? -ne 0 ] || exit 1
+    [ "$(cat "$R/order")" = "fsck" ] || exit 1
+    grep -q 'refusing to rw-mount' "$R/out-fsck" || exit 1
+    [ "$(cat "$MP/rootfs/init")" = "old-init" ] || exit 1
+    : > "$R/order"
+    FAKE_FREE=300 FAKE_FSCK_RC=1 VD=$VD sh "$R/run.sh" --upgrade-rootfs "$R/rootfs.tar.gz" >"$R/out-ok" 2>&1
+    [ $? -eq 0 ] || exit 1
+    [ "$(cat "$MP/rootfs/init")" = "new-init" ] || exit 1
+    [ ! -e "$MP/rootfs.new" ] || exit 1
+    [ "$(cat "$R/order")" = "$(printf 'fsck\nmount')" ] || exit 1
+    # Non-upgrade mode against an existing image also preserves /data and must fsck.
+    : > "$R/order"
+    FAKE_FREE=300 FAKE_FSCK_RC=0 VD=$VD sh "$R/run.sh" "$R/rootfs.tar.gz" 2048 >"$R/out-existing" 2>&1
+    [ $? -eq 0 ] || exit 1
+    [ "$(cat "$R/order")" = "$(printf 'fsck\nmount')" ] || exit 1
+    # Post-swap failure (model is a directory): explicit rootfs is in place but the
+    # script must report exit 23, not a generic 1/3.
+    printf 'old-init\n' > "$MP/rootfs/init" || exit 1
+    rm -f "$MP/model"; mkdir -p "$MP/model" || exit 1
+    : > "$R/order"
+    FAKE_FREE=300 FAKE_FSCK_RC=0 VD=$VD sh "$R/run.sh" --upgrade-rootfs "$R/rootfs.tar.gz" >"$R/out-swapped" 2>&1
+    [ $? -eq 23 ] || exit 1
+    [ "$(cat "$MP/rootfs/init")" = "new-init" ] || exit 1
+    [ ! -e "$MP/rootfs.new" ] || exit 1
+    [ "$(cat "$R/order")" = "$(printf 'fsck\nmount')" ] || exit 1
+    # Power-cut/post-swap failure BEFORE the final sha write: rootfs.sha256 must
+    # still say "pending" so the legacy empty-hash branch can never skip it.
+    printf 'old-init\n' > "$MP/rootfs/init" || exit 1
+    rm -rf "$MP/model" "$MP/data" || exit 1
+    printf 'not-a-dir\n' > "$MP/data" || exit 1
+    : > "$R/order"
+    FAKE_FREE=300 FAKE_FSCK_RC=0 VD=$VD sh "$R/run.sh" --upgrade-rootfs "$R/rootfs.tar.gz" >"$R/out-pending" 2>&1
+    [ $? -eq 23 ] || exit 1
+    [ "$(cat "$MP/rootfs.sha256")" = "pending" ] || exit 1
+    [ "$(cat "$MP/rootfs/init")" = "new-init" ] || exit 1
+    rm -rf "$MP/data"
+    exit 0
+)
+if check_c_init_sysimg; then
+    ok "R4 init-sysimg.sh fixture: low space exits 22 without touching rootfs; e2fsck rc>=4 refuses the rw mount; rc=1/0 proceeds; existing-image non-upgrade mode also fsck's; post-swap failure exits 23 and leaves rootfs.sha256=pending before the final hash"
+else
+    fail "R4 init-sysimg.sh fixture: free-space gate, FRESH_IMG=0 e2fsck guard, df -kP or post-swap exit 23 misbehaves"
+fi
+
+c_fail_block=$(awk '/^        if \[ "\$init_rc" != 0 \]; then/{f=1} f{print} f&&/^        fi$/{exit}' "$VER")
+check_c_veradroid_fail() (
+    set +eu
+    R=$T/c-vd-fail; VD=$R/vd
+    rm -rf "$R"; mkdir -p "$VD" || exit 1
+    c_run() {
+        : > "$R/log"
+        (
+            init_mode=upgrade; init_rc=$1; VD=$VD
+            t() { :; }
+            splash() { echo "splash:$1" >> "$R/log"; }
+            sleep() { :; }
+            framework_start() { echo fw >> "$R/log"; }
+            eval "$c_fail_block"
+        )
+        echo $? > "$R/rc"
+    }
+    printf 'tar\n' > "$VD/rootfs.tar.gz"
+    c_run 23
+    [ "$(cat "$R/rc")" = 1 ] || exit 1
+    [ -f "$VD/rootfs.tar.gz" ] || exit 1
+    [ ! -e "$VD/rootfs.tar.gz.failed" ] || exit 1
+    grep -q '代码 23' "$R/log" && grep -q '^fw$' "$R/log" || exit 1
+    printf 'tar\n' > "$VD/rootfs.tar.gz"
+    c_run 22
+    [ "$(cat "$R/rc")" = 0 ] || exit 1
+    [ ! -e "$VD/rootfs.tar.gz" ] || exit 1
+    [ -f "$VD/rootfs.tar.gz.failed" ] || exit 1
+    grep -q '镜像剩余空间不足' "$R/log" || exit 1
+    if grep -q '^fw$' "$R/log"; then exit 1; fi
+    exit 0
+)
+if check_c_veradroid_fail; then
+    ok "R4 veradroid.sh fixture: rc=23 keeps rootfs.tar.gz, splashes retry + framework_start + exit 1; rc=22 renames .failed and continues without restarting the UI"
+else
+    fail "R4 veradroid.sh fixture: rc=23/22 failure handling is wrong"
+fi
+
+# -- R5 static: e2fsck before the read-only probe; probe_ok/legacy_ok gating.
+i_fsck_ins=$(grep -n '"\$VD/bin/e2fsck" -p "\$IMG"' "$INS" | head -1 | cut -d: -f1)
+i_mount_ins=$(grep -n 'mount -t ext4 -o loop,ro' "$INS" | head -1 | cut -d: -f1)
+i_probe=$(grep -n 'probe_ok=1' "$INS" | head -1 | cut -d: -f1)
+i_legacy=$(grep -n 'legacy_ok=1' "$INS" | head -1 | cut -d: -f1)
+i_probe_fail=$(awk '/if \[ "\$probe_ok" = 0 \]; then/{f=1} f{print} f&&/^        elif /{exit}' "$INS")
+i_up_branch=$(awk '/elif \[ -n "\$want_sha" \] && \[ -n "\$have_sha" \] && \[ "\$want_sha" != "\$have_sha" \]; then/{f=1} f{print} f&&/^        elif \{/{exit}' "$INS")
+c_r5=1
+[ -n "$i_fsck_ins" ] && [ -n "$i_mount_ins" ] && [ "$i_fsck_ins" -lt "$i_mount_ins" ] 2>/dev/null || c_r5=0
+[ -n "$i_probe" ] && [ -n "$i_legacy" ] && [ "$i_probe" -lt "$i_legacy" ] 2>/dev/null || c_r5=0
+printf '%s\n' "$i_probe_fail" | grep -qF 'could not probe' || c_r5=0
+if printf '%s\n' "$i_probe_fail" | grep -qF 'rm -f "$VD/rootfs.tar.gz"'; then c_r5=0; fi
+printf '%s\n' "$i_up_branch" | grep -qF 'if sh "$VD/boot/init-sysimg.sh" --upgrade-rootfs "$VD/rootfs.tar.gz"; then' || c_r5=0
+printf '%s\n' "$i_up_branch" | grep -qF 'rm -f "$VD/rootfs.tar.gz"' || c_r5=0
+grep -qF '[ -z "$have_sha" ] && [ "$legacy_ok" = 1 ]' "$INS" || c_r5=0
+if [ "$c_r5" = 1 ]; then
+    ok "R5 install.sh: e2fsck -p runs before the ro probe; probe failure keeps rootfs.tar.gz; upgrade success is the only delete in the changed branch and legacy delete needs legacy_ok"
+else
+    fail "R5 install.sh: probe/legacy tracking, e2fsck ordering or rootfs.tar.gz retention is wrong"
+fi
+
+check_c_install_rootfs() (
+    set +eu
+    if ! command -v sha256sum >/dev/null 2>&1; then
+        exit 0
+    fi
+    R=$T/c-install; VD=$R/vd
+    rm -rf "$R"
+    mkdir -p "$VD/boot/lib" "$VD/bin" "$VD/sys/rootfs" "$R/bin" "$R/w" || exit 1
+    mkdir -p "$VD/kmod/$(uname -r)" || exit 1
+    : > "$VD/kmod/$(uname -r)/binder_linux.ko" || exit 1
+    cp "$TOP/host/kobo/boot/lib/common.sh" "$VD/boot/lib/common.sh" || exit 1
+    sed "s#/tmp/veradroid#$R/w#g" "$INS" > "$VD/install.sh" || exit 1
+    chmod 755 "$VD/install.sh" || exit 1
+    : > "$VD/veradroid-sys.img" || exit 1
+    : > "$VD/sys/rootfs/init" || exit 1
+    cat > "$VD/bin/e2fsck" <<EOF
+#!/bin/sh
+echo fsck >> "$R/fsck-called"
+exit "\${FAKE_FSCK_RC:-0}"
+EOF
+    cat > "$VD/boot/init-sysimg.sh" <<EOF
+#!/bin/sh
+echo upgrade >> "$R/upgrade-called"
+exit "\${FAKE_UPGRADE_RC:-0}"
+EOF
+    cat > "$R/bin/mount" <<EOF
+#!/bin/sh
+echo mount >> "$R/mount-called"
+exit "\${FAKE_MOUNT_RC:-0}"
+EOF
+    cat > "$R/bin/umount" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+    chmod 755 "$VD/bin/e2fsck" "$VD/boot/init-sysimg.sh" "$R/bin/mount" "$R/bin/umount" || exit 1
+    c_run() {
+        PATH="$R/bin:$PATH" FAKE_FSCK_RC="${1:-0}" FAKE_MOUNT_RC="${2:-0}" \
+            FAKE_UPGRADE_RC="${3:-0}" MOUNTS_FILE="${4:-}" \
+            sh "$VD/install.sh" >"$R/out" 2>&1
+    }
+    c_reset() {
+        : > "$R/fsck-called"; : > "$R/mount-called"; : > "$R/upgrade-called"
+        printf 'tar payload\n' > "$VD/rootfs.tar.gz"
+        printf 'deadbeef\n' > "$VD/sys/rootfs.sha256"
+        mkdir -p "$VD/sys/rootfs"; : > "$VD/sys/rootfs/init"
+    }
+    # 0. $VD/sys still mounted: refuse fsck+probe and keep the tarball.
+    mount_vd=$(CDPATH= cd -- "$VD" && pwd)
+    printf '/dev/loop0 %s/sys ext4 rw 0 0\n' "$mount_vd" > "$R/mounts"
+    c_reset; c_run 0 0 0 "$R/mounts"; [ $? -eq 0 ] || exit 1
+    [ -f "$VD/rootfs.tar.gz" ] || exit 1
+    [ ! -s "$R/fsck-called" ] && [ ! -s "$R/mount-called" ] || exit 1
+    grep -q 'still mounted' "$R/out" || exit 1
+    rm -f "$R/mounts"
+    # 1. probe failure: keep the tarball, still run e2fsck first.
+    c_reset; c_run 0 1 0; [ $? -eq 0 ] || exit 1
+    [ -f "$VD/rootfs.tar.gz" ] || exit 1
+    [ -s "$R/fsck-called" ] && [ -s "$R/mount-called" ] || exit 1
+    grep -q 'could not probe' "$R/out" || exit 1
+    # 2. e2fsck rc>=4: skip the mount entirely and keep the tarball.
+    c_reset; c_run 4 0 0; [ $? -eq 0 ] || exit 1
+    [ -f "$VD/rootfs.tar.gz" ] || exit 1
+    [ -s "$R/fsck-called" ] || exit 1
+    [ ! -s "$R/mount-called" ] || exit 1
+    grep -q 'e2fsck -p failed' "$R/out" || exit 1
+    # 3. changed rootfs + failed upgrade: keep the tarball.
+    c_reset; c_run 0 0 1; [ $? -eq 0 ] || exit 1
+    [ -f "$VD/rootfs.tar.gz" ] || exit 1
+    [ -s "$R/upgrade-called" ] || exit 1
+    grep -q 'rootfs upgrade failed' "$R/out" || exit 1
+    # 4. changed rootfs + successful upgrade (e2fsck rc=1 accepted): delete tarball.
+    c_reset; c_run 1 0 0; [ $? -eq 0 ] || exit 1
+    [ ! -e "$VD/rootfs.tar.gz" ] || exit 1
+    [ -s "$R/upgrade-called" ] || exit 1
+    # 5. unchanged SHA: delete the tarball.
+    c_reset
+    c_sha=$(sha256sum "$VD/rootfs.tar.gz" | awk '{print $1}')
+    printf '%s\n' "$c_sha" > "$VD/sys/rootfs.sha256"
+    c_run 0 0 0; [ $? -eq 0 ] || exit 1
+    [ ! -e "$VD/rootfs.tar.gz" ] || exit 1
+    # 6. legacy image (no hash, rootfs/init present): delete the tarball.
+    c_reset; rm -f "$VD/sys/rootfs.sha256"
+    c_run 0 0 0; [ $? -eq 0 ] || exit 1
+    [ ! -e "$VD/rootfs.tar.gz" ] || exit 1
+    # 7. probe OK but inconclusive: keep the tarball.
+    c_reset; rm -f "$VD/sys/rootfs.sha256"; rm -rf "$VD/sys/rootfs"
+    c_run 0 0 0; [ $? -eq 0 ] || exit 1
+    [ -f "$VD/rootfs.tar.gz" ] || exit 1
+    grep -q 'inconclusive' "$R/out" || exit 1
+    exit 0
+)
+if ! command -v sha256sum >/dev/null 2>&1; then
+    ok "R5 install.sh fixture skipped (sha256sum not available)"
+elif check_c_install_rootfs; then
+    ok "R5 install.sh fixture: mounted \$VD/sys skips fsck+probe; probe failure / e2fsck rc>=4 / failed upgrade all keep rootfs.tar.gz; success and verified-unchanged/legacy delete it"
+else
+    fail "R5 install.sh fixture: rootfs.tar.gz was deleted without a verified probe/upgrade or kept when it should be removed"
+fi
+
+# -- R6 static: instance-aware stop decisions, restarting marker, framework restore, shared-$W guard.
+c_r6=1
+grep -q '^other_instance_running() {' "$UNIN" || c_r6=0
+grep -q '^this_instance_running() {' "$UNIN" || c_r6=0
+grep -q '^uninst_fw_restore() {' "$UNIN" || c_r6=0
+grep -qF 'if this_instance_running; then' "$UNIN" || c_r6=0
+grep -qF "trap '' HUP" "$UNIN" || c_r6=0
+grep -qF 'touch "$W/restarting" 2>/dev/null || true' "$UNIN" || c_r6=0
+grep -qF 'rm -f "$W/restarting" 2>/dev/null || true' "$UNIN" || c_r6=0
+grep -qF 'NEED_FW_RESTORE=1' "$UNIN" || c_r6=0
+grep -qF 'cp -f "$VD/bin/$_fb" "$FW_STAGE/bin/$_fb"' "$UNIN" || c_r6=0
+c_rmvd=$(grep -nF 'rm -rf "$VD" || {' "$UNIN" | head -1 | cut -d: -f1)
+c_fwcall=$(grep -n '^    uninst_fw_restore$' "$UNIN" | head -1 | cut -d: -f1)
+c_rmw=$(grep -nF '[ "$CLEAN_W" = 1 ] && rm -rf "$W"' "$UNIN" | tail -1 | cut -d: -f1)
+[ -n "$c_rmvd" ] && [ -n "$c_fwcall" ] && [ -n "$c_rmw" ] || c_r6=0
+[ -n "$c_rmvd" ] && [ "$c_rmvd" -lt "$c_fwcall" ] 2>/dev/null || c_r6=0
+[ -n "$c_fwcall" ] && [ "$c_fwcall" -lt "$c_rmw" ] 2>/dev/null || c_r6=0
+# The final $W removal must still be inside the shared-$W guard.
+c_tail=$(awk '/^if other_instance_running; then$/{n++} n==1{f=1} f{print}' "$UNIN")
+printf '%s\n' "$c_tail" | grep -qF 'rm -rf "$W"' || c_r6=0
+printf '%s\n' "$c_tail" | grep -qF 'CLEAN_W=0' || c_r6=0
+if [ "$c_r6" = 1 ]; then
+    ok "R6 uninstall.sh: HUP ignored, restarting marker holds stop.sh during delete, framework restore runs after \$VD deletion and before \$W removal; instance/shared-\$W guards present"
+else
+    fail "R6 uninstall.sh: HUP/restarting/pre-staged framework restore ordering or shared-\$W guard is missing"
+fi
+
+check_c_stop_instance() (
+    set +eu
+    R=$T/c-stop-instance; W=$R/w; VD=$R/adds/Veradroid-Libra2
+    rm -rf "$R"; mkdir -p "$W" || exit 1
+    eval "$(awk '/^stop_clear_instance\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$STOP")"
+    printf 'other-instance\n' > "$W/instance"
+    STALE=1; stop_clear_instance; [ -f "$W/instance" ] || exit 1
+    printf '%s\n' "$VD" > "$W/instance"
+    STALE=1; stop_clear_instance; [ -f "$W/instance" ] || exit 1
+    printf 'other-instance\n' > "$W/instance"
+    STALE=; stop_clear_instance; [ -f "$W/instance" ] || exit 1
+    printf '%s\n' "$VD" > "$W/instance"
+    STALE=; stop_clear_instance; [ ! -e "$W/instance" ] || exit 1
+    rm -f "$W/instance"
+    stop_clear_instance || exit 1
+    exit 0
+)
+if check_c_stop_instance; then
+    ok "R6 stop.sh fixture: --stale never clears \$W/instance; a live instance clears only its own marker (never another instance's)"
+else
+    fail "R6 stop.sh fixture: --stale or a foreign instance can clear \$W/instance"
+fi
+
+check_c_uninstall_running() (
+    set +eu
+    R=$T/c-uninstall-running; VD=$R/adds/Veradroid-Libra2
+    rm -rf "$R"; mkdir -p "$VD/boot" "$R/w" "$R/nm" || exit 1
+    printf '#!/bin/sh\n' > "$VD/boot/veradroid.sh" || exit 1
+    cat > "$VD/boot/stop.sh" <<EOF
+#!/bin/sh
+[ -f "$R/w/restarting" ] && echo seen > "$R/restarting-seen"
+echo called > "$R/stop-called"
+rm -f "$R/w/pid" "$R/w/instance"
+exit 0
+EOF
+    chmod 755 "$VD/boot/stop.sh" || exit 1
+    printf 'menu_item:main:Veradroid-Libra2 卸载:cmd_output:9000:/bin/sh x\n' > "$R/nm/Veradroid-Libra2" || exit 1
+    sleep 300 & live=$!
+    trap 'kill "$live" 2>/dev/null || true' EXIT
+    echo "$live" > "$R/w/pid" || exit 1
+    printf '%s\n' "$VD" > "$R/w/instance" || exit 1
+    : > "$R/mounts" || exit 1
+    UNINSTALL_NO_STAGE=1 VD=$VD W=$R/w NM_FILE=$R/nm/Veradroid-Libra2 \
+        KO_PLUGIN_DIR=$R/ko/Veradroid-Libra2.koplugin README_FILE=$R/README-INSTALL.txt \
+        CONFIRM_FILE=$R/confirm MOUNTS_FILE=$R/mounts \
+        sh "$UNIN" --yes >"$R/out" 2>&1
+    [ $? -eq 0 ] || exit 1
+    [ -f "$R/stop-called" ] || exit 1
+    [ "$(cat "$R/restarting-seen" 2>/dev/null)" = "seen" ] || exit 1
+    [ ! -e "$R/w/restarting" ] || exit 1
+    [ ! -e "$VD" ] || exit 1
+    [ ! -e "$R/w" ] || exit 1
+    exit 0
+)
+if check_c_uninstall_running; then
+    ok "R6 uninstall.sh fixture (this instance running): \$W/restarting is held during stop.sh and removed after, then the owned install and \$W are deleted"
+else
+    fail "R6 uninstall.sh fixture: restarting marker was not held during stop.sh or deletion cleanup failed"
+fi
+
+check_c_uninstall_fw_restore() (
+    set +eu
+    R=$T/c-uninstall-fw; VD=$R/adds/Veradroid-Libra2
+    rm -rf "$R"; mkdir -p "$VD/boot/lib" "$VD/bin" "$R/w" "$R/nm" || exit 1
+    printf '#!/bin/sh\n' > "$VD/boot/veradroid.sh" || exit 1
+    cp "$TOP/host/kobo/boot/lib/common.sh" "$VD/boot/lib/common.sh" || exit 1
+    : > "$VD/boot/lib/kobo.sh" || exit 1
+    cat > "$VD/boot/lib/framework.sh" <<EOF
+framework_start() {
+    [ ! -e "$VD" ] && echo restored > "$R/fw-restored"
+    return 0
+}
+EOF
+    cat > "$VD/boot/stop.sh" <<EOF
+#!/bin/sh
+mkdir -p "$R/w/fw"
+echo seen > "$R/restarting-seen"
+rm -f "$R/w/pid" "$R/w/instance"
+exit 0
+EOF
+    chmod 755 "$VD/boot/stop.sh" || exit 1
+    sleep 300 & live=$!
+    trap 'kill "$live" 2>/dev/null || true' EXIT
+    echo "$live" > "$R/w/pid" || exit 1
+    printf '%s\n' "$VD" > "$R/w/instance" || exit 1
+    : > "$R/mounts" || exit 1
+    UNINSTALL_NO_STAGE=1 VD=$VD W=$R/w NM_FILE=$R/nm/Veradroid-Libra2 \
+        KO_PLUGIN_DIR=$R/ko/Veradroid-Libra2.koplugin README_FILE=$R/README-INSTALL.txt \
+        CONFIRM_FILE=$R/confirm MOUNTS_FILE=$R/mounts \
+        sh "$UNIN" --yes >"$R/out" 2>&1
+    [ $? -eq 0 ] || exit 1
+    [ "$(cat "$R/restarting-seen" 2>/dev/null)" = "seen" ] || exit 1
+    [ ! -e "$VD" ] || exit 1
+    [ "$(cat "$R/fw-restored" 2>/dev/null)" = "restored" ] || exit 1
+    [ ! -e "$R/w" ] || exit 1
+    exit 0
+)
+if check_c_uninstall_fw_restore; then
+    ok "R6 uninstall.sh fixture: staged framework_start restores Nickel only AFTER \$VD is gone and BEFORE shared \$W is removed"
+else
+    fail "R6 uninstall.sh fixture: framework restore did not run after deletion / before \$W removal"
+fi
+
+check_c_uninstall_hup() (
+    set +eu
+    R=$T/c-uninstall-hup; VD=$R/adds/Veradroid-Libra2
+    rm -rf "$R"; mkdir -p "$VD/boot" "$R/w" "$R/nm" || exit 1
+    printf '#!/bin/sh\n' > "$VD/boot/veradroid.sh" || exit 1
+    cat > "$VD/boot/stop.sh" <<EOF
+#!/bin/sh
+: > "$R/stopped"
+sleep 1
+rm -f "$R/w/pid" "$R/w/instance"
+exit 0
+EOF
+    chmod 755 "$VD/boot/stop.sh" || exit 1
+    sleep 300 & live=$!
+    trap 'kill "$live" 2>/dev/null || true' EXIT
+    echo "$live" > "$R/w/pid" || exit 1
+    printf '%s\n' "$VD" > "$R/w/instance" || exit 1
+    : > "$R/mounts" || exit 1
+    UNINSTALL_NO_STAGE=1 VD=$VD W=$R/w NM_FILE=$R/nm/Veradroid-Libra2 \
+        KO_PLUGIN_DIR=$R/ko/Veradroid-Libra2.koplugin README_FILE=$R/README-INSTALL.txt \
+        CONFIRM_FILE=$R/confirm MOUNTS_FILE=$R/mounts \
+        sh "$UNIN" --yes >"$R/out" 2>&1 &
+    upid=$!
+    i=0
+    while [ ! -f "$R/stopped" ] && [ "$i" -lt 50 ]; do
+        sleep 0.1 2>/dev/null || sleep 1
+        i=$((i + 1))
+    done
+    [ -f "$R/stopped" ] || exit 1
+    kill -HUP "$upid" 2>/dev/null
+    wait "$upid"
+    [ $? -eq 0 ] || exit 1
+    [ ! -e "$VD" ] || exit 1
+    [ ! -e "$R/w" ] || exit 1
+    exit 0
+)
+if check_c_uninstall_hup; then
+    ok "R6 uninstall.sh fixture: a SIGHUP mid-stop.sh is ignored and the uninstall still completes (VD/W deleted, exit 0)"
+else
+    fail "R6 uninstall.sh fixture: SIGHUP killed uninstall mid-delete or HUP was not ignored"
+fi
+
+check_c_uninstall_other() (
+    set +eu
+    R=$T/c-uninstall-other
+    DEV=$R/.adds/veradroid-libra2-dev
+    REL=$R/.adds/Veradroid-Libra2
+    c_live=
+    trap '[ -z "$c_live" ] || kill "$c_live" 2>/dev/null || true' EXIT
+    c_seed() {
+        rm -rf "$R"
+        mkdir -p "$DEV/boot" "$REL/boot" "$R/w" "$R/nm" "$R/ko/dev" "$R/ko/rel" || return 1
+        printf '#!/bin/sh\n' > "$DEV/boot/veradroid.sh" || return 1
+        printf '#!/bin/sh\n' > "$REL/boot/veradroid.sh" || return 1
+        printf '#!/bin/sh\necho STOPPED > "%s/dev-stop-called"\nexit 0\n' "$R" > "$DEV/boot/stop.sh" || return 1
+        printf '#!/bin/sh\necho STOPPED > "%s/rel-stop-called"\nexit 0\n' "$R" > "$REL/boot/stop.sh" || return 1
+        chmod 755 "$DEV/boot/stop.sh" "$REL/boot/stop.sh" || return 1
+        printf 'menu_item:main:VeraDroid Dev 卸载:cmd_output:9000:/bin/sh veradroid-libra2-dev\n' \
+            > "$R/nm/veradroid_libra2_dev" || return 1
+        printf '/dev/loop0 %s/sys ext4 rw,relatime 0 0\n' "$REL" > "$R/mounts" || return 1
+        sleep 300 & c_live=$!
+        echo "$c_live" > "$R/w/pid" || return 1
+        printf '%s\n' "$REL" > "$R/w/instance" || return 1
+    }
+    c_uninstall() {
+        UNINSTALL_NO_STAGE=1 VD=$DEV W=$R/w NM_FILE=$R/nm/veradroid_libra2_dev \
+            KO_PLUGIN_DIR=$R/ko/dev README_FILE= CONFIRM_FILE=$R/confirm MOUNTS_FILE=$R/mounts \
+            sh "$UNIN" --yes >"$R/out" 2>&1
+    }
+    # (a) W/instance names Release: Dev uninstall must neither stop Release nor delete $W.
+    c_seed || exit 1
+    c_uninstall || exit 1
+    [ ! -e "$DEV" ] || exit 1
+    [ -f "$REL/boot/veradroid.sh" ] || exit 1
+    [ ! -e "$R/dev-stop-called" ] && [ ! -e "$R/rel-stop-called" ] || exit 1
+    [ -s "$R/w/pid" ] || exit 1
+    [ "$(cat "$R/w/instance")" = "$REL" ] || exit 1
+    kill "$c_live" 2>/dev/null || true
+    wait "$c_live" 2>/dev/null || true
+    c_live=
+    # (b) No $W/instance (older boot): the same decision must come from MOUNTS_FILE.
+    c_seed || exit 1
+    rm -f "$R/w/instance" || exit 1
+    c_uninstall || exit 1
+    [ ! -e "$DEV" ] || exit 1
+    [ -f "$REL/boot/veradroid.sh" ] || exit 1
+    [ ! -e "$R/dev-stop-called" ] || exit 1
+    [ -s "$R/w/pid" ] || exit 1
+    exit 0
+)
+if check_c_uninstall_other; then
+    ok "R6 uninstall.sh fixture (Dev while Release active): Release is never stopped, its \$W/pid survives; detection works via \$W/instance and via foreign mounts"
+else
+    fail "R6 uninstall.sh fixture: uninstalling Dev killed/altered the running Release instance or its shared \$W"
+fi
+
+# -- R7: pre-pivot namespace shell process group killed only after ownership check.
+c_pid_read=$(grep -nF 'cpid=$(cat "$W/pid"' "$STOP" | head -1 | cut -d: -f1)
+c_pid_rm=$(grep -nF 'rm -f "$W/fwd.id"' "$STOP" | head -1 | cut -d: -f1)
+c_pg_kill=$(grep -nF 'kill -9 "-$cpid"' "$STOP" | head -1 | cut -d: -f1)
+c_chroot=$(grep -n '^# Kill all Android container processes sharing the rootfs mount' "$STOP" | head -1 | cut -d: -f1)
+c_cpid_fn=$(awk '/^cpid_is_veradroid\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$STOP")
+c_r7=1
+[ -n "$c_pid_read" ] && [ -n "$c_pid_rm" ] && [ "$c_pid_read" -lt "$c_pid_rm" ] 2>/dev/null || c_r7=0
+[ -n "$c_pg_kill" ] && [ -n "$c_chroot" ] && [ "$c_pg_kill" -lt "$c_chroot" ] 2>/dev/null || c_r7=0
+c_guard=$(grep -nF 'if cpid_is_veradroid "$cpid"; then' "$STOP" | head -1 | cut -d: -f1)
+[ -n "$c_guard" ] && [ "$c_guard" -lt "$c_pg_kill" ] 2>/dev/null || c_r7=0
+grep -qF "case \"\$cpid\" in ''|*[!0-9]*|0|1) cpid= ;; esac" "$STOP" || c_r7=0
+grep -qF '[ "$cpid" = "$$" ] && cpid=' "$STOP" || c_r7=0
+grep -q '^cpid_is_veradroid() {' "$STOP" || c_r7=0
+grep -qF 'if cpid_is_veradroid "$cpid"; then' "$STOP" || c_r7=0
+grep -qF 'stop: skipping stale/non-veradroid pid $cpid' "$STOP" || c_r7=0
+printf '%s\n' "$c_cpid_fn" | grep -qF -- '--in-chroot' || c_r7=0
+printf '%s\n' "$c_cpid_fn" | grep -qF 'pivot_init' || c_r7=0
+printf '%s\n' "$c_cpid_fn" | grep -qF 'ns/mnt' || c_r7=0
+printf '%s\n' "$c_cpid_fn" | grep -qF 'stat -L -c '\''%d:%i'\'' "/proc/$_cv/root/."' || c_r7=0
+printf '%s\n' "$c_cpid_fn" | grep -qF 'awk '\''{print $3}'\''' || c_r7=0
+grep -qF 'kill -CONT "-$cpid"' "$STOP" || c_r7=0
+grep -qF 'kill -9 "-$cpid"' "$STOP" || c_r7=0
+grep -qF 'stop_clear_instance' "$STOP" || c_r7=0
+if [ "$c_r7" = 1 ]; then
+    ok "R7 stop.sh: reads/validates \$W/pid before rm, only PGID-kills a verified --in-chroot/namespace leader (cmdline, ns/mnt+root/PGID), skips stale foreign PIDs and drops only its own \$W/instance"
+else
+    fail "R7 stop.sh: pid validation/capture, cpid_is_veradroid ownership gate or pre-pivot group kill is missing"
+fi
+
+check_c_cpid_verify() (
+    set +eu
+    P=$T/c-proc; rm -rf "$P"; mkdir -p "$P/1/ns" "$P/200/ns" "$P/201/ns" "$P/202/ns" "$P/203/ns" "$P/204/ns" || exit 1
+    ln -s hostns "$P/1/ns/mnt" || exit 1
+    printf 'luajit\000reader.lua\000' > "$P/200/cmdline" || exit 1
+    ln -s hostns "$P/200/ns/mnt" || exit 1
+    printf 'sh\000--in-chroot\000' > "$P/201/cmdline" || exit 1
+    ln -s androidns "$P/201/ns/mnt" || exit 1
+    printf 'sh\000' > "$P/202/cmdline" || exit 1
+    ln -s androidns "$P/202/ns/mnt" || exit 1
+    printf 'sh\000' > "$P/203/cmdline" || exit 1
+    ln -s androidns "$P/203/ns/mnt" || exit 1
+    printf '203 (sh) S 1 203 1 0 -1 0 0 0 0 0 0\n' > "$P/203/stat" || exit 1
+    printf 'sh\000' > "$P/204/cmdline" || exit 1
+    ln -s androidns "$P/204/ns/mnt" || exit 1
+    printf '204 (sh) S 1 999 1 0 -1 0 0 0 0 0 0\n' > "$P/204/stat" || exit 1
+    stat() {
+        case "$*" in
+            *"$P/202/root/."*) echo "253:42"; return 0 ;;
+            *"$P/204/root/."*) echo "253:77"; return 0 ;;
+            *"/root/."*) echo "253:99"; return 0 ;;
+        esac
+        command stat "$@"
+    }
+    eval "$(printf '%s\n' "$c_cpid_fn" | sed "s#/proc/#$P/#g")"
+    croot=
+    cpid_is_veradroid 200 && exit 1
+    cpid_is_veradroid 201 || exit 1
+    croot=253:42
+    cpid_is_veradroid 202 || exit 1
+    croot=
+    cpid_is_veradroid 203 || exit 1
+    croot=253:42
+    cpid_is_veradroid 204 && exit 1
+    exit 0
+)
+if check_c_cpid_verify; then
+    ok "R7 stop.sh fixture: cpid_is_veradroid accepts --in-chroot / namespace+root / namespace+PGID leaders and rejects a foreign luajit process"
+else
+    fail "R7 stop.sh fixture: cpid_is_veradroid accepted a foreign process or rejected a real container leader"
+fi
+check_c_pid_validate() (
+    set +eu
+    R=$T/c-pid-validate; W=$R/w
+    rm -rf "$R"; mkdir -p "$W" || exit 1
+    c_val=$(sed -n "${c_pid_read},$((c_pid_read + 3))p" "$STOP")
+    [ -n "$c_val" ] || exit 1
+    c_expect() {
+        printf '%s\n' "$1" > "$W/pid"
+        cpid=
+        eval "$c_val" >/dev/null 2>&1
+        [ "$cpid" = "$2" ] || exit 1
+    }
+    c_expect "" ""
+    c_expect 0 ""
+    c_expect 1 ""
+    c_expect 01 ""
+    c_expect abc ""
+    c_expect "12x" ""
+    c_expect "$$" ""
+    c_expect 4242 "4242"
+    c_expect 999999 "999999"
+    exit 0
+)
+if check_c_pid_validate; then
+    ok "R7 stop.sh fixture: \$W/pid validation rejects empty/0/1/leading-zero/non-numeric/self and keeps real PIDs"
+else
+    fail "R7 stop.sh fixture: unsafe pid passed validation (empty/0/1/self/non-numeric)"
+fi
+
+# 16g. Batch C R3 reviewer fixes (atomic launch.sh, INPROG guards, pending SHA,
+#      launch locks/retry/fbink, dev NM, mounted-sys probe refusal, cleanup restore).
+lu_atomic_fn=$(awk '/^install_launch_atomic\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$LU")
+check_c_launch_atomic() (
+    set +eu
+    R=$T/c-atomic-launch; VD=$R/vd
+    rm -rf "$R"; mkdir -p "$VD" || exit 1
+    printf 'one\n' > "$R/src1" || exit 1
+    printf 'two\n' > "$R/src2" || exit 1
+    eval "$lu_atomic_fn"
+    install_launch_atomic "$R/src1" || exit 1
+    [ "$(cat "$VD/launch.sh")" = "one" ] && [ -x "$VD/launch.sh" ] || exit 1
+    [ ! -e "$VD/launch.sh.tmp" ] || exit 1
+    install_launch_atomic "$R/src2" || exit 1
+    [ "$(cat "$VD/launch.sh")" = "two" ] || exit 1
+    install_launch_atomic "$R/missing" && exit 1
+    [ "$(cat "$VD/launch.sh")" = "two" ] || exit 1
+    exit 0
+)
+if check_c_launch_atomic; then
+    ok "R3 localupdate.sh fixture: install_launch_atomic stages/chmods/syncs launch.sh.tmp then renames; failure never removes the live launch.sh"
+else
+    fail "R3 localupdate.sh fixture: atomic launch.sh publish leaves a gap or loses the live copy"
+fi
+c_r3fix=1
+grep -q '^install_launch_atomic() {' "$LU" || c_r3fix=0
+grep -qF 'install_launch_atomic "$SRC/$item"' "$LU" || c_r3fix=0
+[ "$(grep -cF 'install_launch_atomic "$BAK/launch.sh"' "$LU")" -ge 2 ] || c_r3fix=0
+[ "$(grep -cF 'elif ! rm -f "$VD/launch.sh"' "$LU")" -ge 2 ] || c_r3fix=0
+if grep -qF 'rm -rf "$VD/launch.sh"' "$LU"; then c_r3fix=0; fi
+grep -qF 'sh -n "$1/veradroid.sh"' "$LU" && grep -qF 'sh -n "$1/lib/localupdate.sh"' "$LU" || c_r3fix=0
+grep -q '^recover_pending_upgrade() {' "$VER" || c_r3fix=0
+[ "$(grep -cx 'recover_pending_upgrade' "$VER")" = 2 ] || c_r3fix=0
+grep -qF 'VD="$VD" sh "$VD/state/upgrade.bak/boot/lib/localupdate.sh" recover --quiet' "$VER" || c_r3fix=0
+grep -qF 'splash "VeraDroid：上次升级中断恢复失败，请通过 USB 重装" 32' "$VER" || c_r3fix=0
+grep -qF 'VD="$cur_vd" sh "$cur_vd/boot/stop.sh"' "$VER" || c_r3fix=0
+grep -qF 'VD="$cur_vd" sh "$VD/boot/stop.sh"' "$VER" || c_r3fix=0
+i_pending=$(grep -nF 'echo "pending" > "$MP/rootfs.sha256" && sync' "$IS" | head -1 | cut -d: -f1)
+i_swap=$(grep -nF 'if mv "$MP/rootfs.new" "$MP/rootfs"; then' "$IS" | head -1 | cut -d: -f1)
+[ -n "$i_pending" ] && [ -n "$i_swap" ] && [ "$i_pending" -lt "$i_swap" ] 2>/dev/null || c_r3fix=0
+grep -qF 'if [ "$UPGRADE_ONLY" = 1 ] || [ -e "$MP/rootfs" ]; then' "$IS" || c_r3fix=0
+grep -qF 'install/boot already in progress (pid $_l_live)' "$LAUNCH" || c_r3fix=0
+grep -qF '{ [ "$_l_rec" != 0 ] || [ -f "$INPROG" ]; }' "$LAUNCH" || c_r3fix=0
+grep -qF 'retrying recovery with upgrade.bak/boot/lib/localupdate.sh' "$LAUNCH" || c_r3fix=0
+grep -qF 'sh -n "$1/veradroid.sh"' "$LAUNCH" && grep -qF 'sh -n "$1/lib/localupdate.sh"' "$LAUNCH" || c_r3fix=0
+grep -qF -- '-t "regular=$_l_font,px=38"' "$LAUNCH" || c_r3fix=0
+grep -qF 'Reinstall via USB or check logs/localupdate.log' "$LAUNCH" || c_r3fix=0
+grep -qF 'sys_mounted=1' "$INS" || c_r3fix=0
+grep -qF "'\$2 == m { found = 1 } END { exit !found }'" "$INS" || c_r3fix=0
+grep -qF 'skipping e2fsck/probe and keeping' "$INS" || c_r3fix=0
+c_cleanup_fn=$(awk '/^cleanup\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$UNIN")
+printf '%s\n' "$c_cleanup_fn" | grep -qF '[ "$NEED_FW_RESTORE" = 1 ] && uninst_fw_restore' || c_r3fix=0
+c_fwfn=$(awk '/^uninst_fw_restore\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$UNIN")
+printf '%s\n' "$c_fwfn" | grep -qF 'NEED_FW_RESTORE=0' || c_r3fix=0
+if [ "$c_r3fix" = 1 ]; then
+    ok "R3 static: atomic launch.sh (install/recover/rollback), veradroid INPROG recovery+refusal, pending SHA before swap, launch lock/sh -n/BAK retry/fbink, dev NM fallback, mounted-sys probe refusal, cleanup framework restore"
+else
+    fail "R3 static: one of the 10 reviewer fixes is missing or misordered"
+fi
+
+check_c_launch_corrupt_boot() (
+    set +eu
+    R=$T/c-launch-corrupt; VD=$R/vd; W=$R/w
+    rm -rf "$R"
+    mkdir -p "$VD/boot/lib" "$VD/state/update.stage/boot.old/lib" "$VD/logs" "$W" || exit 1
+    printf '#!/bin/sh\necho corrupt > "%s/corrupt-booted"\n' "$R" > "$VD/boot/veradroid.sh" || exit 1
+    printf 'if\n' > "$VD/boot/lib/common.sh" || exit 1
+    : > "$VD/boot/lib/localupdate.sh" || exit 1
+    printf '#!/bin/sh\necho stage > "%s/stage-booted"\n' "$R" > "$VD/state/update.stage/boot.old/veradroid.sh" || exit 1
+    printf '#!/bin/sh\nexit 0\n' > "$VD/state/update.stage/boot.old/lib/common.sh" || exit 1
+    printf '#!/bin/sh\nexit 0\n' > "$VD/state/update.stage/boot.old/lib/localupdate.sh" || exit 1
+    W=$W VD=$VD sh "$LAUNCH" home >/dev/null 2>&1 || exit 1
+    [ -f "$R/stage-booted" ] && [ ! -e "$R/corrupt-booted" ] || exit 1
+    exit 0
+)
+if check_c_launch_corrupt_boot; then
+    ok "R3 launch.sh fixture: boot_complete() sh -n rejects a truncated/corrupt boot tree and restores the complete stage copy"
+else
+    fail "R3 launch.sh fixture: corrupt boot scripts passed boot_complete()"
+fi
+
+check_c_launch_retry_bak() (
+    set +eu
+    R=$T/c-launch-retry; VD=$R/vd; W=$R/w
+    rm -rf "$R"
+    mkdir -p "$VD/boot/lib" "$VD/state/upgrade.bak/boot/lib" "$VD/logs" "$W" || exit 1
+    printf '#!/bin/sh\necho booted > "%s/veradroid-ran"\n' "$R" > "$VD/boot/veradroid.sh" || exit 1
+    printf '#!/bin/sh\nexit 0\n' > "$VD/boot/lib/common.sh" || exit 1
+    printf '#!/bin/sh\nexit 1\n' > "$VD/boot/lib/localupdate.sh" || exit 1
+    cat > "$VD/state/upgrade.bak/boot/lib/localupdate.sh" <<EOF
+#!/bin/sh
+echo retried > "$R/bak-retried"
+rm -f "$VD/state/upgrade.in_progress"
+exit 0
+EOF
+    : > "$VD/state/upgrade.in_progress" || exit 1
+    W=$W VD=$VD sh "$LAUNCH" home >/dev/null 2>&1 || exit 1
+    [ -f "$R/bak-retried" ] && [ -f "$R/veradroid-ran" ] || exit 1
+    [ ! -e "$VD/state/upgrade.in_progress" ] || exit 1
+    exit 0
+)
+if check_c_launch_retry_bak; then
+    ok "R3 launch.sh fixture: a failed first recover is retried once through upgrade.bak/boot/lib/localupdate.sh before boot proceeds"
+else
+    fail "R3 launch.sh fixture: BAK updater retry did not run after the primary recover failed"
+fi
+
+check_c_launch_live_lock() (
+    set +eu
+    for lockdir in localupdate.lock starting; do
+        R=$T/c-launch-lock-$lockdir; VD=$R/vd; W=$R/w
+        rm -rf "$R"
+        mkdir -p "$VD/state/update.stage/boot.old/lib" "$VD/logs" "$W/$lockdir" || exit 1
+        printf '#!/bin/sh\necho booted > "%s/booted"\n' "$R" > "$VD/state/update.stage/boot.old/veradroid.sh" || exit 1
+        printf '#!/bin/sh\nexit 0\n' > "$VD/state/update.stage/boot.old/lib/common.sh" || exit 1
+        printf '#!/bin/sh\nexit 0\n' > "$VD/state/update.stage/boot.old/lib/localupdate.sh" || exit 1
+        sleep 300 & live=$!
+        echo "$live" > "$W/$lockdir/pid" || exit 1
+        W=$W VD=$VD sh "$LAUNCH" home >/dev/null 2>&1 || exit 1
+        [ ! -e "$VD/boot" ] && [ ! -e "$R/booted" ] || exit 1
+        grep -q 'already in progress' "$VD/logs/launch.log" || exit 1
+        kill "$live" 2>/dev/null || true
+        wait "$live" 2>/dev/null || true
+        # Non-numeric lock content must not block the next launch.
+        printf 'not-a-pid\n' > "$W/$lockdir/pid" || exit 1
+        W=$W VD=$VD sh "$LAUNCH" home >/dev/null 2>&1 || exit 1
+        [ -f "$R/booted" ] || exit 1
+    done
+    exit 0
+)
+if check_c_launch_live_lock; then
+    ok "R3 launch.sh fixture: a live localupdate.lock/pid or starting/pid exits 0 without touching boot/; non-numeric lock content is ignored"
+else
+    fail "R3 launch.sh fixture: launch raced a live install/boot or rejected a non-numeric stale lock"
+fi
+
+check_c_launch_fbink() (
+    set +eu
+    R=$T/c-launch-fbink; VD=$R/vd; W=$R/w
+    rm -rf "$R"
+    mkdir -p "$VD/boot/lib" "$VD/state" "$VD/bin" "$VD/fonts" "$VD/logs" "$W" || exit 1
+    printf '#!/bin/sh\necho booted > "%s/booted"\n' "$R" > "$VD/boot/veradroid.sh" || exit 1
+    printf '#!/bin/sh\nexit 0\n' > "$VD/boot/lib/common.sh" || exit 1
+    printf '#!/bin/sh\nexit 1\n' > "$VD/boot/lib/localupdate.sh" || exit 1
+    : > "$VD/state/upgrade.in_progress" || exit 1
+    printf '#!/bin/sh\nprintf "%%s\\n" "$*" > "%s/fbink-args"\n' "$R" > "$VD/bin/fbink" || exit 1
+    chmod 755 "$VD/bin/fbink" || exit 1
+    printf 'ttf\n' > "$VD/fonts/test.ttf" || exit 1
+    W=$W VD=$VD sh "$LAUNCH" home >/dev/null 2>&1
+    [ $? -eq 1 ] || exit 1
+    grep -qF -- "regular=$VD/fonts/test.ttf,px=38" "$R/fbink-args" || exit 1
+    grep -q '上次升级中断恢复失败' "$R/fbink-args" || exit 1
+    rm -rf "$VD/fonts"
+    W=$W VD=$VD sh "$LAUNCH" home >/dev/null 2>&1
+    [ $? -eq 1 ] || exit 1
+    grep -qF -- '-m -M' "$R/fbink-args" && grep -qF 'Reinstall via USB' "$R/fbink-args" || exit 1
+    exit 0
+)
+if check_c_launch_fbink; then
+    ok "R3 launch.sh fixture: fbink failure splash uses -m -M -t regular=<ttf>,px=38 when a TTF exists and ASCII bitmap fallback otherwise"
+else
+    fail "R3 launch.sh fixture: fbink error splash invocation is invalid or missing the ASCII fallback"
+fi
+
+check_c_recover_pending() (
+    set +eu
+    R=$T/c-recover-pending; VD=$R/vd
+    rm -rf "$R"; mkdir -p "$VD/boot/lib" "$VD/state/upgrade.bak/boot/lib" || exit 1
+    eval "$(awk '/^recover_pending_upgrade\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$VER")"
+    t() { :; }
+    splash() { echo "splash:$1" >> "$R/log"; }
+    sleep() { :; }
+    FW_PAUSED=0
+    framework_paused() { [ "$FW_PAUSED" = 1 ]; }
+    framework_start() { echo fw >> "$R/log"; }
+    # Primary recover succeeds.
+    : > "$VD/state/upgrade.in_progress"
+    printf '#!/bin/sh\nrm -f "%s/state/upgrade.in_progress"\nexit 0\n' "$VD" > "$VD/boot/lib/localupdate.sh" || exit 1
+    recover_pending_upgrade || exit 1
+    [ ! -e "$VD/state/upgrade.in_progress" ] || exit 1
+    # Primary fails, BAK retry succeeds.
+    : > "$VD/state/upgrade.in_progress"
+    printf '#!/bin/sh\nexit 1\n' > "$VD/boot/lib/localupdate.sh" || exit 1
+    printf '#!/bin/sh\necho bak > "%s/bak-retried"\nrm -f "%s/state/upgrade.in_progress"\nexit 0\n' "$R" "$VD" \
+        > "$VD/state/upgrade.bak/boot/lib/localupdate.sh" || exit 1
+    recover_pending_upgrade || exit 1
+    [ -f "$R/bak-retried" ] && [ ! -e "$VD/state/upgrade.in_progress" ] || exit 1
+    # Both fail: splash + exit 1 (and framework_start when paused).
+    : > "$VD/state/upgrade.in_progress"
+    printf '#!/bin/sh\nexit 1\n' > "$VD/state/upgrade.bak/boot/lib/localupdate.sh" || exit 1
+    : > "$R/log"
+    ( FW_PAUSED=1; recover_pending_upgrade ) >/dev/null 2>&1
+    [ $? -eq 1 ] || exit 1
+    grep -q '上次升级中断恢复失败，请通过 USB 重装' "$R/log" || exit 1
+    grep -q '^fw$' "$R/log" || exit 1
+    exit 0
+)
+if check_c_recover_pending; then
+    ok "R3 veradroid.sh fixture: recover_pending_upgrade retries the BAK updater and refuses to boot (splash + framework_start + exit 1) while INPROG remains"
+else
+    fail "R3 veradroid.sh fixture: direct-start INPROG recovery/refusal is wrong"
+fi
+
+check_c_uninstall_barrier_restore() (
+    set +eu
+    R=$T/c-uninstall-barrier-fw; VD=$R/adds/Veradroid-Libra2
+    rm -rf "$R"; mkdir -p "$VD/boot/lib" "$R/w" "$R/nm" || exit 1
+    printf '#!/bin/sh\n' > "$VD/boot/veradroid.sh" || exit 1
+    cp "$TOP/host/kobo/boot/lib/common.sh" "$VD/boot/lib/common.sh" || exit 1
+    : > "$VD/boot/lib/kobo.sh" || exit 1
+    printf 'framework_start() { echo restored > "%s/fw-restored"; }\n' "$R" > "$VD/boot/lib/framework.sh" || exit 1
+    cat > "$VD/boot/stop.sh" <<EOF
+#!/bin/sh
+mkdir -p "$R/w/fw"
+exit 0
+EOF
+    chmod 755 "$VD/boot/stop.sh" || exit 1
+    sleep 300 & live=$!
+    trap 'kill "$live" 2>/dev/null || true' EXIT
+    echo "$live" > "$R/w/pid" || exit 1
+    printf '%s\n' "$VD" > "$R/w/instance" || exit 1
+    printf '/dev/loop0 %s/sys ext4 rw 0 0\n' "$VD" > "$R/mounts" || exit 1
+    UNINSTALL_NO_STAGE=1 VD=$VD W=$R/w NM_FILE=$R/nm/Veradroid-Libra2 \
+        KO_PLUGIN_DIR=$R/ko/Veradroid-Libra2.koplugin README_FILE=$R/README-INSTALL.txt \
+        CONFIRM_FILE=$R/confirm MOUNTS_FILE=$R/mounts \
+        sh "$UNIN" --yes >"$R/out" 2>&1
+    [ $? -eq 1 ] || exit 1
+    [ -f "$R/fw-restored" ] || exit 1
+    [ -d "$VD" ] && [ -d "$R/w" ] || exit 1
+    exit 0
+)
+if check_c_uninstall_barrier_restore; then
+    ok "R3 uninstall.sh fixture: hard-barrier exit restores Nickel from cleanup() (framework_start) while keeping \$VD and shared \$W"
+else
+    fail "R3 uninstall.sh fixture: cleanup() did not restore Nickel on barrier failure"
 fi
 
 # 9. Development version bump: only the -kobo-* platform suffix is stripped and the

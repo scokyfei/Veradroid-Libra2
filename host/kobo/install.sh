@@ -78,6 +78,7 @@ fi
 
 # 3. Ensure executable permissions
 chmod 755 "$VD/bin/"* "$VD/boot/"*.sh "$VD/install.sh" 2>/dev/null || true
+[ -f "$VD/launch.sh" ] && chmod 755 "$VD/launch.sh" 2>/dev/null || true
 mkdir -p "$VD/apps" "$VD/fonts" "$VD/logs" "$VD/screensaver" "$VD/state" "$VD/update"
 
 # 4. Install entry points (NickelMenu & KOReader)
@@ -141,20 +142,56 @@ if [ ! -f "$IMG" ]; then
 else
     echo "Mode:        INCREMENTAL UPGRADE (preserving existing $IMG & all user data)"
     if [ -f "$VD/rootfs.tar.gz" ]; then
-        # Check whether rootfs changed
+        # Check whether rootfs changed. Never delete the tarball unless the probe
+        # succeeded (or a verified upgrade completed): it may be the only copy.
         want_sha=$(sha256sum "$VD/rootfs.tar.gz" 2>/dev/null | awk '{print $1}')
         have_sha=
-        if mount -t ext4 -o loop,ro "$IMG" "$VD/sys" 2>/dev/null; then
-            have_sha=$(cat "$VD/sys/rootfs.sha256" 2>/dev/null | tr -cd '0-9a-f')
-            umount "$VD/sys" 2>/dev/null || true
+        probe_ok=0
+        legacy_ok=0
+        fsck_ok=1
+        sys_mounted=0
+        if [ -f "${MOUNTS_FILE:-/proc/mounts}" ] &&
+            awk -v m="$VD/sys" '$2 == m { found = 1 } END { exit !found }' \
+                "${MOUNTS_FILE:-/proc/mounts}" 2>/dev/null; then
+            sys_mounted=1
         fi
-        if [ -n "$want_sha" ] && [ -n "$have_sha" ] && [ "$want_sha" != "$have_sha" ]; then
-            echo "Detected updated rootfs.tar.gz — upgrading rootfs while keeping /data ..."
-            sh "$VD/boot/init-sysimg.sh" --upgrade-rootfs "$VD/rootfs.tar.gz"
+        if [ "$sys_mounted" = 1 ]; then
+            echo "WARNING: $VD/sys is still mounted; skipping e2fsck/probe and keeping $VD/rootfs.tar.gz untouched." >&2
         else
-            echo "Android rootfs unchanged — keeping existing system image and /data."
+            if [ -x "$VD/bin/e2fsck" ]; then
+                fsck_rc=0
+                "$VD/bin/e2fsck" -p "$IMG" >/dev/null 2>&1 || fsck_rc=$?
+                if [ "$fsck_rc" -ge 4 ]; then
+                    echo "WARNING: e2fsck -p failed on $IMG (rc=$fsck_rc); skipping rootfs probe." >&2
+                    fsck_ok=0
+                fi
+            fi
+            if [ "$fsck_ok" = 1 ] && mount -t ext4 -o loop,ro "$IMG" "$VD/sys" 2>/dev/null; then
+                probe_ok=1
+                have_sha=$(cat "$VD/sys/rootfs.sha256" 2>/dev/null | tr -cd '0-9a-f')
+                if [ -e "$VD/sys/rootfs/init" ]; then
+                    legacy_ok=1
+                fi
+                umount "$VD/sys" 2>/dev/null || true
+            fi
         fi
-        rm -f "$VD/rootfs.tar.gz"
+        if [ "$probe_ok" = 0 ]; then
+            [ "$sys_mounted" = 1 ] ||
+                echo "WARNING: could not probe $IMG; keeping $VD/rootfs.tar.gz for a later retry." >&2
+        elif [ -n "$want_sha" ] && [ -n "$have_sha" ] && [ "$want_sha" != "$have_sha" ]; then
+            echo "Detected updated rootfs.tar.gz — upgrading rootfs while keeping /data ..."
+            if sh "$VD/boot/init-sysimg.sh" --upgrade-rootfs "$VD/rootfs.tar.gz"; then
+                rm -f "$VD/rootfs.tar.gz"
+            else
+                echo "WARNING: rootfs upgrade failed; keeping $VD/rootfs.tar.gz for a later retry." >&2
+            fi
+        elif { [ -n "$want_sha" ] && [ -n "$have_sha" ] && [ "$want_sha" = "$have_sha" ]; } ||
+            { [ -z "$have_sha" ] && [ "$legacy_ok" = 1 ]; }; then
+            echo "Android rootfs unchanged — keeping existing system image and /data."
+            rm -f "$VD/rootfs.tar.gz"
+        else
+            echo "WARNING: Android rootfs state is inconclusive; keeping $VD/rootfs.tar.gz for a later retry." >&2
+        fi
     fi
     echo "Incremental upgrade complete! Launch from NickelMenu or KOReader."
 fi

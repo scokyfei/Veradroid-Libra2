@@ -111,7 +111,7 @@ for b in $REQ_BINS; do
     printf '  OK  %-28s <- %s\n' "$b" "$p"
 done
 
-for s in "$TOP"/host/kobo/install.sh "$TOP"/host/kobo/boot/*.sh "$TOP"/host/kobo/boot/lib/*.sh \
+for s in "$TOP"/host/kobo/install.sh "$TOP"/host/kobo/launch.sh "$TOP"/host/kobo/boot/*.sh "$TOP"/host/kobo/boot/lib/*.sh \
          "$TOP"/tools/kobo/weread-speed-profile.sh "$TOP"/tools/kobo/compile-boot-nodebug.sh; do
     [ -f "$s" ] || continue
     sh -n "$s" || { echo "build-release: shell syntax error in $s" >&2; exit 2; }
@@ -129,6 +129,7 @@ stage_common() {
     # Host scripts & configs + open-source compliance notices
     cp "$TOP/host/kobo/VERSION" "$vd/VERSION"
     cp "$TOP/host/kobo/install.sh" "$vd/install.sh"
+    cp "$TOP/host/kobo/launch.sh" "$vd/launch.sh"
     for lf in LICENSE NOTICE THIRD_PARTY.md; do
         [ -f "$TOP/$lf" ] && cp "$TOP/$lf" "$vd/$lf"
     done
@@ -169,7 +170,7 @@ Veradroid-Libra2 — 离线升级目录
 EOF
 
     # Permissions
-    chmod 755 "$vd/install.sh" "$vd/boot/"*.sh "$vd/boot/lib/localupdate.sh"
+    chmod 755 "$vd/install.sh" "$vd/launch.sh" "$vd/boot/"*.sh "$vd/boot/lib/localupdate.sh"
     chmod 755 "$vd/bin/veradroid-epd" "$vd/bin/veradroid-input" "$vd/bin/pivot_init" \
               "$vd/bin/vdlmk" "$vd/bin/vdloopdio" "$vd/bin/vdmkswap" "$vd/bin/vdnocap" \
               "$vd/bin/vdsqueeze" "$vd/bin/vdwdhold" "$vd/bin/vdwifiscan" "$vd/bin/e2fsck" "$vd/bin/mke2fs" "$vd/bin/resize2fs" \

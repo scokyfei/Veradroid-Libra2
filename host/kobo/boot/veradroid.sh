@@ -67,15 +67,41 @@ start_helpers() {
     host_oom_protect
 }
 
+# Direct veradroid.sh starts (old NickelMenu entry, SSH) bypass launch.sh: make
+# them recover a half-applied upgrade or refuse to boot it.
+recover_pending_upgrade() {
+    [ -f "$VD/state/upgrade.in_progress" ] || return 0
+    t "init: upgrade.in_progress present; recovering before boot"
+    _up_rc=0
+    if [ -f "$VD/boot/lib/localupdate.sh" ]; then
+        sh "$VD/boot/lib/localupdate.sh" recover --quiet 2>/dev/null || _up_rc=$?
+    else
+        _up_rc=1
+    fi
+    if [ "$_up_rc" != 0 ] || [ -f "$VD/state/upgrade.in_progress" ]; then
+        if [ -f "$VD/state/upgrade.bak/boot/lib/localupdate.sh" ]; then
+            t "init: retrying recovery with upgrade.bak/boot/lib/localupdate.sh"
+            VD="$VD" sh "$VD/state/upgrade.bak/boot/lib/localupdate.sh" recover --quiet 2>/dev/null || true
+        fi
+    fi
+    if [ -f "$VD/state/upgrade.in_progress" ]; then
+        t "init: upgrade recovery failed; refusing to boot a half-applied payload"
+        splash "VeraDroid：上次升级中断恢复失败，请通过 USB 重装" 32 || true
+        sleep 5
+        framework_paused && framework_start
+        exit 1
+    fi
+}
+
 P=$(cat "$W/pid" 2>/dev/null)
 if [ -n "$P" ] && kill -0 "$P" 2>/dev/null; then
     cur_vd=$(cat "$W/vd" 2>/dev/null || true)
     if [ -n "$cur_vd" ] && [ "$cur_vd" != "$VD" ]; then
         t "switching instance ($cur_vd -> $VD): stopping previous instance cleanly"
         if [ -f "$cur_vd/boot/stop.sh" ]; then
-            sh "$cur_vd/boot/stop.sh" >/dev/null 2>&1 || true
+            VD="$cur_vd" sh "$cur_vd/boot/stop.sh" >/dev/null 2>&1 || true
         else
-            sh "$VD/boot/stop.sh" >/dev/null 2>&1 || true
+            VD="$cur_vd" sh "$VD/boot/stop.sh" >/dev/null 2>&1 || true
         fi
     elif [ ! -f "$W/frozen" ] && ! framework_paused && [ ! -d "$W/starting" ]; then
         t "inconsistent state (android running without paused kobo ui), restarting cleanly"
@@ -96,13 +122,22 @@ if ! mkdir "$W/starting" 2>/dev/null; then
     t "stale start lock (pid ${op:-?}), taking over"
 fi
 echo $$ > "$W/starting/pid"
-trap '
+# Once display_start/container_start hand off to stop.sh, stop.sh owns $SYS
+# teardown. Before that, every early failure exit must release the ext4 image.
+BOOT_HANDED_OFF=0
+veradroid_early_cleanup() {
     boot_rc=$?
     if [ "$boot_rc" -ne 0 ]; then log_persist; fi
+    if [ "$BOOT_HANDED_OFF" = 0 ]; then
+        storage_umount 2>/dev/null || true
+        _ve_inst=$(cat "$W/instance" 2>/dev/null || true)
+        [ "$_ve_inst" = "$VD" ] && rm -f "$W/instance" 2>/dev/null || true
+    fi
     rm -f "$W/starting/pid"
     rmdir "$W/starting" 2>/dev/null
     exit "$boot_rc"
-' 0
+}
+trap 'veradroid_early_cleanup' 0
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -118,6 +153,7 @@ while [ -n "$sp" ] && [ "$sp" != "$$" ] && [ "$sp" != "$PPID" ] && kill -0 "$sp"
 done
 
 sh "$VD/boot/stop.sh" --stale >/dev/null 2>&1 || true
+recover_pending_upgrade
 
 # 1. Auto-apply pending offline upgrade ZIP in $VD/update/ before booting
 if [ -z "${VERADROID_NO_AUTOUPDATE:-}" ] && [ -f "$VD/boot/lib/localupdate.sh" ]; then
@@ -136,6 +172,7 @@ if [ -z "${VERADROID_NO_AUTOUPDATE:-}" ] && [ -f "$VD/boot/lib/localupdate.sh" ]
         break
     done
 fi
+recover_pending_upgrade
 
 # 2. First-boot auto-init (fresh install) OR staged rootfs upgrade (full bundle extracted over existing install)
 if [ -f "$VD/rootfs.tar.gz" ]; then
@@ -145,8 +182,16 @@ if [ -f "$VD/rootfs.tar.gz" ]; then
         need_init=1
         init_mode=fresh
     else
-        # Existing veradroid-sys.img: skip rootfs re-extraction when SHA-256 already matches
-        storage_mount 2>/dev/null || true
+        # Existing veradroid-sys.img: skip rootfs re-extraction when SHA-256 already
+        # matches. Never trust rootfs.sha256 (or a legacy rootfs/init) unless the
+        # image mounts cleanly: a corrupt ext4 rejected by e2fsck must NOT fall
+        # through to init-sysimg.sh --upgrade-rootfs, which would rw-mount it.
+        if ! storage_mount 2>/dev/null; then
+            t "init: storage_mount failed while checking rootfs.tar.gz; refusing unverified rootfs upgrade"
+            splash "VeraDroid：系统镜像挂载/校验失败，已拒绝未验证的 rootfs 升级" 34 || true
+            sleep 5
+            exit 1
+        fi
         want_sha=$(sha256sum "$VD/rootfs.tar.gz" 2>/dev/null | awk '{print $1}')
         have_sha=$(cat "$SYS/rootfs.sha256" 2>/dev/null | tr -cd '0-9a-f')
         if [ -n "$want_sha" ] && [ "$want_sha" = "$have_sha" ]; then
@@ -160,6 +205,7 @@ if [ -f "$VD/rootfs.tar.gz" ]; then
         else
             need_init=1
             init_mode=upgrade
+            storage_umount 2>/dev/null || true
         fi
     fi
     if [ "$need_init" = 1 ]; then
@@ -180,17 +226,40 @@ if [ -f "$VD/rootfs.tar.gz" ]; then
         fi
         if [ "$init_rc" != 0 ]; then
             t "init: init-sysimg.sh failed (rc=$init_rc)"
-            if [ "$init_rc" = 21 ]; then
-                splash "VeraDroid 安装失败：Kobo 存储空间不足（至少需要 2.3 GB 可用空间）" 32 || true
+            if [ "$init_mode" = upgrade ]; then
+                # Post-swap failure: the new rootfs is in place but half-configured.
+                # Keep the tarball for a retry and NEVER boot this image.
+                if [ "$init_rc" = 23 ]; then
+                    splash "VeraDroid：rootfs 升级中断，请重启重试（代码 23）" 32 || true
+                    sleep 6
+                    framework_start
+                    exit 1
+                fi
+                # Pre-swap failure (22 low space, 4 e2fsck, 3 bad tar, ENOSPC...):
+                # the old rootfs is intact. Rename the tarball so later boots do
+                # not retry it forever, then continue booting the old rootfs.
+                mv -f "$VD/rootfs.tar.gz" "$VD/rootfs.tar.gz.failed" 2>/dev/null || true
+                if [ "$init_rc" = 22 ]; then
+                    splash "镜像剩余空间不足，已保留原系统继续启动" 32 || true
+                else
+                    splash "rootfs 升级失败（代码 $init_rc），已保留原系统继续启动" 32 || true
+                fi
+                sleep 4
             else
-                splash "VeraDroid 系统镜像初始化失败（代码 $init_rc），详见 logs/veradroid.log" 32 || true
+                if [ "$init_rc" = 21 ]; then
+                    splash "VeraDroid 安装失败：Kobo 存储空间不足（至少需要 2.3 GB 可用空间）" 32 || true
+                else
+                    splash "VeraDroid 系统镜像初始化失败（代码 $init_rc），详见 logs/veradroid.log" 32 || true
+                fi
+                sleep 6
+                framework_start
+                exit 1
             fi
-            sleep 6
-            framework_start
-            exit 1
         fi
-        rm -f "$VD/rootfs.tar.gz"
-        t "init: system image ready, continuing boot"
+        if [ "$init_rc" = 0 ]; then
+            rm -f "$VD/rootfs.tar.gz"
+            t "init: system image ready, continuing boot"
+        fi
     fi
 fi
 
@@ -200,17 +269,19 @@ ST_START=1 storage_mount || { t "storage_mount failed"; splash "VeraDroid：系�
 vd_art_stack
 settings_load
 APP=${1:-$SYSTEM_APP}
-kmod_load     || { t "kmod_load failed"; splash "VeraDroid：内核模块加载失败 ($(uname -r))" 34; sleep 4; framework_paused && framework_start; exit 1; }
-[ -d "$R" ] && [ -e "$R/init" ] || { t "no Android rootfs at $R"; splash "VeraDroid：未找到 Android 系统镜像，请使用完整安装包" 34; sleep 4; framework_paused && framework_start; exit 1; }
+kmod_load     || { t "kmod_load failed"; splash "VeraDroid：内核模块加载失败 ($(uname -r))" 34; sleep 4; framework_paused && framework_start; storage_umount 2>/dev/null || true; exit 1; }
+[ -d "$R" ] && [ -e "$R/init" ] || { t "no Android rootfs at $R"; splash "VeraDroid：未找到 Android 系统镜像，请使用完整安装包" 34; sleep 4; framework_paused && framework_start; storage_umount 2>/dev/null || true; exit 1; }
 
 FRAMEWORK_AFTER_SAVE='splash_begin 正在准备 3'
-framework_stop || { t "cannot pause kobo ui"; exit 1; }
+framework_stop || { t "cannot pause kobo ui"; storage_umount 2>/dev/null || true; exit 1; }
 [ -f "$W/splash.on" ] || splash_begin 正在准备 3
 splash_update 12
 
 display_prepare
 kfb_sleep_flag_set
 rm -f "$W/epd.restarts" "$W/input.restarts"
+# stop.sh owns teardown from here on (display/container handoff).
+BOOT_HANDED_OFF=1
 display_start || { t "display_start failed"; sh "$VD/boot/stop.sh" >/dev/null 2>&1; exit 1; }
 settings_publish
 type appprof_publish >/dev/null 2>&1 && appprof_publish
@@ -236,6 +307,7 @@ zram_on
 slim_apply
 readahead_on
 net_setup
+printf '%s\n' "$VD" > "$W/instance" 2>/dev/null || true
 echo "$VD" > "$W/vd"
 container_start || { sh "$VD/boot/stop.sh" >/dev/null 2>&1; exit 1; }
 bat_baseline

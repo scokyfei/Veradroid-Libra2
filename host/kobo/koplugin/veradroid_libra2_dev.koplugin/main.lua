@@ -16,6 +16,7 @@ local VeraDroidLibra2Dev = WidgetContainer:extend {
 
 local VD = "/mnt/onboard/.adds/veradroid-libra2-dev"
 local BOOT = VD .. "/boot/veradroid.sh"
+local LAUNCH = VD .. "/launch.sh"
 local STOP = VD .. "/boot/stop.sh"
 local UNINSTALL = VD .. "/boot/uninstall.sh"
 
@@ -87,9 +88,10 @@ function VeraDroidLibra2Dev:addToMainMenu(menu_items)
 end
 
 function VeraDroidLibra2Dev:startVeraDroid()
-    if not fileExists(BOOT) then
+    local launch = fileExists(LAUNCH) and LAUNCH or BOOT
+    if not fileExists(launch) then
         UIManager:show(InfoMessage:new {
-            text = "未找到开发版启动脚本：\n" .. BOOT,
+            text = "未找到开发版启动脚本：\n" .. launch,
         })
         return
     end
@@ -98,7 +100,7 @@ function VeraDroidLibra2Dev:startVeraDroid()
         timeout = 2,
     })
     pcall(function() UIManager:forceRePaint() end)
-    os.execute("setsid /bin/sh " .. BOOT .. " home </dev/null >/dev/null 2>&1 &")
+    os.execute("setsid /bin/sh " .. launch .. " home </dev/null >/dev/null 2>&1 &")
 end
 
 function VeraDroidLibra2Dev:confirmUninstall()

@@ -32,6 +32,41 @@ while [ -n "$_ap" ] && [ "$_ap" -gt 1 ] && [ $_d -lt 16 ]; do
 done
 is_ancestor() { case "$ANCESTORS" in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
+# A stale $W/pid may have been reused by Nickel/KOReader. Only the real
+# pre-pivot container/namespace leader may be PGID-killed.
+cpid_is_veradroid() {
+    _cv=$1
+    [ -n "$_cv" ] || return 1
+    [ -r "/proc/$_cv/cmdline" ] || return 1
+    _cc=$(tr '\000' ' ' < "/proc/$_cv/cmdline" 2>/dev/null) || _cc=
+    case "$_cc" in
+        *--in-chroot*|*pivot_init*|*/system/bin/init*|*"busybox unshare"*) return 0 ;;
+    esac
+    case "$_cc" in
+        "/init "|"/init") return 0 ;;
+    esac
+    _ns=$(readlink "/proc/$_cv/ns/mnt" 2>/dev/null) || _ns=
+    _ns1=$(readlink /proc/1/ns/mnt 2>/dev/null) || _ns1=
+    [ -n "$_ns" ] && [ "$_ns" != "$_ns1" ] || return 1
+    if [ -n "${croot:-}" ]; then
+        # croot is a stat -L %d:%i root identity (see chroot_root), not a path.
+        _rt=$(stat -L -c '%d:%i' "/proc/$_cv/root/." 2>/dev/null) || _rt=
+        [ -n "$_rt" ] && [ "$_rt" = "$croot" ] && return 0
+    fi
+    _cst=$(cat "/proc/$_cv/stat" 2>/dev/null) || return 1
+    _cpg=$(printf '%s\n' "${_cst##*) }" | awk '{print $3}')
+    [ "$_cpg" = "$_cv" ] && return 0
+    return 1
+}
+
+# Only the instance that owns this stop (never --stale) may clear $W/instance.
+stop_clear_instance() {
+    [ -z "$STALE" ] || return 0
+    [ -f "$W/instance" ] || return 0
+    [ "$(cat "$W/instance" 2>/dev/null || true)" = "$VD" ] || return 0
+    rm -f "$W/instance" 2>/dev/null || true
+}
+
 if [ -z "$STALE" ]; then
     echo $$ > /tmp/veradroid-stop.pid
     trap 'rm -f /tmp/veradroid-stop.pid' EXIT
@@ -90,7 +125,32 @@ fi
 # HALL_COVER=0 only applies to VeraDroid's mem suspend; Nickel's SleepCover must always work again.
 [ -w /sys/devices/platform/gpio-keys/Hall.deepslp_wake_en ] && echo 1 > /sys/devices/platform/gpio-keys/Hall.deepslp_wake_en 2>/dev/null || true
 
+# The pre-pivot namespace shell is a session/process-group leader: container.sh
+# launches it via `setsid busybox unshare -m ...`. Read it BEFORE removing pid.
+cpid=$(cat "$W/pid" 2>/dev/null || true)
+case "$cpid" in ''|*[!0-9]*|0|1) cpid= ;; esac
+[ -n "$cpid" ] && [ "$cpid" -gt 1 ] 2>/dev/null || cpid=
+[ "$cpid" = "$$" ] && cpid=
+
 rm -f "$W/fwd.id" "$W/epd.log" "$W/pid" "$W/frozen" "$W/saver_frozen" "$W/saver_nofreeze" "$W/sleeping" "$W/wake.ts" "$W/fl.dimmed" "$W/resolv.conf" "$W/input.log" "$W/input.err" "$W/power.fifo"
+stop_clear_instance
+
+# Kill the entire pre-pivot namespace process group first, so a slow sqlite/WAL
+# operation cannot continue to pivot_init behind Nickel's back after stop.sh.
+if [ -n "$cpid" ] && kill -0 "$cpid" 2>/dev/null; then
+    if cpid_is_veradroid "$cpid"; then
+        kill -CONT "-$cpid" 2>/dev/null || kill -CONT "$cpid" 2>/dev/null || true
+        kill -9 "-$cpid" 2>/dev/null || kill -9 "$cpid" 2>/dev/null || true
+        _cw=0
+        while [ "$_cw" -lt 20 ] && kill -0 "$cpid" 2>/dev/null; do
+            usleep 100000 2>/dev/null || sleep 0.1 2>/dev/null || sleep 1
+            _cw=$((_cw + 1))
+        done
+        t "stop: killed pre-pivot namespace process group $cpid"
+    else
+        t "stop: skipping stale/non-veradroid pid $cpid"
+    fi
+fi
 
 # Kill all Android container processes sharing the rootfs mount
 i=0

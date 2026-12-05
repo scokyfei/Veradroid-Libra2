@@ -56,9 +56,27 @@ if [ ! -f "$IMG" ]; then
     mv -f "$IMG.tmp" "$IMG"
 fi
 
+# Journal replay / corruption check BEFORE any rw mount. A brand-new image was
+# just formatted by mke2fs (FRESH_IMG=1), but every existing image (upgrade or
+# non-upgrade mode) preserves /data and is rw-mounted, so it must be checked.
+# e2fsck -p exits 0/1 when clean or corrected; >=4 means it could not fix it.
+if [ "$FRESH_IMG" = 0 ] && [ -x "$VD/bin/e2fsck" ]; then
+    fsck_rc=0
+    "$VD/bin/e2fsck" -p "$IMG" >>"$VD/logs/fsck.log" 2>&1 || fsck_rc=$?
+    echo "-- $(date) init-sysimg e2fsck rc=$fsck_rc" >>"$VD/logs/fsck.log"
+    if [ "$fsck_rc" -ge 4 ]; then
+        echo "init-sysimg: e2fsck -p failed (rc=$fsck_rc); refusing to rw-mount $IMG" >&2
+        exit 4
+    fi
+fi
+
 echo "[init-sysimg] mounting $IMG -> $MP ..."
 mount -t ext4 -o loop,rw,noatime "$IMG" "$MP"
-trap 'sync; umount "$MP" 2>/dev/null || umount -l "$MP" 2>/dev/null || true' EXIT
+ROOTFS_SWAPPED=0
+# Clean a half-extracted rootfs.new before sync/umount. A failure after the new
+# rootfs was moved into place is post-swap: report the distinct exit code 23 so
+# veradroid.sh keeps the tarball and refuses to boot the half-configured image.
+trap 'rc=$?; rm -rf "$MP/rootfs.new" 2>/dev/null || true; sync; umount "$MP" 2>/dev/null || umount -l "$MP" 2>/dev/null || true; if [ "$rc" -ne 0 ] && [ "$ROOTFS_SWAPPED" = 1 ]; then exit 23; fi' EXIT
 
 for rel in media/0/Books local/tmp cache; do
     safe_path_no_symlink "$MP/data" "$rel" || {
@@ -70,6 +88,22 @@ done
 # Recover an interrupted swap before extracting again.
 if [ -e "$MP/rootfs.old" ] && [ ! -e "$MP/rootfs" ]; then
     mv "$MP/rootfs.old" "$MP/rootfs"
+fi
+
+# Refuse a rootfs upgrade that cannot possibly fit, BEFORE touching the existing
+# rootfs. The check runs inside the mounted ext4 so it measures the real target.
+if [ "$UPGRADE_ONLY" = 1 ]; then
+    free_mb=$(df -kP "$MP" 2>/dev/null | awk 'NR==2 {print int($4 / 1024)}')
+    ROOTFS_MIN_FREE_MB=${ROOTFS_MIN_FREE_MB:-220}
+    case "$free_mb" in
+        ''|*[!0-9]*) ;;
+        *)
+            if [ "$free_mb" -lt "$ROOTFS_MIN_FREE_MB" ]; then
+                echo "init-sysimg: insufficient space inside $IMG for rootfs upgrade (${free_mb}MB free, need ${ROOTFS_MIN_FREE_MB}MB)" >&2
+                exit 22
+            fi
+            ;;
+    esac
 fi
 
 echo "[init-sysimg] extracting $ROOTFS_TAR ..."
@@ -84,8 +118,18 @@ for required in init system/build.prop system/bin/sh; do
     fi
 done
 rm -rf "$MP/rootfs.old"
+# Mark the sha as pending BEFORE the swap. A power cut after this point leaves
+# have_sha=pending (non-empty, non-matching), so veradroid.sh/install.sh can
+# never take the legacy [ -z "$have_sha" ] shortcut and delete rootfs.tar.gz.
+if [ "$UPGRADE_ONLY" = 1 ] || [ -e "$MP/rootfs" ]; then
+    if ! { echo "pending" > "$MP/rootfs.sha256" && sync; }; then
+        exit 3
+    fi
+fi
 if [ -e "$MP/rootfs" ]; then mv "$MP/rootfs" "$MP/rootfs.old"; fi
-if ! mv "$MP/rootfs.new" "$MP/rootfs"; then
+if mv "$MP/rootfs.new" "$MP/rootfs"; then
+    ROOTFS_SWAPPED=1
+else
     if [ -e "$MP/rootfs.old" ]; then mv "$MP/rootfs.old" "$MP/rootfs"; fi
     exit 3
 fi

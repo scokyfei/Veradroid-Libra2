@@ -8,6 +8,7 @@
 # or manually via:
 #   sh /mnt/onboard/.adds/Veradroid-Libra2/boot/lib/localupdate.sh check
 #   sh /mnt/onboard/.adds/Veradroid-Libra2/boot/lib/localupdate.sh install [--force] [--quiet] [--allow-unsigned]
+#   sh /mnt/onboard/.adds/Veradroid-Libra2/boot/lib/localupdate.sh recover [--quiet]
 # --allow-unsigned is a manual SSH rescue override ONLY; veradroid.sh / offlineupd never pass it.
 #
 # Preserves 100% of user data: veradroid-sys.img (/data), settings.conf,
@@ -21,6 +22,7 @@ LOCK=$W/localupdate.lock
 UPD=$VD/update
 STAGE=$VD/state/update.stage
 BAK=$VD/state/upgrade.bak
+INPROG=$VD/state/upgrade.in_progress
 LOG=$VD/logs/localupdate.log
 NM_DIR=/mnt/onboard/.adds/nm
 KO_PLUGINS=/mnt/onboard/.adds/koreader/plugins
@@ -43,6 +45,180 @@ done
 
 lg() { echo "[$(date '+%F %T')] $*" 2>/dev/null >> "$LOG" || true; }
 say() { [ "$QUIET" = 1 ] || echo "$*"; lg "$*"; }
+
+# Files/directories replaced by an upgrade. Defined before recover_interrupted()
+# so an interrupted install can roll back to the intact $BAK copy.
+payload='boot bin models kmod koplugin nm seed rootfs.tar.gz install.sh launch.sh LICENSE NOTICE THIRD_PARTY.md'
+metadata='manifest.json VERSION'
+
+vfat_copy_dir() {
+    mkdir -p "$2" && cp -rf "$1/." "$2/"
+}
+
+vfat_copy_item() {
+    if [ -d "$1" ]; then
+        vfat_copy_dir "$1" "$2"
+    else
+        [ ! -d "$2" ] && cp -f "$1" "$2"
+    fi
+}
+
+# Publish launch.sh without ever unlinking the live copy: stage, sync, rename.
+install_launch_atomic() {
+    [ -f "$1" ] || return 1
+    if ! cp -f "$1" "$VD/launch.sh.tmp"; then
+        rm -f "$VD/launch.sh.tmp" 2>/dev/null || true
+        return 1
+    fi
+    if ! chmod 755 "$VD/launch.sh.tmp" || ! sync; then
+        rm -f "$VD/launch.sh.tmp" 2>/dev/null || true
+        return 1
+    fi
+    if ! mv -f "$VD/launch.sh.tmp" "$VD/launch.sh"; then
+        rm -f "$VD/launch.sh.tmp" 2>/dev/null || true
+        return 1
+    fi
+    sync
+}
+
+# A boot/ tree is only usable with the launcher plus both libraries. Keep this
+# predicate identical to host/kobo/launch.sh's boot_complete().
+boot_complete() {
+    [ -n "$1" ] &&
+        [ -f "$1/veradroid.sh" ] &&
+        [ -f "$1/lib/common.sh" ] &&
+        [ -f "$1/lib/localupdate.sh" ] &&
+        sh -n "$1/veradroid.sh" 2>/dev/null &&
+        sh -n "$1/lib/common.sh" 2>/dev/null &&
+        sh -n "$1/lib/localupdate.sh" 2>/dev/null
+}
+
+# Put the external NickelMenu/KOReader entries back from $BAK. A half-applied
+# upgrade may already have published entries that belong to the new payload;
+# recovery/rollback must restore the matching old entries too.
+restore_external_entries_from_bak() {
+    if [ -d "$NM_DIR" ] && [ -f "$BAK/nm/Veradroid-Libra2" ]; then
+        _re_tmp="$NM_DIR/Veradroid-Libra2.recover.$$"
+        if ! cp -f "$BAK/nm/Veradroid-Libra2" "$_re_tmp" 2>/dev/null ||
+            ! mv -f "$_re_tmp" "$NM_DIR/Veradroid-Libra2" 2>/dev/null; then
+            rm -f "$_re_tmp" 2>/dev/null || true
+            lg "recovery failed: cannot restore $NM_DIR/Veradroid-Libra2"
+            return 1
+        fi
+    fi
+    if [ -d "$KO_PLUGINS" ] && [ -d "$BAK/koplugin/Veradroid-Libra2.koplugin" ]; then
+        _re_plugin=$KO_PLUGINS/Veradroid-Libra2.koplugin
+        rm -rf "$_re_plugin.new" "$_re_plugin.old" || return 1
+        if ! vfat_copy_dir "$BAK/koplugin/Veradroid-Libra2.koplugin" "$_re_plugin.new"; then
+            rm -rf "$_re_plugin.new" 2>/dev/null || true
+            lg "recovery failed: cannot stage $KO_PLUGINS/Veradroid-Libra2.koplugin"
+            return 1
+        fi
+        if [ -e "$_re_plugin" ] && ! mv -f "$_re_plugin" "$_re_plugin.old"; then
+            rm -rf "$_re_plugin.new" 2>/dev/null || true
+            lg "recovery failed: cannot move aside $_re_plugin"
+            return 1
+        fi
+        if ! mv -f "$_re_plugin.new" "$_re_plugin"; then
+            [ ! -e "$_re_plugin.old" ] || mv -f "$_re_plugin.old" "$_re_plugin"
+            rm -rf "$_re_plugin.new" 2>/dev/null || true
+            lg "recovery failed: cannot install $_re_plugin"
+            return 1
+        fi
+        rm -rf "$_re_plugin.old"
+    fi
+    return 0
+}
+
+PRESERVE_STAGE=0
+
+# Recover from a crash/power loss during install. Two independent windows:
+#   1. boot/ was moved to $STAGE/boot.old but $STAGE/boot.new was never moved in.
+#   2. upgrade.in_progress exists: payload was partially applied after the backup.
+# $BAK is the only intact copy during window 2, so it is NEVER deleted here. If
+# any restore step fails, leave $BAK and $INPROG intact and fail loudly.
+recover_interrupted() {
+    if ! boot_complete "$VD/boot"; then
+        _ri_cand=
+        for _ri_try in "$STAGE/boot.old" "$BAK/boot"; do
+            if boot_complete "$_ri_try"; then
+                _ri_cand=$_ri_try
+                break
+            fi
+        done
+        if [ -n "$_ri_cand" ]; then
+            if rm -rf "$VD/boot" &&
+                mkdir -p "$VD/boot" &&
+                cp -rf "$_ri_cand/." "$VD/boot/" &&
+                chmod 755 "$VD/boot/"*.sh 2>/dev/null &&
+                sync; then
+                lg "recovered interrupted boot swap from $_ri_cand"
+            else
+                lg "recovery failed: cannot restore $VD/boot from $_ri_cand"
+                PRESERVE_STAGE=1
+                return 1
+            fi
+        else
+            lg "recovery: $VD/boot is incomplete and no boot.old/upgrade.bak candidate exists"
+        fi
+    fi
+
+    if [ -f "$INPROG" ]; then
+        if [ ! -d "$BAK" ] || [ ! -f "$BAK/boot/veradroid.sh" ]; then
+            lg "recovery: $INPROG present but $BAK is not a usable backup; leaving both intact"
+            PRESERVE_STAGE=1
+            return 1
+        fi
+        mkdir -p "$STAGE" 2>/dev/null || true
+        if [ -f "$BAK/VERSION" ]; then
+            if ! cp "$BAK/VERSION" "$STAGE/VERSION.recover" 2>/dev/null ||
+                ! mv -f "$STAGE/VERSION.recover" "$VD/VERSION" 2>/dev/null; then
+                lg "recovery failed: cannot restore VERSION from $BAK"
+                PRESERVE_STAGE=1
+                return 1
+            fi
+        elif ! rm -f "$VD/VERSION" 2>/dev/null; then
+            lg "recovery failed: cannot remove $VD/VERSION"
+            PRESERVE_STAGE=1
+            return 1
+        fi
+        sync
+        _ri_failed=
+        for _ri_item in $payload manifest.json; do
+            if [ "$_ri_item" = launch.sh ]; then
+                if [ -f "$BAK/launch.sh" ]; then
+                    install_launch_atomic "$BAK/launch.sh" || _ri_failed="$_ri_failed launch.sh"
+                elif ! rm -f "$VD/launch.sh"; then
+                    _ri_failed="$_ri_failed launch.sh"
+                fi
+                continue
+            fi
+            if ! rm -rf "$VD/$_ri_item"; then
+                _ri_failed="$_ri_failed $_ri_item"
+                continue
+            fi
+            if [ -e "$BAK/$_ri_item" ] && ! vfat_copy_item "$BAK/$_ri_item" "$VD/$_ri_item"; then
+                _ri_failed="$_ri_failed $_ri_item"
+            fi
+        done
+        sync
+        restore_external_entries_from_bak || _ri_failed="$_ri_failed external-entries"
+        if [ -n "$_ri_failed" ]; then
+            lg "recovery failed restoring:$_ri_failed (backup kept at $BAK)"
+            PRESERVE_STAGE=1
+            return 1
+        fi
+        sync
+        if ! rm -f "$INPROG" 2>/dev/null; then
+            lg "recovery failed: cannot remove $INPROG"
+            PRESERVE_STAGE=1
+            return 1
+        fi
+        sync
+        lg "recovered interrupted upgrade from $BAK"
+    fi
+    return 0
+}
 
 # Strip ONLY the Kobo platform suffix (-kobo-libra2 / -kobo-*). Pre-release tags
 # (-dev, -alpha*, -beta*, -rc*) are part of the version and are kept.
@@ -221,11 +397,28 @@ if [ "$MODE" = check ]; then
     exit 0
 fi
 
-[ "$MODE" = install ] || { echo "usage: localupdate.sh check | install [--force] [--quiet] [--allow-unsigned]"; exit 2; }
+[ "$MODE" = install ] || [ "$MODE" = recover ] ||
+    { echo "usage: localupdate.sh check | install [--force] [--quiet] [--allow-unsigned] | recover [--quiet]"; exit 2; }
 
-VD_COMMON_HELPERS_ONLY=1
-. "$VD/boot/lib/common.sh" || exit 1
-unset VD_COMMON_HELPERS_ONLY
+# Minimal lock fallback for `recover` when $VD/boot (and thus common.sh) is
+# missing: recover_interrupted() must still be able to restore boot.old. A real
+# common.sh (normal install / launch.sh path) overrides these two helpers.
+_pl_me=$$
+pid_lock_acquire() { mkdir "$1" 2>/dev/null && printf '%s\n' "$$" > "$1/pid" 2>/dev/null; }
+pid_lock_release() { [ "$(cat "$1/pid" 2>/dev/null)" = "$2" ] && rm -rf "$1"; }
+if [ -f "$VD/boot/lib/common.sh" ]; then
+    VD_COMMON_HELPERS_ONLY=1
+    # A non-interactive POSIX shell aborts when "." cannot open the file, so
+    # check -f first; only recover mode may proceed with the fallback helpers.
+    if ! . "$VD/boot/lib/common.sh" && [ "$MODE" != recover ]; then
+        echo "localupdate: cannot load $VD/boot/lib/common.sh" >&2
+        exit 1
+    fi
+    unset VD_COMMON_HELPERS_ONLY
+elif [ "$MODE" != recover ]; then
+    echo "localupdate: missing $VD/boot/lib/common.sh" >&2
+    exit 1
+fi
 mkdir -p "$W" || exit 1
 if ! pid_lock_acquire "$LOCK" 20 10; then
     say "另一个更新任务正在进行中。"
@@ -234,19 +427,31 @@ fi
 lock_pid=$_pl_me
 cleanup() {
     if [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$lock_pid" ]; then
-        rm -rf "$STAGE"
+        # Never remove a staging area that still holds the only recoverable boot/
+        # copy after a failed recovery.
+        [ "$PRESERVE_STAGE" = 1 ] || rm -rf "$STAGE"
         pid_lock_release "$LOCK" "$lock_pid" 2>/dev/null || true
     fi
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
-# Refuse live overwrite while Android container is running
+# Refuse live overwrite while Android container is running. This MUST run before
+# recovery: recover/install rewrite boot/, bin/ and kmod/ and must never touch
+# them underneath a live container.
 pid=$(cat "$W/pid" 2>/dev/null || true)
 if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
     say "VeraDroid 正在运行，请先停止后再应用升级包。"
     exit 1
 fi
+
+# Roll back a crash/power-loss interruption BEFORE install deletes $STAGE or
+# recreates $BAK. In recover mode this is the whole job.
+if [ "$MODE" = recover ]; then
+    recover_interrupted
+    exit $?
+fi
+recover_interrupted || exit 1
 
 # Honor the exact package cmd.sh verified (one-shot .target marker) before any
 # best-effort scan. This prevents a newer forged/unsigned zip from being picked.
@@ -497,21 +702,7 @@ for script in "$SRC"/boot/*.sh "$SRC"/boot/lib/*.sh; do
     sh -n "$script" || fail "启动脚本语法检查失败: ${script#"$SRC/"}"
 done
 
-vfat_copy_dir() {
-    mkdir -p "$2" && cp -rf "$1/." "$2/"
-}
-
-vfat_copy_item() {
-    if [ -d "$1" ]; then
-        vfat_copy_dir "$1" "$2"
-    else
-        [ ! -d "$2" ] && cp -f "$1" "$2"
-    fi
-}
-
 # Include a staged rootfs from a full bundle in the same backup.
-payload='boot bin models kmod koplugin nm seed rootfs.tar.gz install.sh LICENSE NOTICE THIRD_PARTY.md'
-metadata='manifest.json VERSION'
 items="$payload $metadata"
 rm -rf "$BAK" && mkdir -p "$BAK" || fail "无法创建回滚备份目录"
 for item in $items; do
@@ -520,6 +711,12 @@ for item in $items; do
     fi
 done
 sync || fail "无法同步回滚备份"
+
+# Commit marker: from this point on a power loss means "payload may be half
+# applied". It is removed only after the new VERSION is committed (or after a
+# complete rollback), so launch.sh/localupdate.sh can recover on the next tap.
+: > "$INPROG" || fail "无法写入升级提交标记"
+sync || fail "无法同步升级提交标记"
 
 rollback() {
     trap '' HUP INT TERM
@@ -534,14 +731,25 @@ rollback() {
     fi
     restore_failed=
     for item in $payload manifest.json; do
+        if [ "$item" = launch.sh ]; then
+            if [ -f "$BAK/launch.sh" ]; then
+                install_launch_atomic "$BAK/launch.sh" || restore_failed="$restore_failed launch.sh"
+            elif ! rm -f "$VD/launch.sh"; then
+                restore_failed="$restore_failed launch.sh"
+            fi
+            continue
+        fi
         if ! rm -rf "$VD/$item" ||
             { [ -e "$BAK/$item" ] && ! vfat_copy_item "$BAK/$item" "$VD/$item"; }; then
             lg "rollback failed for $item (backup: $BAK)"
             restore_failed="$restore_failed $item"
         fi
     done
+    restore_external_entries_from_bak || restore_failed="$restore_failed external-entries"
     sync
     [ -z "$restore_failed" ] || fail "$1；回滚失败:$restore_failed"
+    # Only clear the commit marker once the old payload is fully back in place.
+    rm -f "$INPROG" && sync || fail "$1；无法移除升级提交标记"
     fail "$1"
 }
 
@@ -564,6 +772,9 @@ for item in $payload; do
         rootfs.tar.gz)
             mv -f "$SRC/$item" "$VD/$item" || rollback "暂存 $item 失败"
             ;;
+        launch.sh)
+            install_launch_atomic "$SRC/$item" || rollback "复制 $item 失败"
+            ;;
         *)
             vfat_copy_item "$SRC/$item" "$VD/$item" || rollback "复制 $item 失败"
             ;;
@@ -583,6 +794,7 @@ fi
 
 chmod 755 "$VD/bin/"* "$VD/boot/"*.sh 2>/dev/null || true
 [ -f "$VD/install.sh" ] && chmod 755 "$VD/install.sh" 2>/dev/null || true
+[ -f "$VD/launch.sh" ] && chmod 755 "$VD/launch.sh" 2>/dev/null || true
 
 install_koreader_entry() {
     plugin=$KO_PLUGINS/Veradroid-Libra2.koplugin
@@ -629,6 +841,8 @@ for item in $metadata; do
         mv -f "$STAGE/$item.tmp" "$VD/$item" &&
         sync || rollback "无法提交 $item"
 done
+# VERSION + manifest are durable now; only then is the upgrade a committed fact.
+rm -f "$INPROG" && sync || rollback "无法移除升级提交标记"
 trap 'exit 1' HUP INT TERM
 rm -rf "$BAK" "$STAGE"
 rm -f "$ZIP" "$ZIP.sha256" 2>/dev/null || true

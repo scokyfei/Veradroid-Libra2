@@ -16,6 +16,7 @@ local VeradroidLibra2 = WidgetContainer:extend {
 
 local VD = "/mnt/onboard/.adds/Veradroid-Libra2"
 local BOOT = VD .. "/boot/veradroid.sh"
+local LAUNCH = VD .. "/launch.sh"
 local STOP = VD .. "/boot/stop.sh"
 local UNINSTALL = VD .. "/boot/uninstall.sh"
 
@@ -89,9 +90,10 @@ function VeradroidLibra2:addToMainMenu(menu_items)
 end
 
 function VeradroidLibra2:startVeraDroid()
-    if not fileExists(BOOT) then
+    local launch = fileExists(LAUNCH) and LAUNCH or BOOT
+    if not fileExists(launch) then
         UIManager:show(InfoMessage:new {
-            text = "未找到 Veradroid-Libra2 启动脚本：\n" .. BOOT,
+            text = "未找到 Veradroid-Libra2 启动脚本：\n" .. launch,
         })
         return
     end
@@ -103,7 +105,7 @@ function VeradroidLibra2:startVeraDroid()
         timeout = 3,
     })
     pcall(function() UIManager:forceRePaint() end)
-    os.execute("setsid /bin/sh " .. BOOT .. " home </dev/null >/dev/null 2>&1 &")
+    os.execute("setsid /bin/sh " .. launch .. " home </dev/null >/dev/null 2>&1 &")
 end
 
 function VeradroidLibra2:confirmUninstall()

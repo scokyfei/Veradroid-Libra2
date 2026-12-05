@@ -91,6 +91,8 @@ LOCK=$W/localupdate.lock
 LOCK_OWNED=0
 CLEAN_CONFIRM=0
 CLEAN_W=0
+FW_STAGE=
+NEED_FW_RESTORE=0
 
 release_lock() {
     [ "$LOCK_OWNED" = 1 ] || return 0
@@ -105,8 +107,12 @@ cleanup() {
     _rc=$?
     [ "$STAGED" = 1 ] && rm -f "$0" 2>/dev/null || true
     [ "$CLEAN_CONFIRM" = 1 ] && rm -f "$CONFIRM_FILE" 2>/dev/null || true
+    # Always restore Nickel if Android was stopped, even if the hard barrier or
+    # a failed deletion aborts the script before the normal restore point.
+    [ "$NEED_FW_RESTORE" = 1 ] && uninst_fw_restore
     release_lock
     [ "$CLEAN_W" = 1 ] && rm -rf "$W" 2>/dev/null || true
+    [ -z "$FW_STAGE" ] || rm -rf "$FW_STAGE" 2>/dev/null || true
     exit "$_rc"
 }
 trap cleanup EXIT
@@ -207,24 +213,106 @@ has_active_mounts() {
     awk -v vd="$VD" '$2 == vd || index($2, vd "/") == 1 { found = 1 } END { exit found ? 0 : 1 }' "$MOUNTS_FILE"
 }
 
-if pid_alive || has_active_mounts; then
+# Mounts owned by the OTHER side-by-side VeraDroid instance (release vs dev).
+has_other_instance_mounts() {
+    [ -f "$MOUNTS_FILE" ] || return 1
+    awk -v vd="$VD" '
+        $2 == vd || index($2, vd "/") == 1 { next }
+        {
+            i = index($2, "/.adds/")
+            if (!i) next
+            p = substr($2, i + 7)
+            split(p, a, "/")
+            if (a[1] ~ /^[Vv]eradroid-[Ll]ibra2/) found = 1
+        }
+        END { exit found ? 0 : 1 }
+    ' "$MOUNTS_FILE"
+}
+
+# Android is running under a DIFFERENT instance: its pid is alive, this instance
+# owns no mount, and either $W/instance names another install or $MOUNTS_FILE
+# shows a mount under another .adds/Veradroid-Libra2* path.
+other_instance_running() {
+    pid_alive || return 1
+    has_active_mounts && return 1
+    if [ -f "$W/instance" ]; then
+        _oi=$(cat "$W/instance" 2>/dev/null || true)
+        if [ -n "$_oi" ] && [ "$_oi" != "$VD" ]; then
+            return 0
+        fi
+    fi
+    has_other_instance_mounts
+}
+
+# This instance owns the running Android (mounts or a pid that is not another
+# instance's). Only then may uninstall.sh stop it.
+this_instance_running() {
+    has_active_mounts && return 0
+    pid_alive || return 1
+    other_instance_running && return 1
+    return 0
+}
+
+# Restore Nickel/KOReader from the libraries staged before $VD is deleted. Runs
+# in a subshell: sourcing common.sh resets W/VD/X, and on-device the original
+# $VD/bin/fbdepth would already be gone when framework_start needs it.
+uninst_fw_restore() {
+    [ "$NEED_FW_RESTORE" = 1 ] || return 0
+    # At most once: cleanup() may call this after the normal restore point.
+    NEED_FW_RESTORE=0
+    [ -n "$FW_STAGE" ] || return 0
+    [ -f "$FW_STAGE/lib/common.sh" ] && [ -f "$FW_STAGE/lib/framework.sh" ] || return 0
+    (
+        _uw=$W
+        _uvd=$VD
+        . "$FW_STAGE/lib/common.sh" || exit 1
+        W=$_uw
+        VD=$_uvd
+        X=$W/kfb
+        LOG=$W/veradroid.log
+        SYS=$VD/sys
+        R=$SYS/rootfs
+        [ -f "$FW_STAGE/lib/kobo.sh" ] && . "$FW_STAGE/lib/kobo.sh"
+        . "$FW_STAGE/lib/framework.sh" || exit 1
+        [ -x "$FW_STAGE/bin/fbdepth" ] && FBDEPTH=$FW_STAGE/bin/fbdepth
+        [ -x "$FW_STAGE/bin/fbink" ] && FBINK=$FW_STAGE/bin/fbink
+        framework_start
+    ) >/dev/null 2>&1 || true
+}
+
+# Stage everything needed to restore the Kobo UI after $VD is deleted, then stop
+# Android WITHOUT letting stop.sh restart Nickel (restarting marker), so SSH is
+# not dropped mid-delete and the UI returns only after the deletion is durable.
+trap '' HUP
+if this_instance_running; then
+    FW_STAGE=/tmp/vd-uninst-fw.$$
+    rm -rf "$FW_STAGE" 2>/dev/null || true
+    if mkdir -p "$FW_STAGE/lib" "$FW_STAGE/bin" 2>/dev/null; then
+        for _fl in common.sh kobo.sh framework.sh; do
+            [ -f "$VD/boot/lib/$_fl" ] && cp -f "$VD/boot/lib/$_fl" "$FW_STAGE/lib/$_fl" 2>/dev/null || true
+        done
+        for _fb in fbdepth fbink; do
+            [ -x "$VD/bin/$_fb" ] && cp -f "$VD/bin/$_fb" "$FW_STAGE/bin/$_fb" 2>/dev/null || true
+        done
+    fi
     if [ -f "$VD/boot/stop.sh" ]; then
         mkdir -p "$W" 2>/dev/null || true
         touch "$W/restarting" 2>/dev/null || true
         sh "$VD/boot/stop.sh" >/dev/null 2>&1 || true
         rm -f "$W/restarting" 2>/dev/null || true
+        if [ -d "$W/fw" ] && [ -f "$FW_STAGE/lib/common.sh" ] && [ -f "$FW_STAGE/lib/framework.sh" ]; then
+            NEED_FW_RESTORE=1
+        fi
     fi
 fi
 
 # Hard barrier: never delete anything while Android or its bind mounts are alive.
-if pid_alive || has_active_mounts; then
+if this_instance_running; then
     echo "卸载中止：检测到 Android 仍在运行或存在未释放的挂载点，请重启 Kobo 后重试。"
     exit 1
 fi
 
 # ------------------------------------------------------- scoped deletion only
-
-CLEAN_W=1
 
 if [ -d "$VD" ]; then
     rm -rf "$VD" || {
@@ -249,8 +337,21 @@ if [ -n "$README_FILE" ] && [ -f "$README_FILE" ] && [ ! -L "$README_FILE" ] &&
 fi
 
 rm -f "$CONFIRM_FILE" 2>/dev/null || true
+# Make the deletion durable BEFORE restarting Nickel; SSH stays alive throughout.
+sync
+if [ "$NEED_FW_RESTORE" = 1 ] && [ -d "$W/fw" ]; then
+    uninst_fw_restore
+fi
+# Uninstalling Dev while release Veradroid-Libra2 is running must never delete
+# release's live pid/instance/state under the shared $W.
+if other_instance_running; then
+    CLEAN_W=0
+else
+    CLEAN_W=1
+fi
 release_lock
-rm -rf "$W" 2>/dev/null || true
+[ "$CLEAN_W" = 1 ] && rm -rf "$W" 2>/dev/null || true
+[ -z "$FW_STAGE" ] || rm -rf "$FW_STAGE" 2>/dev/null || true
 sync
 
 cat <<EOF
