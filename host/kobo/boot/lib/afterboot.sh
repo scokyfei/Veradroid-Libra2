@@ -247,6 +247,7 @@ after_boot() {
     fi
     lmk_tune          # 运行时参数，不持久：每次开机都要做
     proc_limit_apply  # 机型文件的 PROC_LIMIT（memory.sh）：同样不持久
+    tune_vm_reapply   # Android /init.rc 在开机时改写了 dirty_*：boot_completed 后重新压回机型值
     adb_sh 'setprop log.tag.NetlinkListener S' >/dev/null 2>&1 || true  # build.prop 之外的兜底，压住 netd/vold EIO 噪声
     trust_unlock      # 剪贴板可读（见 trust_unlock）
     # 默认桌面固定为 VeraHome（装了自带“桌面”入口的应用后，系统会让用户重新选）。cmd 走 binder，不起 JVM，约 0.1 秒。

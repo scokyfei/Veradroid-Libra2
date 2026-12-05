@@ -731,7 +731,7 @@ wrmaint_clean() {
                  /data/data/com.tencent.weread.eink/databases/WRReader; do
             [ -f "$f" ] || continue
             if result=$(/system/xbin/sqlite3 -batch -bail -list -noheader -cmd ".timeout 1500" "$f" \
-                    "PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);"); then
+                    "PRAGMA wal_checkpoint(TRUNCATE);"); then
                 case "$result" in "0|0|0"|"0|-1|-1") continue ;; esac
             fi
             echo "wrmaint: checkpoint failed for $f (${result:-no result})" >&2

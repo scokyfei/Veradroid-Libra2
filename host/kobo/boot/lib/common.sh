@@ -193,12 +193,24 @@ vd_art_stack
 
 LOOPOPT=rw,noatime
 loop_mount() { # img dir
-    mount -t ext4 -o loop,$LOOPOPT "$1" "$2" 2>/dev/null && return 0
+    # LOOP_COMMIT (ext4 commit=, seconds) only ever goes to an ext4 mount. Keep
+    # the ext2 fallback commit-free as a forward-looking guard: ext2 has no
+    # journal, and mount(8) rejects the option, so passing it there would break
+    # the recovery fallback.
+    _lm_ext4_opt=$LOOPOPT
+    case "${LOOP_COMMIT:-}" in ''|*[!0-9]*|0) ;; *) _lm_ext4_opt="$LOOPOPT,commit=$LOOP_COMMIT" ;; esac
+    mount -t ext4 -o loop,$_lm_ext4_opt "$1" "$2" 2>/dev/null && return 0
+    if [ "$_lm_ext4_opt" != "$LOOPOPT" ]; then
+        mount -t ext4 -o loop,$LOOPOPT "$1" "$2" 2>/dev/null && return 0
+    fi
     for d in /dev/loop[0-9]* /dev/loop/[0-9]*; do
         [ -b "$d" ] || continue
         losetup "$d" >/dev/null 2>&1 && continue
         losetup "$d" "$1" 2>/dev/null || continue
-        { mount -t ext4 -o $LOOPOPT "$d" "$2" 2>/dev/null || mount -t ext2 -o $LOOPOPT "$d" "$2" 2>/dev/null; } && return 0
+        if mount -t ext4 -o $_lm_ext4_opt "$d" "$2" 2>/dev/null; then return 0; fi
+        if [ "$_lm_ext4_opt" != "$LOOPOPT" ] &&
+            mount -t ext4 -o $LOOPOPT "$d" "$2" 2>/dev/null; then return 0; fi
+        if mount -t ext2 -o $LOOPOPT "$d" "$2" 2>/dev/null; then return 0; fi
         losetup -d "$d" 2>/dev/null
     done
     return 1

@@ -1081,7 +1081,9 @@ run_in_ns() {
                 if [ "${wr_wal_sz:-0}" -lt 2097152 ] && [ $((wr_now - wr_last)) -lt 604800 ]; then
                     continue
                 fi
-                wr_sql='PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;'
+                # Android 7.1's /system/xbin/sqlite3 is 3.9.3, which silently ignores
+                # the 3.18+ optimize pragma; never substitute ANALYZE here.
+                wr_sql='PRAGMA wal_checkpoint(TRUNCATE);'
                 wr_expected='0|'
             else
                 # Defer to WeRead if SQLite may need to recover a rollback journal.

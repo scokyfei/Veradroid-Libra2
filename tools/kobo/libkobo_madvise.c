@@ -490,8 +490,8 @@ static __attribute__((unused)) int read_mem_available_kb(void)
    `strings libkobo_madvise.so` then documents exactly which threads are demoted
    on the device without needing the matching source tree. */
 static const char kobo_thread_policy[] __attribute__((used)) =
-    "autoflush|BuglyThread|WRTimeReport|Profile Saver|glide-|WRNetworkPool|MPool|"
-    "OkHttp|RxIoScheduler|RxComputation|WRLowPriorityPo|WRCommonPool|TypeSetting";
+    "autoflush|Bugly-|BuglyThread|WRTimeReport|Profile Saver|glide-|WRNetworkPool|MPool|"
+    "OkHttp|RxIoScheduler|RxComputation|WRLowPriorityPo|Jit thread pool|WRCommonPool|TypeSetting";
 
 static void tune_weread_threads(void)
 {
@@ -513,12 +513,14 @@ static void tune_weread_threads(void)
             continue;
         unsigned int tid = (unsigned int)parse_uint(ent->d_name);
         if (tid == 0) continue;
-        if (str_starts(comm, "autoflush") || str_starts(comm, "BuglyThread") ||
-            str_starts(comm, "WRTimeReport")) {
+        if (str_starts(comm, "autoflush") || str_starts(comm, "Bugly-") ||
+            str_starts(comm, "BuglyThread") || str_starts(comm, "WRTimeReport")) {
             /* Write-attribution tracing: autoflush caused 100% of pre-frame I/O
-               overlaps during page turns; BuglyThread wrote 554 bugly_db_ rows and
-               WRTimeReport syncs KV report logs. Keep them at the lowest priority
-               so they never compete with UI/TypeSetting on the single core. */
+               overlaps during page turns; Bugly-ThreadMon writes bugly_db_ rows and
+               WRTimeReport syncs KV report logs. Live Android 7.1 caught
+               Bugly-ThreadMon at nice 0 because the old "BuglyThread" prefix never
+               matched its hyphenated comm. Keep all Bugly threads at the lowest
+               priority so they never compete with UI/TypeSetting on the single core. */
             setpriority(PRIO_PROCESS, tid, 19);
         } else if (str_starts(comm, "Profile Saver")) {
             /* ART Profile Saver fsyncs primary.prof for up to 1.4s; demote below
@@ -535,6 +537,13 @@ static void tune_weread_threads(void)
             /* Network, image and Rx schedulers share nice 12: they still make
                progress while UI (0), TypeSetting (1) and WRCommonPool (6) win. */
             setpriority(PRIO_PROCESS, tid, 12);
+        } else if (str_starts(comm, "Jit thread pool")) {
+            /* Nougat ART runs its Jit thread pool at nice 9
+               (kJitPoolThreadPthreadPriority), not at UI priority. Nudging it to
+               nice 10 keeps it strictly below UI (0), TypeSetting (1) and
+               WRCommonPool (6) with minimal JitCodeCache::lock_ inversion risk,
+               while JIT/usejitprofiles stay enabled for speed-profile collection. */
+            setpriority(PRIO_PROCESS, tid, 10);
         } else if (str_starts(comm, "WRCommonPool")) {
             /* WeRead creates WRCommonPool at THREAD_PRIORITY_BACKGROUND (nice 10), yet runs
                PageCursorWindow.preFillWindow() and SQLiteConnectionPool work on it while holding
@@ -909,21 +918,39 @@ static void neon_blit_mask(uint32_t *dst, size_t dstRB, const uint8_t *mask, siz
     const uint8_t *glut = (glvl >= 1 && glvl <= 3) ? font_gamma_lut[glvl - 1] : NULL;
     int mode = (color == 0xFF000000u) ? 0 : ((color >> 24) == 0xFFu) ? 1 : 2;
     uint32_t pm = sk_premultiply(color);
+    const uint32x4_t pm_v = vdupq_n_u32(pm);
     uint8_t s[4];
     for (int k = 0; k < 4; k++) s[k] = (uint8_t)(pm >> (8 * k));
     const uint8x8_t ff = vdup_n_u8(255);
     for (; h > 0; h--, dst = (uint32_t *)((char *)dst + dstRB), mask += maskRB) {
         int x = 0;
         for (; x + 8 <= w; x += 8) {
-            uint8x8x4_t d = vld4_u8((const uint8_t *)(dst + x));
+            /* Constant-size builtin copies lower to two ARMv7 ldr instructions
+               (never a libc memcpy call) and stay fully defined for unaligned
+               mask pointers, so the mask test needs no NEON->ARM VMOV (a
+               Cortex-A9 VMOV from a D register costs ~20 cycles). 0x00 leaves
+               dst untouched (the gamma LUT maps 0 to 0) and, except in the
+               translucent mode, 0xFF overwrites dst with the premultiplied color
+               (the LUT maps 255 to 255). */
+            const uint8_t *mp = mask + x;
+            uint32_t m0, m1;
+            __builtin_memcpy(&m0, mp, 4);
+            __builtin_memcpy(&m1, mp + 4, 4);
+            if ((m0 | m1) == 0u) continue;
+            if ((m0 & m1) == 0xFFFFFFFFu && mode != 2) {
+                vst1q_u32(dst + x, pm_v);
+                vst1q_u32(dst + x + 4, pm_v);
+                continue;
+            }
             uint8x8_t aa;
             if (glut) {
                 uint8_t mg[8];
-                for (int k = 0; k < 8; k++) mg[k] = glut[mask[x + k]];
+                for (int k = 0; k < 8; k++) mg[k] = glut[mp[k]];
                 aa = vld1_u8(mg);
             } else {
-                aa = vld1_u8(mask + x);
+                aa = vld1_u8(mp);
             }
+            uint8x8x4_t d = vld4_u8((const uint8_t *)(dst + x));
             if (mode == 0) {
                 uint8x8_t inv = vsub_u8(ff, aa);
                 for (int k = 0; k < 4; k++) d.val[k] = k_mul255(d.val[k], inv);
@@ -937,7 +964,9 @@ static void neon_blit_mask(uint32_t *dst, size_t dstRB, const uint8_t *mask, siz
             vst4_u8((uint8_t *)(dst + x), d);
         }
         for (; x < w; x++) {
-            uint8_t *p = (uint8_t *)(dst + x), aa = glut ? glut[mask[x]] : mask[x], inv, left[4];
+            uint8_t ma = mask[x];
+            if (ma == 0) continue;
+            uint8_t *p = (uint8_t *)(dst + x), aa = glut ? glut[ma] : ma, inv, left[4];
             if (mode == 0) {
                 inv = (uint8_t)(255 - aa);
                 for (int k = 0; k < 4; k++) p[k] = k_mul255s(p[k], inv);
@@ -964,6 +993,10 @@ static int neon_blit_matches(void)
             seed = seed * 1103515245u + 12345u;
             m[i] = (uint8_t)(i % 5 == 0 ? 0 : i % 7 == 0 ? 255 : (seed >> 16));
         }
+        /* Explicit 8-byte runs exercise both fast paths bit-for-bit against stock:
+           row 0 x=0..7 is all-zero, row 1 x=8..15 is all-0xFF. */
+        for (unsigned i = 0; i < 8; i++) m[i] = 0;
+        for (unsigned i = 0; i < 8; i++) m[41 + 8 + i] = 0xFF;
         for (unsigned i = 0; i < 3 * 40; i++) {
             seed = seed * 1103515245u + 12345u;
             uint8_t al = (uint8_t)(i % 3 ? 255 : (seed >> 24));
@@ -1051,16 +1084,31 @@ static void neon_rgb16_opaque_core(uint16_t *dst, size_t dst_rb, const uint8_t *
     const uint32x4_t v_mg = vdupq_n_u32(0x07E0u);
     const uint32x4_t v_mrb = vdupq_n_u32(0xF81Fu);
     const uint32x4_t v_src = vdupq_n_u32(src_exp);
+    /* A full-alpha mask makes the opaque blend an exact copy of the source color. */
+    const uint16_t raw16 = (uint16_t)((src_exp & 0xF81Fu) | ((src_exp >> 16) & 0x07E0u));
+    const uint16x8_t raw16_v = vdupq_n_u16(raw16);
     for (; h > 0; h--, dst = (uint16_t *)((uint8_t *)dst + dst_rb), m += m_rb) {
         int x = 0;
         for (; x + 8 <= w; x += 8) {
+            /* Two ARM-core ldr loads (constant-size builtin, no libc call) instead
+               of a NEON->ARM VMOV; then a single NEON load only when the gamma LUT
+               is not in play. */
+            const uint8_t *mp = m + x;
+            uint32_t m0, m1;
+            __builtin_memcpy(&m0, mp, 4);
+            __builtin_memcpy(&m1, mp + 4, 4);
+            if ((m0 | m1) == 0u) continue;
+            if ((m0 & m1) == 0xFFFFFFFFu) {
+                vst1q_u16(dst + x, raw16_v);
+                continue;
+            }
             uint8x8_t aa8;
             if (glut) {
                 uint8_t mg[8];
-                for (int k = 0; k < 8; k++) mg[k] = glut[m[x + k]];
+                for (int k = 0; k < 8; k++) mg[k] = glut[mp[k]];
                 aa8 = vld1_u8(mg);
             } else {
-                aa8 = vld1_u8(m + x);
+                aa8 = vld1_u8(mp);
             }
             uint16x8_t aa16 = vshrq_n_u16(vaddw_u8(vdupq_n_u16(1), aa8), 3);
             uint32x4_t aa_lo = vmovl_u16(vget_low_u16(aa16));
@@ -1079,9 +1127,11 @@ static void neon_rgb16_opaque_core(uint16_t *dst, size_t dst_rb, const uint8_t *
             vst1q_u16(dst + x, vcombine_u16(vmovn_u32(out_lo), vmovn_u32(out_hi)));
         }
         for (; x < w; x++) {
+            uint8_t ma = m[x];
+            if (ma == 0) continue;
             uint32_t d = dst[x];
             d = (d | (d << 16)) & 0x07E0F81Fu;
-            uint32_t aa = ((uint32_t)(glut ? glut[m[x]] : m[x]) + 1u) >> 3;
+            uint32_t aa = ((uint32_t)(glut ? glut[ma] : ma) + 1u) >> 3;
             uint32_t res = d + (((src_exp - d) * aa) >> 5);
             dst[x] = (uint16_t)((res & 0xF81Fu) | ((res >> 16) & 0x07E0u));
         }
@@ -1099,13 +1149,21 @@ static void neon_rgb16_blend_core(uint16_t *dst, size_t dst_rb, const uint8_t *m
     for (; h > 0; h--, dst = (uint16_t *)((uint8_t *)dst + dst_rb), m += m_rb) {
         int x = 0;
         for (; x + 8 <= w; x += 8) {
+            /* 0xFF is NOT a copy here: fscale < 256 still blends with dst, so only
+               the all-zero skip is legal. Two ARM-core loads keep the mask test
+               off the NEON->ARM VMOV path. */
+            const uint8_t *mp = m + x;
+            uint32_t m0, m1;
+            __builtin_memcpy(&m0, mp, 4);
+            __builtin_memcpy(&m1, mp + 4, 4);
+            if ((m0 | m1) == 0u) continue;
             uint8x8_t aa8;
             if (glut) {
                 uint8_t mg[8];
-                for (int k = 0; k < 8; k++) mg[k] = glut[m[x + k]];
+                for (int k = 0; k < 8; k++) mg[k] = glut[mp[k]];
                 aa8 = vld1_u8(mg);
             } else {
-                aa8 = vld1_u8(m + x);
+                aa8 = vld1_u8(mp);
             }
             uint16x8_t a16 = vaddw_u8(vdupq_n_u16(1), aa8);
             uint32x4_t sc_lo = vshrq_n_u32(vmulq_u32(v_fscale, vmovl_u16(vget_low_u16(a16))), 11);
@@ -1126,9 +1184,11 @@ static void neon_rgb16_blend_core(uint16_t *dst, size_t dst_rb, const uint8_t *m
             vst1q_u16(dst + x, vcombine_u16(vmovn_u32(out_lo), vmovn_u32(out_hi)));
         }
         for (; x < w; x++) {
+            uint8_t ma = m[x];
+            if (ma == 0) continue;
             uint32_t d = dst[x];
             d = (d | (d << 16)) & 0x07E0F81Fu;
-            uint32_t sc = (((uint32_t)(glut ? glut[m[x]] : m[x]) + 1u) * fscale) >> 11;
+            uint32_t sc = (((uint32_t)(glut ? glut[ma] : ma) + 1u) * fscale) >> 11;
             uint32_t res = src_exp * sc + d * (32u - sc);
             dst[x] = (uint16_t)(((res >> 5) & 0xF81Fu) | ((res >> 21) & 0x07E0u));
         }
@@ -1206,6 +1266,10 @@ static int neon_blit16_matches(void)
         seed = seed * 1103515245u + 12345u;
         m[i] = (uint8_t)(i % 5 == 0 ? 0 : i % 7 == 0 ? 255 : (seed >> 16));
     }
+    /* neon_rgb16_*_core() sees m + 41 + 2, so row 0 x=0..7 is m[43..50] and
+       row 1 x=8..15 is m[92..99]: force an all-zero and an all-0xFF run. */
+    for (unsigned i = 0; i < 8; i++) m[43 + i] = 0;
+    for (unsigned i = 0; i < 8; i++) m[43 + 41 + 8 + i] = 0xFF;
     for (unsigned c = 0; c < sizeof(colors) / sizeof(*colors); c++) {
         uint32_t src_exp = kobo_expand_rgb_16(colors[c]);
         for (unsigned i = 0; i < 4 * 40; i++) {

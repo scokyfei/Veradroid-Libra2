@@ -160,7 +160,11 @@ readahead_restore() {
     rm -f "$W/readahead.saved"
 }
 
-TUNE_VM="vfs_cache_pressure:VM_VFS_CACHE_PRESSURE min_free_kbytes:VM_MIN_FREE_KB dirty_background_ratio:VM_DIRTY_BG_RATIO dirty_ratio:VM_DIRTY_RATIO"
+# dirty_writeback_centisecs / dirty_expire_centisecs are saved to $W/vm.*.state and
+# restored by tune_restore() exactly like the ratio knobs; fsync/fdatasync are untouched.
+TUNE_VM="vfs_cache_pressure:VM_VFS_CACHE_PRESSURE min_free_kbytes:VM_MIN_FREE_KB \
+dirty_background_ratio:VM_DIRTY_BG_RATIO dirty_ratio:VM_DIRTY_RATIO \
+dirty_writeback_centisecs:VM_DIRTY_WRITEBACK_CS dirty_expire_centisecs:VM_DIRTY_EXPIRE_CS"
 tune_apply() {
     t "profile: kobo libra2 ($(uname -r), fw $(kobo_firmware), MemTotal $(awk '/^MemTotal:/{print $2}' /proc/meminfo) kB)"
     for kv in $TUNE_VM; do
@@ -207,6 +211,22 @@ tune_apply() {
         fi
     fi
     return 0
+}
+
+# Android /init.rc re-writes some vm knobs (dirty_expire_centisecs=200 and friends)
+# while the container boots, undoing tune_apply(). Re-assert the profile once
+# sys.boot_completed=1. NEVER touch $W/vm.*.state here: tune_restore() must still
+# restore the pre-VeraDroid values captured by tune_apply() before the rewrite.
+tune_vm_reapply() {
+    for kv in $TUNE_VM; do
+        k=${kv%%:*}; eval "v=\$${kv#*:}"
+        f=/proc/sys/vm/$k
+        case "$v" in ''|*[!0-9]*) continue ;; esac
+        [ -w "$f" ] || continue
+        cur=$(cat "$f" 2>/dev/null) || continue
+        [ "$cur" = "$v" ] && continue
+        echo "$v" > "$f" 2>/dev/null && t "vm: $k=$v (re-applied after init, was $cur)"
+    done
 }
 
 tune_restore() {

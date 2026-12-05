@@ -5837,5 +5837,277 @@ else
     fail "development version bump missing or pre-release tag truncated (host/kobo/VERSION or VeraHome AndroidManifest.xml)"
 fi
 
+# Step 1 performance optimizations: press-immediate physical page keys + zero-fork
+# poke, ART "Jit thread pool" nice 12, NEON zero/solid-mask glyph fast paths,
+# ext4 commit=30 + relaxed VM dirty writeback, and SQLite 3.9 PRAGMA cleanup.
+VIN1=$TOP/input/legacy/vinput.c
+MADV1=$TOP/tools/kobo/libkobo_madvise.c
+CONF1=$TOP/host/kobo/models/libra2.conf
+COMMON1=$TOP/host/kobo/boot/lib/common.sh
+MEM1=$TOP/host/kobo/boot/lib/memory.sh
+SET1=$TOP/host/kobo/boot/lib/settings.sh
+CTR1=$TOP/host/kobo/boot/lib/container.sh
+CMD1=$TOP/host/kobo/boot/lib/cmd.sh
+AFTER1=$TOP/host/kobo/boot/lib/afterboot.sh
+
+poke_outside=$(awk '
+    /^static void do_poke\(void\)/ { in_poke = 1 }
+    in_poke && /^}/ { in_poke = 0; next }
+    !in_poke && /action\("poke", NULL\)/ { print NR }
+' "$VIN1")
+safe_actions=$(awk '/^static int pk_long_safe_on_press\(const char \*act\)/,/^}/' "$VIN1")
+if grep -qE '^static int KEY_SEND_ON_PRESS = 1;' "$VIN1" \
+    && grep -qF 'int send = key->deadline != 0 && !key->sent_on_press;' "$VIN1" \
+    && grep -qF 'if (KEY_SEND_ON_PRESS && pk_long_safe_on_press(act))' "$VIN1" \
+    && grep -qF 'if (!TOUCH_STAMP && !TOUCH_STAMP2) do_poke();' "$VIN1" \
+    && grep -qF 'if (TOUCH_STAMP || TOUCH_STAMP2) { touch_stamps(); return; }' "$VIN1" \
+    && grep -qF 'key->sent_on_press = 1;' "$VIN1" \
+    && [ -z "$poke_outside" ] \
+    && printf '%s\n' "$safe_actions" | grep -qF '"clear"' \
+    && ! printf '%s\n' "$safe_actions" | grep -qE '"(back|panel|home|switch|kindle|sleep|screenshot|wifi|frontlight|invert)"'; then
+    ok "Step 1: page-key press-immediate limited to clear only + zero-fork do_poke()"
+else
+    fail "Step 1: KEY_SEND_ON_PRESS/sent_on_press/pk_long_safe_on_press/do_poke() wiring wrong"
+fi
+
+check_step1_pk_actions() (
+    set +eu
+    {
+        printf '%s\n' '#include <stdio.h>' '#include <string.h>' ''
+        awk '/^static int pk_long_safe_on_press\(const char \*act\)/,/^}/' "$VIN1" || exit 1
+        cat <<'C'
+
+int main(void)
+{
+    static const char *const safe_actions[] = { "clear" };
+    static const char *const unsafe_actions[] = {
+        "invert", "back", "panel", "home", "switch", "frontlight", "light+", "light-",
+        "screenshot", "wifi", "sleep", "kindle", "none", "", "unknown", "Clear", "clear "
+    };
+    for (unsigned i = 0; i < sizeof(safe_actions) / sizeof(*safe_actions); i++)
+        if (!pk_long_safe_on_press(safe_actions[i])) return 1;
+    for (unsigned i = 0; i < sizeof(unsafe_actions) / sizeof(*unsafe_actions); i++)
+        if (pk_long_safe_on_press(unsafe_actions[i])) return 2;
+    return 0;
+}
+C
+    } > "$T/pk-actions.c" || exit 1
+    ${CC:-cc} -std=c99 -Wall -Wextra -Werror "$T/pk-actions.c" -o "$T/pk-actions" &&
+        "$T/pk-actions"
+)
+if check_step1_pk_actions; then
+    ok "Step 1 unit: pk_long_safe_on_press() accepts clear only"
+else
+    fail "Step 1 unit: pk_long_safe_on_press() rejected clear or accepted invert/another action"
+fi
+
+jit_nice=$(awk '/^static void tune_weread_threads\(void\)/,/^}/' "$MADV1" | awk '
+    /str_starts\(comm, "Jit thread pool"\)/ { found = 1 }
+    found && /setpriority\(PRIO_PROCESS, tid, -?[0-9]+\)/ {
+        s = $0
+        sub(/.*setpriority\(PRIO_PROCESS, tid, /, "", s)
+        sub(/\).*/, "", s)
+        print s
+        exit
+    }')
+zero_skips=$(grep -cF 'if ((m0 | m1) == 0u) continue;' "$MADV1" || true)
+neon_loads=$(grep -cF 'vld1_u8(mp);' "$MADV1" || true)
+if [ "$jit_nice" = 10 ] \
+    && grep -qF '"OkHttp|RxIoScheduler|RxComputation|WRLowPriorityPo|Jit thread pool|' "$MADV1" \
+    && [ "${zero_skips:-0}" -ge 3 ] && [ "${neon_loads:-0}" -eq 3 ] \
+    && ! grep -q 'vget_lane_u64' "$MADV1" \
+    && grep -qF 'vst1q_u32(dst + x, pm_v)' "$MADV1" \
+    && grep -qF 'vst1q_u16(dst + x, raw16_v)' "$MADV1" \
+    && grep -qF 'm[41 + 8 + i] = 0xFF;' "$MADV1" \
+    && grep -qF 'm[43 + 41 + 8 + i] = 0xFF;' "$MADV1"; then
+    ok "Step 1: Jit thread pool nice 10 + ARM-core NEON mask fast paths with self-test runs"
+else
+    fail "Step 1: JIT priority or NEON fast-path/self-test mask wiring missing"
+fi
+
+# Live Kobo Android 7.1 runs Bugly-ThreadMon at nice 0: the old "BuglyThread"
+# prefix never matched the hyphenated comm. Both spellings must stay demoted.
+bugly_nice=$(awk '/^static void tune_weread_threads\(void\)/,/^}/' "$MADV1" | awk '
+    /str_starts\(comm, "Bugly-"\)/ { found = 1 }
+    found && /setpriority\(PRIO_PROCESS, tid, -?[0-9]+\)/ {
+        s = $0
+        sub(/.*setpriority\(PRIO_PROCESS, tid, /, "", s)
+        sub(/\).*/, "", s)
+        print s
+        exit
+    }')
+if [ "$bugly_nice" = 19 ] \
+    && grep -qF 'str_starts(comm, "Bugly-")' "$MADV1" \
+    && grep -qF 'str_starts(comm, "BuglyThread")' "$MADV1" \
+    && grep -qF '"autoflush|Bugly-|BuglyThread|' "$MADV1"; then
+    ok "Step 1: Bugly-ThreadMon/BuglyThread demoted to nice 19"
+else
+    fail "Step 1: Bugly- (live comm) / BuglyThread nice 19 demotion missing"
+fi
+
+read_body=$(awk '/^settings_read\(\)/,/^}/' "$SET1")
+pub_body=$(awk '/^settings_publish\(\)/,/^}/' "$SET1")
+apply_body=$(awk '/^settings_apply\(\)/,/^}/' "$SET1")
+# LOOP_COMMIT must NOT be readable from $SYS/settings.conf: that file lives inside
+# the image loop_mount() is mounting, so the cold-boot value only comes from libra2.conf.
+read_loop_commit=0
+printf '%s\n' "$read_body" | grep -q 'LOOP_COMMIT' && read_loop_commit=1
+if grep -qx 'VM_DIRTY_WRITEBACK_CS=1500' "$CONF1" \
+    && grep -qx 'VM_DIRTY_EXPIRE_CS=3000' "$CONF1" \
+    && grep -qx 'LOOP_COMMIT=30' "$CONF1" \
+    && grep -qx 'KEY_SEND_ON_PRESS=1' "$CONF1" \
+    && grep -q 'dirty_writeback_centisecs:VM_DIRTY_WRITEBACK_CS' "$MEM1" \
+    && grep -q 'dirty_expire_centisecs:VM_DIRTY_EXPIRE_CS' "$MEM1" \
+    && printf '%s\n' "$read_body" | grep -q 'VM_DIRTY_WRITEBACK_CS' \
+    && printf '%s\n' "$read_body" | grep -q 'VM_DIRTY_EXPIRE_CS' \
+    && [ "$read_loop_commit" = 0 ] \
+    && printf '%s\n' "$read_body" | grep -q 'KEY_SEND_ON_PRESS' \
+    && printf '%s\n' "$pub_body" | grep -q 'KEY_SEND_ON_PRESS' \
+    && printf '%s\n' "$apply_body" | grep -q 'KEY_SEND_ON_PRESS' \
+    && grep -qF 'echo "KEY_SEND_ON_PRESS=${KEY_SEND_ON_PRESS:-1}"' "$SET1" \
+    && grep -qF '_lm_ext4_opt="$LOOPOPT,commit=$LOOP_COMMIT"' "$COMMON1" \
+    && grep -qF 'mount -t ext4 -o loop,$_lm_ext4_opt' "$COMMON1" \
+    && grep -qF 'mount -t ext2 -o $LOOPOPT' "$COMMON1" \
+    && awk '/mount -t ext2/ { if ($0 ~ /commit=|_lm_ext4_opt/) bad = 1 } END { exit (bad ? 1 : 0) }' "$COMMON1"; then
+    ok "Step 1: VM dirty writeback, loop commit=30 (ext4-only, cold-boot from libra2.conf) and KEY_SEND_ON_PRESS settings wired"
+else
+    fail "Step 1: VM_DIRTY_*/LOOP_COMMIT/KEY_SEND_ON_PRESS wiring or ext2 commit guard wrong"
+fi
+
+if ! grep -q 'PRAGMA optimize' "$CTR1" && ! grep -q 'PRAGMA optimize' "$CMD1" \
+    && grep -q 'PRAGMA wal_checkpoint(TRUNCATE);' "$CTR1" \
+    && grep -q 'PRAGMA wal_checkpoint(TRUNCATE);' "$CMD1"; then
+    ok "Step 1: SQLite 3.9 PRAGMA optimize removed, WAL checkpoint kept"
+else
+    fail "Step 1: PRAGMA optimize still present or WAL checkpoint removed"
+fi
+
+# Android /init.rc rewrites vm.dirty_expire_centisecs=200 during container boot.
+# tune_vm_reapply() must be wired after boot_completed and must not touch the
+# saved pre-VeraDroid state files (tune_restore() still restores them).
+reapply_body=$(awk '/^tune_vm_reapply\(\)/,/^}/' "$MEM1")
+if printf '%s\n' "$reapply_body" | grep -q 'tune_vm_reapply' \
+    && printf '%s\n' "$reapply_body" | grep -qF 't "vm: $k=$v (re-applied after init, was $cur)"' \
+    && ! printf '%s\n' "$reapply_body" | grep -q '\.state' \
+    && awk '/^[[:space:]]*lmk_tune[[:space:]]/{l=NR}
+            /^[[:space:]]*proc_limit_apply[[:space:]]/{p=NR}
+            /^[[:space:]]*tune_vm_reapply[[:space:]]/{r=NR}
+            END{exit !(l && p && r && r>p)}' "$AFTER1"; then
+    ok "Step 1: tune_vm_reapply wired after boot_completed and keeps vm.*.state intact"
+else
+    fail "Step 1: tune_vm_reapply missing from memory.sh/afterboot.sh or it touches vm.*.state"
+fi
+
+check_step1_vm_reapply() (
+    set +eu
+    D=$T/step1-vm; rm -rf "$D"; mkdir -p "$D/vm" "$D/w" || exit 1
+    W=$D/w
+    TUNE_VM="dirty_expire_centisecs:VM_DIRTY_EXPIRE_CS dirty_ratio:VM_DIRTY_RATIO"
+    VM_DIRTY_EXPIRE_CS=3000
+    VM_DIRTY_RATIO=8
+    t() { printf '%s\n' "$*" >> "$D/log"; }
+    # Only the /proc/sys/vm prefix is redirected; the function body itself is untouched.
+    awk '/^tune_vm_reapply\(\)/,/^}/' "$MEM1" | sed "s#/proc/sys/vm#$D/vm#g" > "$D/reapply.sh" || exit 1
+    . "$D/reapply.sh" || exit 1
+    printf '200\n' > "$D/vm/dirty_expire_centisecs" || exit 1
+    printf '8\n' > "$D/vm/dirty_ratio" || exit 1
+    printf '500\n' > "$W/vm.dirty_expire_centisecs.state" || exit 1
+    printf '20\n' > "$W/vm.dirty_ratio.state" || exit 1
+    tune_vm_reapply || exit 1
+    [ "$(cat "$D/vm/dirty_expire_centisecs")" = 3000 ] || exit 1
+    [ "$(cat "$D/vm/dirty_ratio")" = 8 ] || exit 1
+    [ "$(cat "$W/vm.dirty_expire_centisecs.state")" = 500 ] || exit 1
+    [ "$(cat "$W/vm.dirty_ratio.state")" = 20 ] || exit 1
+    grep -q 'dirty_expire_centisecs=3000 (re-applied after init, was 200)' "$D/log" || exit 1
+    # Already-correct knobs are left alone: no rewrite, no log.
+    : > "$D/log"
+    tune_vm_reapply || exit 1
+    [ ! -s "$D/log" ] || exit 1
+    [ ! -e "$W/vm.dirty_background_ratio.state" ]
+)
+if check_step1_vm_reapply; then
+    ok "Step 1 unit: tune_vm_reapply rewrites only changed vm knobs and preserves vm.*.state"
+else
+    fail "Step 1 unit: tune_vm_reapply behaviour or state-file preservation wrong"
+fi
+
+# Host-runnable behavioural unit tests for the production shell helpers.
+check_step1_loop_mount() (
+    set +eu
+    D=$T/step1-loop; rm -rf "$D"; mkdir -p "$D/img" "$D/sys" || exit 1
+    { echo 'LOOPOPT=rw,noatime'
+      awk '/^loop_mount\(\)/,/^}/' "$COMMON1"; } > "$D/loop-mount.sh" || exit 1
+    . "$D/loop-mount.sh" || exit 1
+    mount() {
+        printf '%s\n' "$*" >> "$D/mount.log"
+        if [ "${FAIL_COMMIT:-0}" = 1 ]; then
+            case "$*" in *commit=*) return 32 ;; esac
+        fi
+        return 0
+    }
+    losetup() { return 1; }
+
+    : > "$D/mount.log"
+    LOOP_COMMIT=30
+    loop_mount "$D/img" "$D/sys" || exit 1
+    [ "$(wc -l < "$D/mount.log" | tr -d ' ')" = 1 ] || exit 1
+    grep -q -- '-o loop,rw,noatime,commit=30' "$D/mount.log" || exit 1
+
+    # A kernel that rejects commit= must fall back to plain ext4 rw,noatime.
+    : > "$D/mount.log"
+    LOOP_COMMIT=30
+    FAIL_COMMIT=1
+    loop_mount "$D/img" "$D/sys" || exit 1
+    FAIL_COMMIT=0
+    [ "$(wc -l < "$D/mount.log" | tr -d ' ')" = 2 ] || exit 1
+    sed -n '1p' "$D/mount.log" | grep -q 'commit=30' || exit 1
+    sed -n '2p' "$D/mount.log" | grep -q 'commit=' && exit 1
+    sed -n '2p' "$D/mount.log" | grep -q -- '-o loop,rw,noatime' || exit 1
+
+    for bad in '' 0 abc 30x; do
+        : > "$D/mount.log"
+        LOOP_COMMIT=$bad
+        loop_mount "$D/img" "$D/sys" || exit 1
+        [ "$(wc -l < "$D/mount.log" | tr -d ' ')" = 1 ] || exit 1
+        grep -q 'commit=' "$D/mount.log" && exit 1
+    done
+    exit 0
+)
+if check_step1_loop_mount; then
+    ok "Step 1 unit: loop_mount adds ext4 commit=30, falls back without it, ignores bad values"
+else
+    fail "Step 1 unit: loop_mount commit= handling wrong"
+fi
+
+check_step1_settings() (
+    set +eu
+    . "$SET1" || exit 1
+    D=$T/step1-settings; rm -rf "$D"; mkdir -p "$D/w" || exit 1
+    W=$D/w
+    printf '%s\n' 'KEY_SEND_ON_PRESS=0' 'LOOP_COMMIT=30' \
+        'VM_DIRTY_WRITEBACK_CS=1500' 'VM_DIRTY_EXPIRE_CS=3000' > "$D/settings.conf" || exit 1
+    KEY_SEND_ON_PRESS=1; LOOP_COMMIT=keepme; VM_DIRTY_WRITEBACK_CS=; VM_DIRTY_EXPIRE_CS=
+    export KEY_SEND_ON_PRESS LOOP_COMMIT VM_DIRTY_WRITEBACK_CS VM_DIRTY_EXPIRE_CS
+    settings_read "$D/settings.conf" || exit 1
+    [ "$KEY_SEND_ON_PRESS" = 0 ] || exit 1
+    # $SYS/settings.conf is inside the image being mounted, so LOOP_COMMIT must be
+    # ignored here (cold boot takes it from libra2.conf) rather than half-applied.
+    [ "$LOOP_COMMIT" = keepme ] || exit 1
+    [ "$VM_DIRTY_WRITEBACK_CS" = 1500 ] || exit 1
+    [ "$VM_DIRTY_EXPIRE_CS" = 3000 ] || exit 1
+    # gestures_write is what vinput reads on the device.
+    rot_deg() { echo 0; }
+    gestures_write || exit 1
+    grep -qx 'KEY_SEND_ON_PRESS=0' "$W/gestures" || exit 1
+    KEY_SEND_ON_PRESS=1
+    gestures_write || exit 1
+    grep -qx 'KEY_SEND_ON_PRESS=1' "$W/gestures"
+)
+if check_step1_settings; then
+    ok "Step 1 unit: settings allowlist/gestures_write updated and LOOP_COMMIT not read from settings.conf"
+else
+    fail "Step 1 unit: settings_read/gestures_write wiring wrong or LOOP_COMMIT leaked from settings.conf"
+fi
+
 [ "$FAIL" -eq 0 ] || exit 1
 echo "ALL KOBO LIBRA 2 STATIC CHECKS PASSED"

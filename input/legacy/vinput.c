@@ -187,6 +187,7 @@ static const char *SLEEP_FLAG = NULL;    /* optional hardware key devices (Kobo 
 static int KEY_SWAP = 0, KEY_SWAP_CLI = 0, KEY_MAP_PAGE = 0, KEY_MAP_CLI = 0;   /* KEY_MAP_PAGE: 0 = volume, 1 = page, 2 = dpad */
 static char KEY_NEXT_LONG[32] = "clear", KEY_PREV_LONG[32] = "back";       /* physical page-key long-press actions */
 static int KEY_LONG_MS = 500;
+static int KEY_SEND_ON_PRESS = 1;  /* gconf: turn the page on key-down for the side-effect-free "clear" long action */
 static char POWER_LONG[32] = "none";   /* gconf POWER_LONG: action for a long power-key press */
 static int POWER_LONG_MS = 1500;
 /* Power-key long-press tracking. power_woke: the press happened while sleeping, so its release ALWAYS wakes. */
@@ -194,7 +195,7 @@ static long long power_deadline = 0;
 static int power_woke = 0;
 static char power_long_action[32] = "";
 static const int page_key_codes[] = { 193, 194, KEY_PAGEUP, KEY_PAGEDOWN };
-struct pk_state { int down, is_next, out_key; long long deadline; char long_action[32]; };
+struct pk_state { int down, is_next, out_key, sent_on_press; long long deadline; char long_action[32]; };
 static struct pk_state pk_down[sizeof(page_key_codes) / sizeof(page_key_codes[0])];
 static int key_sleeping;
 static volatile sig_atomic_t quit = 0, want_release = 0, want_grab = 0;
@@ -274,6 +275,7 @@ static void gconf_load(void)
     snprintf(KEY_NEXT_LONG, sizeof(KEY_NEXT_LONG), "clear");
     snprintf(KEY_PREV_LONG, sizeof(KEY_PREV_LONG), "back");
     KEY_LONG_MS = 500;
+    KEY_SEND_ON_PRESS = 1;
     snprintf(POWER_LONG, sizeof(POWER_LONG), "none");
     POWER_LONG_MS = 1500;
     for (int i = 0; i < 4; i++) snprintf(G_EB[i], sizeof(G_EB[i]), "%s", EB_DEF[i]);
@@ -333,6 +335,7 @@ static void gconf_load(void)
             else if (!strcmp(line, "KEY_NEXT_LONG")) { snprintf(KEY_NEXT_LONG, sizeof(KEY_NEXT_LONG), "%.31s", v); }
             else if (!strcmp(line, "KEY_PREV_LONG")) { snprintf(KEY_PREV_LONG, sizeof(KEY_PREV_LONG), "%.31s", v); }
             else if (!strcmp(line, "KEY_LONG_MS")) { KEY_LONG_MS = atoi(v); if (KEY_LONG_MS < 200 || KEY_LONG_MS > 2000) KEY_LONG_MS = 500; }
+            else if (!strcmp(line, "KEY_SEND_ON_PRESS")) KEY_SEND_ON_PRESS = b;
             else if (!strcmp(line, "POWER_LONG")) { snprintf(POWER_LONG, sizeof(POWER_LONG), "%.31s", v); }
             else if (!strcmp(line, "POWER_LONG_MS")) { POWER_LONG_MS = atoi(v); if (POWER_LONG_MS < 400 || POWER_LONG_MS > 5000) POWER_LONG_MS = 1500; }
             else if (!strcmp(line, "ROTATE")) {
@@ -1004,6 +1007,15 @@ static void idle_thaw(void)
     logf_("idle thaw in %ld us", (b.tv_sec - a.tv_sec) * 1000000L + (b.tv_nsec - a.tv_nsec) / 1000);
 }
 
+/* Zero-fork poke: when a touch stamp is configured, touch it in-process instead of
+   forking `sh action.sh poke` for every page turn on the single-core Kobo. The
+   action() fallback stays for the legacy Kindle powerd poke (no touch stamps). */
+static void do_poke(void)
+{
+    if (TOUCH_STAMP || TOUCH_STAMP2) { touch_stamps(); return; }
+    action("poke", NULL);
+}
+
 /* ---- scroll hints (see the header) ---- */
 static int scroll_sent = 0;
 static unsigned long n_scroll = 0;
@@ -1393,7 +1405,7 @@ static void handle_frame(struct input_event *fr, int n, int physical)
     int gest = GESTURES && !(FLAGF && access(FLAGF, F_OK) == 0);
 
     static int poke_due = 0;
-    if (active == 0 && poke_due) { poke_due = 0; action("poke", NULL); }
+    if (active == 0 && poke_due) { poke_due = 0; do_poke(); }
 
     switch (md) {
     case IDLE:
@@ -1973,7 +1985,7 @@ static void tap_read(void)
             if (paused || !G_TAP || (FLAGF && access(FLAGF, F_OK) == 0)) { logf_("tap key %d ignored", ev.code); continue; }
             logf_("bezel tap (key %d) -> key %d", ev.code, G_TAP_KEY);
             idle_thaw();
-            { static long long last_tap_poke = 0; long long nt = now_ms(); if (nt - last_tap_poke > 20000) { last_tap_poke = nt; action("poke", NULL); } }
+            { static long long last_tap_poke = 0; long long nt = now_ms(); if (nt - last_tap_poke > 20000) { last_tap_poke = nt; do_poke(); } }
             epd_cmd("TOUCH\n");
             key_tap(G_TAP_KEY);
             continue;
@@ -2060,7 +2072,9 @@ static void send_page_key(int code, int is_next, int out_key)
     {
         static long long last_key_poke = 0;
         long long t = now_ms();
-        if (t - last_key_poke > 20000) { last_key_poke = t; action("poke", NULL); }
+        /* idle_thaw() above already stamped the touch files; only the legacy
+           Kindle powerd poke is left when no touch stamp was configured. */
+        if (t - last_key_poke > 20000) { last_key_poke = t; if (!TOUCH_STAMP && !TOUCH_STAMP2) do_poke(); }
     }
 }
 
@@ -2127,7 +2141,7 @@ static void keydev_resync_pk(void)
         } else if (!pk_down[i].down) {
             pk_down[i].down = 1;
         }
-        /* new_down[i] && pk_down[i].down: preserve .deadline/.long_action/.is_next/.out_key. */
+        /* new_down[i] && pk_down[i].down: preserve .deadline/.long_action/.is_next/.out_key/.sent_on_press. */
     }
 }
 
@@ -2213,14 +2227,23 @@ static void power_key_check(void)
     action("powerlong", power_long_action);
 }
 
+/* Only "clear" is safe to fire the page turn on key-down: it just repaints the
+   current page. "invert" persists KFB_INVERT, so it must wait for release (a user
+   toggling dark mode expects to stay on the current page, not advance first). */
+static int pk_long_safe_on_press(const char *act)
+{
+    return !strcmp(act, "clear");
+}
+
 static void page_key_event(unsigned int code, int value)
 {
     for (unsigned int i = 0; i < sizeof(pk_down) / sizeof(pk_down[0]); i++) {
         if (code != (unsigned int)page_key_codes[i]) continue;
         struct pk_state *key = &pk_down[i];
         if (value == 0) {
-            int send = key->deadline != 0;
+            int send = key->deadline != 0 && !key->sent_on_press;
             key->deadline = 0;
+            key->sent_on_press = 0;
             key->down = 0;
             if (send) send_page_key(code, key->is_next, key->out_key);
         } else if (value == 1 && !key->down) {
@@ -2236,6 +2259,13 @@ static void page_key_event(unsigned int code, int value)
             }
             snprintf(key->long_action, sizeof(key->long_action), "%s", act);
             key->deadline = now_ms() + KEY_LONG_MS;
+            if (KEY_SEND_ON_PRESS && pk_long_safe_on_press(act)) {
+                /* send_page_key() already thawed the idle freezer and boosted the CPU. */
+                key->sent_on_press = 1;
+                send_page_key(code, key->is_next, key->out_key);
+                return;
+            }
+            key->sent_on_press = 0;
             idle_thaw();
             activity_touch();
             boost_begin();
