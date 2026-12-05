@@ -223,7 +223,7 @@ after_boot() {
     sleep 1
     # 下面这些都是写进 Android 数据库后就一直有效的设置（settings / pm disable）。
     # 每个版本只做一次；恢复出厂会清掉 data，标记跟着没了，自然重做。
-    ABV="$(cat $SYS/version 2>/dev/null)-kobo6"; ABM=$SYS/data/.vd-afterboot
+    ABV="$(cat $SYS/version 2>/dev/null)-kobo7"; ABM=$SYS/data/.vd-afterboot
     AB_ONCE=
     [ -n "$ABV" ] && [ "$(cat $ABM 2>/dev/null)" = "$ABV" ] || AB_ONCE=1
     if [ -n "$AB_ONCE" ]; then
@@ -405,10 +405,12 @@ RDME
         fi
     fi
     # 软键盘随实体键盘一起弹出：虚拟键盘设备存在时 Android 默认 show_ime_with_hard_keyboard=0 不弹软键盘。
-    # 每次开机都检查（用户可能自己改回 0；不设 AB_ONCE，因为这不是只需要做一次的安装设置）。
-    if ! grep -q 'name="show_ime_with_hard_keyboard" value="1"' "$SYS/data/system/users/0/settings_secure.xml" 2>/dev/null; then
-        adb_sh 'settings put secure show_ime_with_hard_keyboard 1' >/dev/null 2>&1 &&
-            t "after_boot: show_ime_with_hard_keyboard=1"
+    # 只在装机 / 版本升级后做一次（AB_ONCE）：用户给实体蓝牙键盘手动改回 0 以后，后续开机必须尊重这个选择。
+    if [ -n "$AB_ONCE" ]; then
+        if ! grep -q 'name="show_ime_with_hard_keyboard" value="1"' "$SYS/data/system/users/0/settings_secure.xml" 2>/dev/null; then
+            adb_sh 'settings put secure show_ime_with_hard_keyboard 1' >/dev/null 2>&1 &&
+                t "after_boot: show_ime_with_hard_keyboard=1"
+        fi
     fi
     [ -n "$AB_ONCE" ] && [ -n "$ABV" ] && echo "$ABV" > $ABM
     ( sleep 90; home_aot ) </dev/null >>$LOG 2>&1 &

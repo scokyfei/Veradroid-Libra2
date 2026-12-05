@@ -55,16 +55,20 @@ public class HostService extends Service {
                     handle(n);
                 } else if (n.equals("act.lock")) {
                     File lf = new File(HostLink.CTL + n);
-                    if (isRootRegularFile(lf)) {
-                        writeActAck(n);
+                    android.system.StructStat st = statTrustedCtl(lf);
+                    if (st != null) {
+                        long age = System.currentTimeMillis() - lf.lastModified();
+                        writeActAck(n, st.st_ino);
                         deleteCtl(lf);
-                        lockReq = true;
+                        if (age >= -3000L && age < 3000L) lockReq = true;
+                        else android.util.Log.i("VeraHome", "ctl: dropped stale " + n);
                     }
                 } else if (n.equals("act.panel")) {
                     File pf = new File(HostLink.CTL + n);
-                    if (isRootRegularFile(pf)) {
+                    android.system.StructStat st = statTrustedCtl(pf);
+                    if (st != null) {
                         long age = System.currentTimeMillis() - pf.lastModified();
-                        writeActAck(n);
+                        writeActAck(n, st.st_ino);
                         deleteCtl(pf);
                         if (age >= -3000L && age < 3000L) panelReq = true;
                         else android.util.Log.i("VeraHome", "ctl: dropped stale " + n);
@@ -77,7 +81,9 @@ public class HostService extends Service {
             // 锁屏密码（LockScreen）：USB 上放了重置文件就先清掉，再按需盖上锁屏（开机这一次）
             handle("lock.reset");
             if (lockReq || LockScreen.enabled(HostService.this)) LockScreen.show(HostService.this);
-            else if (panelReq && !LockScreen.showing()) Panel.open(HostService.this);
+            // Independent if, NOT else-if: with no PIN configured LockScreen.show() is a no-op and showing() stays
+            // false, so a startup act.lock must not swallow a startup act.panel.
+            if (panelReq && !LockScreen.showing()) Panel.open(HostService.this);
         } });
         watchForeground();
         AppProf.migrate(this);
@@ -161,14 +167,14 @@ public class HostService extends Service {
     private static volatile Context appCtx;
 
     /**
-     * 手势确认：VeraHome 收到 ctl/act.* 后，在删除请求文件之前把动作名写进 /dev/kfb/home/act.ack。
-     * 宿主 action.sh 的 watch_ctl 会核对文件名和 mtime，避免“Android 已处理但还没来得及删除”被误报为没有响应。
-     * 目录由宿主 display_prepare 建好（1777，和 ctl/ 分开：CtlWatch 只扫 ctl/，不会把 ack 当成新手势）。
+     * 手势确认：VeraHome 收到 ctl/act.* 后，在删除请求文件之前把动作名 + 请求的 inode 写进 /dev/kfb/home/act.ack。
+     * 宿主 action.sh 的 watch_ctl 核对文件名和 inode（1 秒内的同名快速连击也不会被旧 ack 骗过），避免“Android 已处理但
+     * 还没来得及删除”被误报为没有响应。目录由宿主 cmd_fifo_permissions 设成 0700、归 VeraHome 所有。
      */
-    private static void writeActAck(String name) {
+    private static void writeActAck(String name, long ino) {
         if (name == null || name.length() == 0) return;
         try {
-            byte[] data = (name + "\n").getBytes("UTF-8");
+            byte[] data = (ino > 0 ? (name + " " + ino + "\n") : (name + "\n")).getBytes("UTF-8");
             File ack = new File(HostLink.KFB + "home/act.ack");
             File home = ack.getParentFile();
             if (!home.isDirectory() && !home.mkdirs() && !home.isDirectory()) return;
@@ -207,24 +213,29 @@ public class HostService extends Service {
         android.util.Log.w("VeraHome", "ctl: could not delete " + f.getName());
     }
 
-    /** A ctl request must be a root-owned regular file, not a symlink or something another app planted. */
-    private static boolean isRootRegularFile(File f) {
+    /**
+     * A ctl request must be a regular file, never a symlink or something another app planted. UID 0 is the host
+     * (early boot / root-owned files); VeraHome's own UID is accepted because the host's ctl_emit chowns trigger
+     * files to us so we can delete them from the sticky 1777 ctl/ directory.
+     */
+    private static android.system.StructStat statTrustedCtl(File f) {
         try {
             android.system.StructStat st = android.system.Os.lstat(f.getPath());
-            if (st != null && st.st_uid == 0 && android.system.OsConstants.S_ISREG(st.st_mode)) return true;
+            if (st != null && (st.st_uid == 0 || st.st_uid == android.system.Os.getuid())
+                    && android.system.OsConstants.S_ISREG(st.st_mode)) return st;
             android.util.Log.w("VeraHome", "ctl rejected (untrusted owner/type): " + f.getName());
             f.delete();
-            return false;
+            return null;
         } catch (android.system.ErrnoException e) {
             if (e.errno != android.system.OsConstants.ENOENT) {
                 android.util.Log.w("VeraHome", "ctl stat failed: " + f.getName() + ": " + e);
                 f.delete();
             }
-            return false;
+            return null;
         } catch (Throwable t) {
             android.util.Log.w("VeraHome", "ctl stat failed: " + f.getName() + ": " + t);
             f.delete();
-            return false;
+            return null;
         }
     }
 
@@ -373,7 +384,9 @@ public class HostService extends Service {
             f.delete();
             if (LockScreen.enabled(this)) { LockScreen.clear(this); VeraToast.show(this, "锁屏密码已清除"); }
         } else if (name.startsWith("act.")) {
-            writeActAck(name);
+            android.system.StructStat st = statTrustedCtl(f);
+            if (st == null) return;
+            writeActAck(name, st.st_ino);
             deleteCtl(f);
             Perf.begin();   // 宿主手势到达：从这里算面板 / 切换器打开用了多久
             String act = name.substring(4);

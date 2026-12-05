@@ -59,6 +59,17 @@ cmd_fifo_permissions() {
     vh_uid=$(verahome_uid)
     if [ -n "$vh_uid" ]; then
         chown "0:$vh_uid" "$X/ctl/cmd" && chmod 0660 "$X/ctl/cmd" || return 1
+        # $X/home holds VeraHome's act.ack: private to VeraHome, and a planted/foreign act.ack is dropped here so
+        # watch_ctl can never be fooled by a symlink or a file written by another app.
+        if [ -d "$X/home" ] && [ ! -L "$X/home" ]; then
+            chown "$vh_uid:$vh_uid" "$X/home" && chmod 0700 "$X/home" || return 1
+            if [ -e "$X/home/act.ack" ] || [ -L "$X/home/act.ack" ]; then
+                if [ -L "$X/home/act.ack" ] ||
+                    [ "$(stat -c '%u' "$X/home/act.ack" 2>/dev/null)" != "$vh_uid" ]; then
+                    rm -f "$X/home/act.ack" || return 1
+                fi
+            fi
+        fi
         uid_tmp=$(mktemp "$W/verahome.uid.XXXXXX") || return 1
         printf '%s\n' "$vh_uid" > "$uid_tmp" && chmod 0644 "$uid_tmp" &&
             mv -f "$uid_tmp" "$W/verahome.uid" && return 0
@@ -68,10 +79,16 @@ cmd_fifo_permissions() {
         [ ! -e "$SYS/data/system/packages.xml" ] &&
         [ ! -e "$SYS/data/system/packages.xml.bak" ] &&
         [ ! -s "$SYS/data/system/packages.list" ]; then
-        rm -f "$W/verahome.uid" && chmod 0666 "$X/ctl/cmd"
+        rm -f "$W/verahome.uid" && chmod 0666 "$X/ctl/cmd" || return 1
+        # First boot: VeraHome's uid is not known yet, so it must still be able to create act.ack in $X/home.
+        # after_boot calls cmd_fifo_permissions booted, which tightens it to 0700 $vh_uid:$vh_uid.
+        [ ! -d "$X/home" ] || [ -L "$X/home" ] || { chmod 1777 "$X/home" || return 1; }
     else
         rm -f "$W/verahome.uid" || return 1
         chown 0:0 "$X/ctl/cmd" || return 1
+        if [ -d "$X/home" ] && [ ! -L "$X/home" ]; then
+            chown 0:0 "$X/home" && chmod 0700 "$X/home" || return 1
+        fi
         t "cmd: VeraHome UID unavailable; FIFO restricted to root"
     fi
 }
@@ -117,7 +134,7 @@ display_prepare() {
         t "cmd: failed to prepare trusted FIFO"
         return 1
     fi
-    chmod 1777 "$X" "$X/ctl" "$X/home"
+    chmod 1777 "$X" "$X/ctl"
     chmod 0644 "$X/info" "$X/model" "$X/hz" "$X/hwc.dim"
     chmod 0666 "$X/audio.fifo"
     t "display: prepared ${viewWidth}x${viewHeight} (${deviceName}), rot=$(rot_deg)"
@@ -233,35 +250,78 @@ appdata_owner_fix() {
     for ad_p in com.veradroid.home com.veradroid.ime; do
         ad_u=$(awk -v p="$ad_p" '$1 == p { print $2; exit }' "$SYS/data/system/packages.list" 2>/dev/null)
         case "$ad_u" in ''|*[!0-9]*) continue ;; esac
-        for ad_d in "$SYS/data/data/$ad_p" "$SYS/data/user/0/$ad_p" "$SYS/data/user_de/0/$ad_p"; do
+        # 只走真实目录：/data/user/0 在这版系统上是指向 /data/data 的软链（再列一遍会重复 chown，也给软链留了逃逸口）。
+        for ad_rel in "data/data/$ad_p" "data/user_de/0/$ad_p"; do
+            ad_d=$SYS/$ad_rel
             [ ! -L "$ad_d" ] && [ -d "$ad_d" ] || continue
-            # installd（这版系统）要求目录、cache、code_cache 都是 uid:uid，且 files/hostreq 与 shared_prefs 归该 uid 且可写
+            # 任何一个父目录是软链，下面的 chown/chmod 就可能跑出 $SYS；chown/chmod 自身也不跟随软链。
+            if type safe_path_no_symlink >/dev/null 2>&1; then
+                safe_path_no_symlink "$SYS" "$ad_rel" || continue
+            fi
+            # installd（这版系统）要求顶层目录严格 0700，子目录 uid:uid 且属主可写；files/hostreq 只属于 data/data。
             ad_bad=
-            for ad_x in "$ad_d" "$ad_d/cache" "$ad_d/code_cache" "$ad_d/files" "$ad_d/files/hostreq" "$ad_d/shared_prefs"; do
+            for ad_x in "$ad_d" "$ad_d/cache" "$ad_d/code_cache" "$ad_d/files" "$ad_d/shared_prefs"; do
                 [ ! -L "$ad_x" ] && [ -d "$ad_x" ] || continue
                 ad_o=$(stat -c '%u:%g' "$ad_x" 2>/dev/null)
                 [ "$ad_o" = "$ad_u:$ad_u" ] || ad_bad="$ad_bad $ad_x(${ad_o:-?})"
                 ad_m=$(stat -c '%a' "$ad_x" 2>/dev/null)
-                case "$ad_m" in 7??|[0-7]7??) ;; *) ad_bad="$ad_bad $ad_x(mode=${ad_m:-?})" ;; esac
+                if [ "$ad_x" = "$ad_d" ]; then
+                    [ "$ad_m" = 700 ] || ad_bad="$ad_bad $ad_x(mode=${ad_m:-?})"
+                else
+                    case "$ad_m" in 7??|[0-7]7??) ;; *) ad_bad="$ad_bad $ad_x(mode=${ad_m:-?})" ;; esac
+                fi
             done
-            if [ "$ad_p" = com.veradroid.home ] && { [ -L "$ad_d/files/hostreq" ] || [ ! -d "$ad_d/files/hostreq" ]; }; then
-                ad_bad="$ad_bad $ad_d/files/hostreq(missing)"
+            # files/hostreq 只存在于主数据目录：user_de/0 下绝不能创建或“修复”它；files 本身是软链时也不碰（可能指向 $SYS 外）。
+            ad_hr=
+            if [ "$ad_p" = com.veradroid.home ] && [ "$ad_rel" = "data/data/$ad_p" ] &&
+                [ ! -L "$ad_d/files" ]; then
+                ad_hr=$ad_d/files/hostreq
+                if [ -L "$ad_hr" ]; then
+                    ad_bad="$ad_bad $ad_hr(symlink)"
+                elif [ -e "$ad_hr" ] && [ ! -d "$ad_hr" ]; then
+                    ad_bad="$ad_bad $ad_hr(not-a-dir)"
+                elif [ ! -d "$ad_hr" ]; then
+                    ad_bad="$ad_bad $ad_hr(missing)"
+                else
+                    ad_o=$(stat -c '%u:%g' "$ad_hr" 2>/dev/null)
+                    [ "$ad_o" = "$ad_u:$ad_u" ] || ad_bad="$ad_bad $ad_hr(${ad_o:-?})"
+                    ad_m=$(stat -c '%a' "$ad_hr" 2>/dev/null)
+                    case "$ad_m" in 7??|[0-7]7??) ;; *) ad_bad="$ad_bad $ad_hr(mode=${ad_m:-?})" ;; esac
+                fi
             fi
             [ -n "$ad_bad" ] || continue
-            if [ "$ad_p" = com.veradroid.home ]; then
-                if [ -L "$ad_d/files/hostreq" ] || { [ -e "$ad_d/files/hostreq" ] && [ ! -d "$ad_d/files/hostreq" ]; }; then
-                    rm -f "$ad_d/files/hostreq" 2>/dev/null
+            ad_chown_ok=0
+            ad_chmod_ok=1
+            if [ -n "$ad_hr" ]; then
+                if [ -L "$ad_hr" ] || { [ -e "$ad_hr" ] && [ ! -d "$ad_hr" ]; }; then
+                    rm -f "$ad_hr" 2>/dev/null || true
                 fi
-                mkdir -p "$ad_d/files/hostreq" 2>/dev/null
+                mkdir -p "$ad_hr" 2>/dev/null || ad_chmod_ok=0
             fi
-            # 绝不跟随软链：只 chown 目录树里非软链的条目（-P 不被旧 BusyBox 支持时退回默认 find）
-            find -P "$ad_d" ! -type l -exec chown "$ad_u:$ad_u" {} + 2>/dev/null ||
-                find "$ad_d" ! -type l -exec chown "$ad_u:$ad_u" {} + 2>/dev/null
-            chmod 0700 "$ad_d" "$ad_d/files" "$ad_d/files/hostreq" 2>/dev/null
+            # 绝不跟随软链：只 chown 目录树里非软链的条目（-P 不被旧 BusyBox 支持时退回默认 find）。
+            # BusyBox find 的 `+` / `-P` 支持不一致：三种写法逐个试，只有 chown 真正成功才算修好。
+            if find -P "$ad_d" ! -type l -exec chown "$ad_u:$ad_u" {} + 2>/dev/null; then
+                ad_chown_ok=1
+            elif find "$ad_d" ! -type l -exec chown "$ad_u:$ad_u" {} + 2>/dev/null; then
+                ad_chown_ok=1
+            elif find "$ad_d" ! -type l -exec chown "$ad_u:$ad_u" {} ';' 2>/dev/null; then
+                ad_chown_ok=1
+            fi
+            chmod 0700 "$ad_d" 2>/dev/null || ad_chmod_ok=0
+            if [ ! -L "$ad_d/files" ] && [ -d "$ad_d/files" ]; then
+                chmod 0700 "$ad_d/files" 2>/dev/null || ad_chmod_ok=0
+            fi
+            if [ -n "$ad_hr" ] && [ ! -L "$ad_hr" ] && [ -d "$ad_hr" ]; then
+                chmod 0700 "$ad_hr" 2>/dev/null || ad_chmod_ok=0
+            fi
             for ad_x in "$ad_d/cache" "$ad_d/code_cache" "$ad_d/shared_prefs"; do
                 [ ! -L "$ad_x" ] && [ -d "$ad_x" ] && chmod u+rwx "$ad_x" 2>/dev/null
             done
-            t "app data: $ad_d repaired:$ad_bad -> $ad_u:$ad_u"
+            if [ "$ad_chown_ok" = 1 ] && [ "$ad_chmod_ok" = 1 ]; then
+                t "app data: $ad_d repaired:$ad_bad -> $ad_u:$ad_u"
+            else
+                t "app data: $ad_d repair failed:$ad_bad -> $ad_u:$ad_u"
+            fi
         done
     done
     return 0

@@ -2148,15 +2148,17 @@ static int show_page_rows(struct shared_frame frame, int mode, int force_full, i
     /* 2-frame reader turns (body + footer) are common: keep the first two large frames on 16-gray REAGL instead of
        degrading straight to a 1-bit DU burst; only 3+ continuous large frames count as a burst. */
     static int big_streak = 0;
+    int next_big_streak = big_streak;
     if (big && mode == M_AUTO && !g_scroll) {
-        if (t - last_big_ms < flip_gap_ms) big_streak++;
-        else big_streak = 0;
+        if (last_big_ms > 0 && t - last_big_ms < flip_gap_ms) next_big_streak = big_streak + 1;
+        else next_big_streak = 0;
     } else if (mode == M_FULL || g_scroll) {
-        big_streak = 0;
+        next_big_streak = 0;
     }
-    int burst = !g_scroll && burst_du_ms > 0 && mode == M_AUTO && big && t - last_big_ms < flip_gap_ms && big_streak >= 2;
-    /* A large frame primes the next one even if it is deferred or cannot count as a page flip. */
-    if (mode != M_FULL && big) last_big_ms = t;
+    int burst = !g_scroll && burst_du_ms > 0 && mode == M_AUTO && big &&
+                last_big_ms > 0 && t - last_big_ms < flip_gap_ms && next_big_streak >= 2;
+    /* big_streak / last_big_ms are committed only where a frame is actually pushed (below): a deferred frame
+       (pace / hold / flash-when-still / spinner / micro-tick) must not age the burst or the flip gap. */
     /* touch scroll: one update in flight - while any refresh still runs, the frame waits for it (the newest one goes out
        when the panel reports done). PACE: only when the frame mostly lands on the part that is still refreshing */
     if (g_scroll && waiter_on && may_pace && busy_any(now_ms())) { n_scroll_paced++; return 2; }
@@ -2164,11 +2166,15 @@ static int show_page_rows(struct shared_frame frame, int mode, int force_full, i
         if (now_ms() >= newwin_until) newwin_until = 0;
         else if (big) {
             newwin_until = 0; flip_count = 0; gc_count = 0; n_newwin++;
-#ifdef FBINK_FOR_KOBO
-            prev_has_heavy = cur_has_heavy;
-#endif
             if (g_tlog) fprintf(stderr, "[%lld] epd: new window: full flash\n", now_ms());
-            return push_region(0, 0, W, H, M_FULL) < 0 ? -3 : 0;
+            int rc = push_region(0, 0, W, H, M_FULL);
+            if (rc == 0) {
+                big_streak = 0;
+#ifdef FBINK_FOR_KOBO
+                prev_has_heavy = cur_has_heavy;
+#endif
+            }
+            return rc < 0 ? -3 : 0;
         }
     }
     if (pace && may_pace && mode != M_FULL && !g_scroll) {
@@ -2292,7 +2298,11 @@ static int show_page_rows(struct shared_frame frame, int mode, int force_full, i
             if (mode == M_AUTO && ui_mode != 2 && (frame_big || ((ui_mode == 1 || ui_mode == 3) && flip_total * 100 >= (long)W * H * page_pct)))
                 wm = M_REAGL;
             int rc = push_region(0, wy0, W, wy1, wm);
-            if (rc == 0) prev_has_heavy = cur_has_heavy;
+            if (rc == 0) {
+                prev_has_heavy = cur_has_heavy;
+                big_streak = next_big_streak;
+                if (mode != M_FULL && big) last_big_ms = t;
+            }
             frame_big = 0; g_burst = 0;
             return rc < 0 ? -3 : 0;
         }
@@ -2310,6 +2320,10 @@ static int show_page_rows(struct shared_frame frame, int mode, int force_full, i
             /* 整页变化交给硬件滑动动画；到 KFB_FLASH 页数时上面已经改成停下来以后整屏闪刷 */
             anim_next = 1;
             int rc = push_region(0, 0, W, H, M_AUTO);
+            if (rc == 0) {
+                big_streak = next_big_streak;
+                if (mode != M_FULL && big) last_big_ms = t;
+            }
             frame_big = 0; g_burst = 0;
             return rc < 0 ? -3 : 0;
         }
@@ -2356,6 +2370,10 @@ static int show_page_rows(struct shared_frame frame, int mode, int force_full, i
         if (push_region(cx0[i], cy0[i], cx1[i], cy1[i], rm) < 0) failed = 1;
     }
     if (nc > 1) busy_hold_leave();
+    if (!failed) {
+        big_streak = next_big_streak;
+        if (mode != M_FULL && big) last_big_ms = t;
+    }
 #ifdef FBINK_FOR_KOBO
     if (!failed && !g_scroll && (mode == M_FULL || flip_total * 100 >= (long)W * H * page_pct))
         prev_has_heavy = cur_has_heavy;

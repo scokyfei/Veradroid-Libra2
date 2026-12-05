@@ -83,18 +83,37 @@ badge() {
 hint() { [ "${GESTURE_HINT:-all}" = all ] && badge 800 "$POS" "$1" "$2"; return 0; }
 
 watch_ctl() {
-    local target=$1 ino=${2:-}
+    local target=$1 ino=${2:-} vh_uid _ack
     [ "${GESTURE_HINT:-all}" = off ] && return 0
     (
         sleep 4
         [ -e "$X/ctl/$target" ] || exit 0
         [ -z "$ino" ] || [ "$(stat -c '%i' "$X/ctl/$target" 2>/dev/null)" = "$ino" ] || exit 0
-        # VeraHome 收到手势后先写 $X/home/act.ack 再删请求（HostService.writeActAck）。删除失败时请求文件还在，
-        # 但 ack 的名字对得上、而且不比请求旧，就说明 Android 已经处理过了，不要误报“没有响应”。
-        if [ -f "$X/home/act.ack" ] && [ ! -L "$X/home/act.ack" ]; then
+        # VeraHome 收到手势后先写 $X/home/act.ack（动作名 + 发布时的 inode）再删请求（HostService.writeActAck）。
+        # 删除失败时请求文件还在，但 ack 的 inode 对得上就说明 Android 已经处理过，不要误报“没有响应”。
+        # $X/home 归 VeraHome（0700）；再核对 ack 属主，别的应用伪造的 ack 不算数。
+        vh_uid=
+        { IFS= read -r vh_uid < "$W/verahome.uid"; } 2>/dev/null || vh_uid=
+        case "$vh_uid" in
+            ''|*[!0-9]*) vh_uid=$(stat -c '%g' "$X/ctl/cmd" 2>/dev/null) ;;
+            *) [ "$vh_uid" -gt 0 ] 2>/dev/null || vh_uid=$(stat -c '%g' "$X/ctl/cmd" 2>/dev/null) ;;
+        esac
+        case "$vh_uid" in
+            ''|*[!0-9]*) vh_uid= ;;
+            *) [ "$vh_uid" -gt 0 ] 2>/dev/null || vh_uid= ;;
+        esac
+        _ack=
+        if [ -f "$X/home/act.ack" ] && [ ! -L "$X/home/act.ack" ] &&
+            { [ -z "$vh_uid" ] || [ "$(stat -c '%u' "$X/home/act.ack" 2>/dev/null)" = "$vh_uid" ]; }; then
             _ack=$(head -n 1 "$X/home/act.ack" 2>/dev/null)
-            if [ "$_ack" = "$target" ] && [ ! "$X/ctl/$target" -nt "$X/home/act.ack" ]; then
-                exit 0
+            if [ -n "$ino" ]; then
+                # Exact inode match: a same-named request published 1 s later (rapid double trigger) is NOT this ack.
+                [ "$_ack" = "$target $ino" ] && exit 0
+            else
+                # Only when the host could not capture an inode: name (optionally + inode) and a not-newer request.
+                case "$_ack" in
+                    "$target"|"$target "[0-9]*) [ ! "$X/ctl/$target" -nt "$X/home/act.ack" ] && exit 0 ;;
+                esac
             fi
         fi
         echo "[$(date +%T)] no response: $target" >> "$AL"

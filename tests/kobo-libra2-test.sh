@@ -2243,6 +2243,7 @@ fi
 # 16b. Batch 4A + 4B upstream-port regressions (Kobo Libra 2).
 b4_need() { grep -qE "$2" "$1" || fail "Batch 4: $3 (missing in ${1#$TOP/})"; }
 b4_fixed() { grep -qF -- "$2" "$1" || fail "Batch 4: $3 (missing in ${1#$TOP/})"; }
+b4_count() { grep -cF -- "$2" "$1" 2>/dev/null || true; }
 AB=$TOP/host/kobo/boot/lib/afterboot.sh
 CT=$TOP/host/kobo/boot/lib/container.sh
 AC=$TOP/host/kobo/boot/action.sh
@@ -2254,37 +2255,182 @@ DL=$J/Dl.java
 BT=$TOP/bluetooth/vdbtkeys.c
 AS_CONF4=$TOP/host/kobo/boot/appslim.conf
 
-# -- 4A-1 show_ime_with_hard_keyboard=1 on every boot + keep a user-chosen default IME
+# -- 4A-1 show_ime_with_hard_keyboard=1 once per install/upgrade (never overrides a user's 0) + keep a default IME
 b4_fixed "$AB" 'name="show_ime_with_hard_keyboard" value="1"' 'show_ime secure-setting check lost'
 b4_fixed "$AB" "settings put secure show_ime_with_hard_keyboard 1" 'show_ime is not written'
 b4_fixed "$AB" 'kept default $cur_def' 'VeraIME block no longer preserves a user default IME'
 b4_fixed "$AB" 'settings get secure enabled_input_methods' 'VeraIME enabled-input-methods merge lost'
+b4_fixed "$AB" '-kobo7"' 'afterboot ABV is not bumped to -kobo7'
+if grep -qF -- '-kobo6"' "$AB"; then
+    fail "Batch 4: afterboot ABV is still -kobo6 (show_ime block would re-run after the upgrade)"
+fi
+b4_ime=$(grep -nF "settings put secure show_ime_with_hard_keyboard 1" "$AB" | cut -d: -f1 | head -1)
+b4_ime=${b4_ime:-0}
+b4_ime0=$((b4_ime - 6)); [ "$b4_ime0" -ge 1 ] || b4_ime0=1
+if [ "$b4_ime" -le 0 ] ||
+    ! sed -n "${b4_ime0},${b4_ime}p" "$AB" | grep -qF 'AB_ONCE'; then
+    fail "Batch 4: show_ime_with_hard_keyboard is still re-applied on every boot (no AB_ONCE gate)"
+fi
 
-# -- 4A-2 act.ack + fresh act.panel (home/ separate from ctl/)
+# -- 4A-2 ctl trust (root OR VeraHome uid + inode) + act.ack in kfb/home + fresh act.lock/act.panel
 b4_fixed "$CT" 'mkdir -p "$X/home"' 'container does not create kfb/home'
-b4_fixed "$CT" 'chmod 1777 "$X" "$X/ctl" "$X/home"' 'kfb/home is not world-writable/sticky'
+b4_fixed "$CT" 'chmod 1777 "$X" "$X/ctl"' 'display_prepare no longer leaves kfb + ctl sticky/writable'
+if grep -qF 'chmod 1777 "$X" "$X/ctl" "$X/home"' "$CT"; then
+    fail "Batch 4: display_prepare resets kfb/home to 1777 (undoes cmd_fifo_permissions 0700)"
+fi
+b4_fixed "$CT" 'chown "$vh_uid:$vh_uid" "$X/home"' 'cmd_fifo_permissions does not give kfb/home to VeraHome'
+b4_fixed "$CT" 'chmod 0700 "$X/home"' 'kfb/home is never tightened to 0700'
+b4_fixed "$CT" 'chmod 1777 "$X/home"' 'first boot cannot give VeraHome a writable kfb/home'
+b4_fixed "$CT" 'chown 0:0 "$X/home"' 'UID-unavailable fallback leaves kfb/home unrestricted'
+b4_fixed "$CT" 'rm -f "$X/home/act.ack"' 'a foreign/symlinked act.ack is never dropped'
 b4_fixed "$HS" 'new File(HostLink.KFB + "home/act.ack")' 'HostService does not write home/act.ack'
-b4_fixed "$HS" 'writeActAck(name);' 'handle() does not ack act.*'
-b4_fixed "$HS" 'isRootRegularFile(lf)' 'act.lock startup scan misses owner/type check'
-b4_fixed "$HS" 'isRootRegularFile(pf)' 'act.panel startup scan misses owner/type check'
-b4_fixed "$HS" 'age >= -3000L && age < 3000L' 'act.panel freshness window lost'
-b4_fixed "$HS" 'panelReq && !LockScreen.showing()' 'startup act.panel no longer opens the panel'
+b4_fixed "$HS" 'android.system.StructStat statTrustedCtl(File f)' 'HostService lost statTrustedCtl()'
+b4_fixed "$HS" 'st.st_uid == android.system.Os.getuid()' 'HostService does not accept its own uid for ctl files'
+b4_fixed "$HS" 'st.st_uid == 0' 'HostService no longer accepts root-owned ctl files'
+b4_fixed "$HS" 'S_ISREG(st.st_mode)' 'HostService lost the regular-file check'
+b4_fixed "$HS" '(ino > 0 ? (name + " " + ino + "\n") : (name + "\n"))' 'act.ack payload lost the request inode'
+b4_fixed "$HS" 'writeActAck(n, st.st_ino)' 'startup scan does not ack the request inode'
+b4_fixed "$HS" 'writeActAck(name, st.st_ino)' 'handle() does not ack the request inode'
+b4_fixed "$HS" 'long age = System.currentTimeMillis() - lf.lastModified();' 'act.lock startup scan lost its freshness check'
+b4_fixed "$HS" 'long age = System.currentTimeMillis() - pf.lastModified();' 'act.panel startup scan lost its freshness check'
+if [ "$(b4_count "$HS" 'age >= -3000L && age < 3000L')" -lt 2 ]; then
+    fail "Batch 4: the 3 s freshness window is not applied to both act.lock and act.panel"
+fi
+b4_fixed "$HS" 'if (panelReq && !LockScreen.showing()) Panel.open(HostService.this);' 'startup act.panel no longer opens the panel'
+if grep -qF 'else if (panelReq' "$HS"; then
+    fail "Batch 4: startup act.panel is still chained with else-if after act.lock (a no-PIN lock swallows it)"
+fi
+b4_fixed "$HS" 'statTrustedCtl(f);' 'handle() does not trust-check act.* requests'
+b4_fixed "$HS" 'if (st == null) return;' 'handle() continues with a rejected act.* request'
+if grep -qF 'isRootRegularFile' "$HS"; then fail "Batch 4: isRootRegularFile still present in HostService"; fi
 if grep -qE 'CTL *\+ *"act\.ack"' "$HS"; then
     fail "Batch 4: act.ack must live in kfb/home, never kfb/ctl (CtlWatch loop)"
 fi
 b4_fixed "$AC" '"$X/home/act.ack"' 'watch_ctl does not check home/act.ack'
-b4_fixed "$AC" 'head -n 1 "$X/home/act.ack"' 'watch_ctl does not match the ack action name'
+b4_fixed "$AC" 'head -n 1 "$X/home/act.ack"' 'watch_ctl does not read the ack'
+b4_fixed "$AC" "stat -c '%u' \"\$X/home/act.ack\"" 'watch_ctl does not reject acks from another uid'
+b4_fixed "$AC" 'verahome.uid' 'watch_ctl does not read the VeraHome uid'
+b4_fixed "$AC" '[ "$_ack" = "$target $ino" ]' 'watch_ctl lost the exact inode match'
+b4_fixed "$AC" '"$target "[0-9]*)' 'watch_ctl lost the legacy name+inode fallback'
 b4_fixed "$AC" '长按左下角返回 Kobo' 'watch_ctl lost the Kobo no-response badge text'
 b4_need "$AC" 'sleep 4' 'watch_ctl no longer keeps the 4 s Kobo wait'
+check_b4_watch_ctl() (
+    set -e
+    R=$T/b4-watchctl
+    rm -rf "$R"; mkdir -p "$R/w" "$R/x/ctl" "$R/x/home"
+    if ! stat -c %Y / >/dev/null 2>&1; then
+        stat() {
+            case "$1:$2" in
+                -c:%i) command stat -f %i "$3" ;;
+                -c:%u) command stat -f %u "$3" ;;
+                -c:%g) command stat -f %g "$3" ;;
+                *) command stat "$@" ;;
+            esac
+        }
+    fi
+    X=$R/x; W=$R/w; AL=$R/actions.log; POS=t; GESTURE_HINT=all
+    sed -n '/^watch_ctl() {$/,/^}$/p' "$AC" | sed 's/^        sleep 4$/        :/' > "$R/fn.sh"
+    . "$R/fn.sh"
+    badge() { echo "$*" >> "$R/badges"; }
+    : > "$R/badges"
+    # 1. exact "<target> <inode>" ack: handled, no badge
+    printf '' > "$X/ctl/act.panel"
+    ino=$(stat -c '%i' "$X/ctl/act.panel")
+    printf 'act.panel %s\n' "$ino" > "$X/home/act.ack"
+    watch_ctl act.panel "$ino"
+    wait
+    if [ -s "$R/badges" ]; then exit 1; fi
+    # 2. same target published again with another inode (rapid double trigger): stale ack must NOT count
+    printf 'act.panel %s\n' "$((ino + 1))" > "$X/home/act.ack"
+    watch_ctl act.panel "$ino"
+    wait
+    [ "$(wc -l < "$R/badges")" -eq 1 ] || exit 1
+    # 3. ack owned by another uid than verahome.uid: forged, must NOT count
+    vh=$(( $(id -u) + 1 ))
+    printf '%s\n' "$vh" > "$W/verahome.uid"
+    printf 'act.panel %s\n' "$ino" > "$X/home/act.ack"
+    watch_ctl act.panel "$ino"
+    wait
+    [ "$(wc -l < "$R/badges")" -eq 2 ] || exit 1
+    exit 0
+)
+if check_b4_watch_ctl; then
+    ok "watch_ctl ack fixture: exact inode passes; stale inode and foreign-uid ack fire the badge"
+else
+    fail "watch_ctl ack fixture: inode matching or uid rejection is wrong"
+fi
 
-# -- 4A-3 appdata_owner_fix + HostReq mkdirs TOCTOU
+# -- 4A-3 appdata_owner_fix: no /data/user/0 walk, symlink-safe, hostreq only in data/data, strict modes
 b4_fixed "$CT" 'appdata_owner_fix() {' 'container appdata_owner_fix missing'
 b4_fixed "$CT" 'for ad_p in com.veradroid.home com.veradroid.ime' 'appdata_owner_fix package list wrong'
+b4_fixed "$CT" 'for ad_rel in "data/data/$ad_p" "data/user_de/0/$ad_p"; do' 'appdata_owner_fix still walks unexpected data dirs'
+if grep -qF 'data/user/0/$ad_p' "$CT"; then
+    fail "Batch 4: appdata_owner_fix still walks /data/user/0 (symlink to /data/data: double chown + escape)"
+fi
+b4_fixed "$CT" 'safe_path_no_symlink "$SYS" "$ad_rel"' 'appdata_owner_fix does not verify every parent component'
+b4_fixed "$CT" 'if [ "$ad_p" = com.veradroid.home ] && [ "$ad_rel" = "data/data/$ad_p" ]' 'files/hostreq is not restricted to data/data/com.veradroid.home'
+b4_fixed "$CT" 'for ad_x in "$ad_d" "$ad_d/cache" "$ad_d/code_cache" "$ad_d/files" "$ad_d/shared_prefs"; do' 'appdata_owner_fix scans hostreq outside data/data'
+b4_fixed "$CT" '[ "$ad_m" = 700 ]' 'appdata_owner_fix does not require exact 700 on the top-level data dir'
 b4_fixed "$CT" 'find -P "$ad_d" ! -type l -exec chown' 'appdata_owner_fix follows symlinks'
-b4_fixed "$CT" 'chmod 0700 "$ad_d" "$ad_d/files" "$ad_d/files/hostreq"' 'appdata_owner_fix permissions lost'
+b4_fixed "$CT" 'ad_chown_ok=1' 'appdata_owner_fix does not track chown success'
+b4_fixed "$CT" 'ad_chmod_ok=1' 'appdata_owner_fix does not track chmod success'
+b4_fixed "$CT" "{} ';'" 'appdata_owner_fix has no POSIX find -exec chown {} ; fallback'
+b4_fixed "$CT" 'repair failed' 'appdata_owner_fix always logs repaired even when chown failed'
 b4_fixed "$CT" 'appdata_owner_fix      #' 'container_start does not call appdata_owner_fix'
 b4_fixed "$AB" 'type appdata_owner_fix >/dev/null 2>&1 && appdata_owner_fix' 'afterboot does not call appdata_owner_fix'
 b4_fixed "$HR" '!dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory()' 'HostReq mkdirs race window still open'
+check_b4_appdata_fix() (
+    set -e
+    R=$T/b4-appdata
+    rm -rf "$R"; mkdir -p "$R"
+    # safe_path_no_symlink walks every component from /: macOS /tmp and /var are symlinks, so canonicalise the fixture.
+    R=$(CDPATH= cd -- "$R" && pwd -P)
+    S=$R/sys
+    mkdir -p "$S/data/system" "$S/data/data/com.veradroid.home/files" \
+             "$S/data/user_de/0/com.veradroid.home/files"
+    printf 'com.veradroid.home 4242 0 0\n' > "$S/data/system/packages.list"
+    chmod 755 "$S/data/data/com.veradroid.home" "$S/data/user_de/0/com.veradroid.home"
+    if ! stat -c %Y / >/dev/null 2>&1; then
+        stat() {
+            case "$1:$2" in
+                -c:%a) command stat -f %Lp "$3" ;;
+                -c:%u) command stat -f %u "$3" ;;
+                -c:%g) command stat -f %g "$3" ;;
+                -c:%u:%g) printf '%s:%s\n' "$(command stat -f %u "$3")" "$(command stat -f %g "$3")" ;;
+                *) command stat "$@" ;;
+            esac
+        }
+    fi
+    SYS=$S
+    LOG=$R/log; : > "$LOG"
+    t() { echo "$*" >> "$LOG"; }
+    sed -n '/^safe_path_no_symlink() {$/,/^}$/p' "$TOP/host/kobo/boot/lib/common.sh" > "$R/fn.sh"
+    sed -n '/^appdata_owner_fix() {$/,/^}$/p' "$CT" >> "$R/fn.sh"
+    . "$R/fn.sh"
+    # chown succeeds (the real chown cannot cross uids in the unprivileged test run)
+    FIND_RC=0
+    find() { return "$FIND_RC"; }
+    appdata_owner_fix
+    [ "$(stat -c '%a' "$S/data/data/com.veradroid.home")" = 700 ] || exit 1
+    [ -d "$S/data/data/com.veradroid.home/files/hostreq" ] || exit 1
+    [ ! -e "$S/data/user_de/0/com.veradroid.home/files/hostreq" ] || exit 1
+    grep -qF 'data/data/com.veradroid.home(mode=755)' "$LOG" || exit 1
+    grep -qF 'app data:' "$LOG" || exit 1
+    grep -qF 'repaired' "$LOG" || exit 1
+    grep -qF 'user_de/0/com.veradroid.home' "$LOG" || exit 1
+    # chown fails: must be reported as repair failed, never as repaired
+    FIND_RC=1
+    chmod 755 "$S/data/data/com.veradroid.home"
+    : > "$LOG"
+    appdata_owner_fix
+    grep -qF 'repair failed' "$LOG" || exit 1
+    exit 0
+)
+if check_b4_appdata_fix; then
+    ok "appdata_owner_fix fixture: 755 flagged, repaired -> 700; hostreq only in data/data; chown failure -> repair failed"
+else
+    fail "appdata_owner_fix fixture: mode 755 not flagged, hostreq leaked into user_de, or chown failure logged as repaired"
+fi
 
 # -- 4A-4 foreground WeRead -500 + VeraHome -700 floor; -800 and :seg untouched
 b4_fixed "$MM" 'weread_fg_protect() {' 'memory.sh weread_fg_protect missing'
@@ -2334,7 +2480,7 @@ else
     fail "weread_fg_protect behavioural fixture: wrong oom_score_adj transition"
 fi
 
-# -- 4B-1 epd.c live ROT clear + big_streak >= 2, all Kobo logic intact
+# -- 4B-1 epd.c live ROT clear + big_streak/last_big_ms committed only after a successful push
 b4_fixed "$EPD" 'if (cur_y8) memset(cur_y8, 0xff, (size_t)W * H);' 'ROT no longer clears cur_y8 on every live rotation'
 if grep -qF 'r == 180 && VW < W' "$EPD"; then
     fail "Batch 4: ROT clear still limited to 180/VW<W"
@@ -2342,8 +2488,29 @@ fi
 b4_fixed "$EPD" 'qp_valid = 0; qp_n = 0; qp_lowq = 0;' 'ROT does not reset the quality-pass state'
 b4_fixed "$EPD" 'scroll_dirty = 0; scroll_raw_y8 = 0;' 'ROT does not reset scroll state'
 b4_fixed "$EPD" 'static int big_streak = 0;' 'big_streak counter missing'
-b4_fixed "$EPD" 'big_streak++' 'big_streak never advances'
-b4_fixed "$EPD" 'big_streak >= 2' 'DU burst no longer requires 3+ large frames'
+b4_fixed "$EPD" 'int next_big_streak = big_streak;' 'epd does not stage big_streak before pacing/hold/flash checks'
+b4_fixed "$EPD" 'next_big_streak = big_streak + 1;' 'epd big_streak never advances'
+b4_fixed "$EPD" 'next_big_streak >= 2' 'DU burst no longer requires 3+ large frames'
+b4_fixed "$EPD" 'last_big_ms > 0 && t - last_big_ms < flip_gap_ms && next_big_streak >= 2' 'epd burst no longer checks the previous large frame'
+if grep -qF 'big_streak++' "$EPD"; then
+    fail "Batch 4: epd big_streak is still mutated before the frame is actually pushed"
+fi
+if grep -qE '^    if \(mode != M_FULL && big\) last_big_ms = t;$' "$EPD"; then
+    fail "Batch 4: epd last_big_ms is still primed before pacing/hold/flash early returns"
+fi
+b4_pace=$(grep -n 'if (ov \* 2 >= total) return 2;' "$EPD" | cut -d: -f1 | head -1)
+b4_push=$(grep -n 'big_streak = next_big_streak;' "$EPD" | cut -d: -f1 | head -1)
+if [ -z "$b4_pace" ] || [ -z "$b4_push" ] || [ "$b4_push" -le "$b4_pace" ]; then
+    fail "Batch 4: epd commits big_streak before the pace return 2 / hold return 1 early exits"
+fi
+if [ "$(b4_count "$EPD" 'big_streak = next_big_streak;')" -lt 3 ]; then
+    fail "Batch 4: epd is missing a post-push big_streak commit (Kobo anim / MTK anim / main loop)"
+fi
+if [ "$(b4_count "$EPD" 'if (mode != M_FULL && big) last_big_ms = t;')" -lt 3 ]; then
+    fail "Batch 4: epd is missing a post-push last_big_ms commit (Kobo anim / MTK anim / main loop)"
+fi
+b4_fixed "$EPD" 'int rc = push_region(0, 0, W, H, M_FULL);' 'epd NEWWIN full flash no longer checks the push result'
+b4_fixed "$EPD" 'frame_big = 0; g_burst = 0; g_scroll = 0;' 'epd main loop lost its frame-state reset'
 b4_fixed "$EPD" 'kobo_wipe_y8' 'Kobo strip-wipe lost'
 b4_fixed "$EPD" 'g_has_eclipse' 'Kobo Eclipse waveform logic lost'
 b4_fixed "$EPD" 'prev_has_heavy' 'Kobo heavy-page flash logic lost'
@@ -2368,12 +2535,36 @@ b4_fixed "$CB" 'private float hideW()' 'CandidateBar 收起 width missing'
 b4_fixed "$CB" 'private float hideRight(int w)' 'CandidateBar right-edge alignment missing'
 b4_fixed "$CB" '"收起"' 'CandidateBar 收起 label missing'
 
-# -- 4B-3 universal Bluetooth page-turner protocols
-for b4_t in EV_REL REL_WHEEL REL_HWHEEL EV_ABS ABS_MT_POSITION_X BTN_TOUCH emit_turn now_ms '#ifdef BTN_SOUTH' '--no-kindle-pt' '--map' '--swap' '--conf' '--action' '--state'; do
+# -- 4B-3 universal Bluetooth page-turner protocols + pass-through / double-flip / held-key fixes
+for b4_t in EV_REL REL_WHEEL REL_HWHEEL EV_ABS ABS_MT_POSITION_X BTN_TOUCH emit_turn mono_ms '#ifdef BTN_SOUTH' '--no-kindle-pt' '--map' '--swap' '--conf' '--action' '--state'; do
     b4_fixed "$BT" "$b4_t" "vdbtkeys missing $b4_t"
 done
+if grep -qF 'now_ms' "$BT"; then
+    fail "Batch 4: vdbtkeys still defines/uses now_ms alongside mono_ms"
+fi
+b4_fixed "$BT" 'static long long last = 1;' 'vdbtkeys mono_ms does not preserve the last good timestamp'
+b4_fixed "$BT" 'long long rel_ts_ms;' 'vdbtkeys rel_ts_ms is not long long'
+b4_fixed "$BT" 'long long last_swipe_ms;' 'vdbtkeys last_swipe_ms is not long long'
 b4_fixed "$BT" 'dv->abs_touch = 0;' 'vdbtkeys does not clear abs state on release/close'
 b4_fixed "$BT" 'dv->rel_x = dv->rel_y = 0;' 'vdbtkeys does not clear rel state on release/close'
+b4_fixed "$BT" 'dv->rel_btn = 0;' 'vdbtkeys does not clear rel_btn on release/close'
+b4_fixed "$BT" 'int rel_btn;' 'vdbtkeys has no rel_btn state'
+b4_fixed "$BT" 'if (!dv->rel_btn) continue;' 'vdbtkeys still turns pages on plain mouse movement'
+b4_fixed "$BT" 'if (c == BTN_LEFT) {' 'vdbtkeys does not arm rel_btn from BTN_LEFT'
+b4_fixed "$BT" 'if (c == BTN_RIGHT) continue;' 'vdbtkeys forwards unadvertised BTN_RIGHT to Android'
+b4_fixed "$BT" 'btkeys_ref[m] != 0' 'vdbtkeys emit_turn can emit an EV_KEY 0 that cuts off a held key'
+b4_fixed "$BT" 'held, skipped' 'vdbtkeys emit_turn lost the held-key skip log'
+b4_fixed "$BT" 'm < 0 || m >= KEY_CNT' 'vdbtkeys emit_turn does not bound-check the remapped key'
+for b4_kskip in KEY_BACK KEY_PLAYPAUSE BTN_LEFT BTN_RIGHT; do
+    if sed -n '/^static int direction(int code) {$/,/^}$/p' "$BT" |
+        grep -qE "(^|[^A-Za-z0-9_])$b4_kskip([^A-Za-z0-9_]|$)"; then
+        fail "Batch 4: vdbtkeys direction() still swallows $b4_kskip instead of passing it through"
+    fi
+done
+for b4_pk in KEY_PLAYPAUSE KEY_BACK; do
+    sed -n '/^static const int pt_keys\[\] =/,/};/p' "$BT" | grep -qF -- "$b4_pk" ||
+        fail "Batch 4: vdbtkeys pt_keys[] no longer declares $b4_pk"
+done
 
 # -- 4B-4 Tomato Novel login / long-link fix (rules kept but commented out)
 for b4_c in com.a.d.DpProvider com.bytedance.common.wschannel.server.WsChannelService com.bytedance.common.wschannel.client.WsClientService; do

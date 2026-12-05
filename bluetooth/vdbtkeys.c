@@ -64,8 +64,9 @@ struct dev {
     unsigned short mapped[KEY_CNT];  /* emitted key code + 1, or 0 when up */
     unsigned long down[NLONGS(KEY_CNT)];
     int rel_x, rel_y;
-    int64_t rel_ts_ms;
-    int64_t last_swipe_ms;
+    int rel_btn;       /* BTN_LEFT held: only then do REL_X/REL_Y form a swipe (mouse move alone must not turn pages) */
+    long long rel_ts_ms;
+    long long last_swipe_ms;
     int abs_touch;
     int abs_have_x, abs_have_y;
     int abs_start_set_x, abs_start_set_y;
@@ -122,10 +123,14 @@ static void read_conf(void) {
 
 static void run_action(const char *a, const char *arg);
 
+/* Monotonic milliseconds for swipe throttling (independent of the wall clock). If clock_gettime ever fails we keep
+ * returning the last good value (initialised to 1 so a valid timestamp is always > 0) instead of jumping to 0. */
 static long long mono_ms(void) {
+    static long long last = 1;
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+        last = (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    return last;
 }
 
 static void poke_keepalive(void) {
@@ -187,9 +192,6 @@ static int direction(int code) {
 #ifdef KEY_CAMERA
     case KEY_CAMERA:
 #endif
-#ifdef KEY_PLAYPAUSE
-    case KEY_PLAYPAUSE:
-#endif
 #ifdef KEY_FASTFORWARD
     case KEY_FASTFORWARD:
 #endif
@@ -204,9 +206,6 @@ static int direction(int code) {
 #endif
 #ifdef KEY_MEDIA
     case KEY_MEDIA:
-#endif
-#ifdef BTN_LEFT
-    case BTN_LEFT:
 #endif
 #ifdef BTN_SOUTH
     case BTN_SOUTH:
@@ -223,17 +222,11 @@ static int direction(int code) {
 #ifdef KEY_REWIND
     case KEY_REWIND:
 #endif
-#ifdef KEY_BACK
-    case KEY_BACK:
-#endif
 #ifdef KEY_BACKSPACE
     case KEY_BACKSPACE:
 #endif
 #ifdef KEY_CHANNELDOWN
     case KEY_CHANNELDOWN:
-#endif
-#ifdef BTN_RIGHT
-    case BTN_RIGHT:
 #endif
 #ifdef BTN_WEST
     case BTN_WEST:
@@ -248,13 +241,6 @@ static int direction(int code) {
         return -1;
     }
     return 0;
-}
-
-/* Monotonic milliseconds for swipe throttling (independent of the wall clock). */
-static int64_t now_ms(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
-    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
 static int remap(int code) {
@@ -450,6 +436,7 @@ static void dev_release_keys(struct dev *dv) {
     int sent = 0;
     /* Forget partial wheel / touch-ring gestures: the next event after a grab/release must start from zero. */
     dv->rel_x = dv->rel_y = 0;
+    dv->rel_btn = 0;
     dv->rel_ts_ms = 0;
     dv->last_swipe_ms = 0;
     dv->abs_touch = 0;
@@ -548,6 +535,9 @@ static void scan_all(void) {
 static void emit_turn(struct dev *dv, int dir, const char *src) {
     (void)dv;
     int m = remap(dir > 0 ? KEY_PAGEDOWN : KEY_PAGEUP);
+    if (m < 0 || m >= KEY_CNT) return;
+    /* Never cut off a key another device already holds: a synthetic tap would emit EV_KEY m 0 underneath it. */
+    if (btkeys_ref[m] != 0) { lg("%s dir=%d -> %d (held, skipped)", src, dir, m); return; }
     epd_dir(swap_dir ? -dir : dir);
     emit(btkeys, EV_KEY, m, 1);
     emit(btkeys, EV_SYN, SYN_REPORT, 0);
@@ -596,7 +586,10 @@ static void handle(struct dev *dv) {
                     if (v > 0) emit_turn(dv, 1, "rel-hwheel");
                     else if (v < 0) emit_turn(dv, -1, "rel-hwheel");
                 } else if (c == REL_X || c == REL_Y) {
-                    int64_t now = now_ms();
+                    /* Air mouse / mouse movement is only a swipe while BTN_LEFT is held; moving the pointer
+                       (or the air-mouse gyro) alone must never turn a page. */
+                    if (!dv->rel_btn) continue;
+                    long long now = mono_ms();
                     if (dv->rel_ts_ms && now - dv->rel_ts_ms > 500) { dv->rel_x = 0; dv->rel_y = 0; }
                     dv->rel_ts_ms = now;
                     if (c == REL_X) dv->rel_x += v;
@@ -641,7 +634,7 @@ static void handle(struct dev *dv) {
                             else dir = dx < -40 ? 1 : (dx > 40 ? -1 : 0);
                         }
                         if (dir) {
-                            int64_t now = now_ms();
+                            long long now = mono_ms();
                             if (!dv->last_swipe_ms || now - dv->last_swipe_ms >= 220) {
                                 dv->last_swipe_ms = now;
                                 emit_turn(dv, dir, "abs-swipe");
@@ -654,6 +647,24 @@ static void handle(struct dev *dv) {
                 }
                 continue;
             }
+#ifdef BTN_LEFT
+            if (c == BTN_LEFT) {
+                /* Mouse / air-mouse button: arm the relative-swipe accumulator, never forward the button itself
+                   (BTN_LEFT is not advertised by veradroid-btkeys, so Android would ignore it anyway). */
+                if (v == 1) {
+                    poke_keepalive();
+                    dv->rel_btn = 1;
+                    dv->rel_x = 0; dv->rel_y = 0; dv->rel_ts_ms = 0;
+                } else if (v == 0) {
+                    dv->rel_btn = 0;
+                    dv->rel_x = 0; dv->rel_y = 0; dv->rel_ts_ms = 0;
+                }
+                continue;
+            }
+#endif
+#ifdef BTN_RIGHT
+            if (c == BTN_RIGHT) continue;   /* right click is not a page turn: keep BTN_RIGHT out of btkeys */
+#endif
             if (v == 1) poke_keepalive();
             if (c == KEY_BRIGHTNESSUP || c == KEY_BRIGHTNESSDOWN) {
                 if (v > 0) SETBIT(c, dv->down);
