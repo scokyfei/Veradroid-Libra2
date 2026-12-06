@@ -215,6 +215,13 @@ after_boot() {
     chmod 1777 "$X" 2>/dev/null || true
     rm -f "$VD/state/boot.dexopt.grace"
     rm -f $SYS/sysfont.try       # 带着系统字体开机完成了（container.sh 的 sysfont_prepare）
+    # container_start runs sysfont_mount asynchronously in the mount namespace,
+    # writing $W/sysfont/mounted a few seconds after veradroid.sh's boot-time
+    # settings_publish; republish once boot finishes so SYSTEM_FONT_LIVE is live.
+    if [ -f "$W/sysfont/mounted" ] && type settings_publish >/dev/null 2>&1; then
+        settings_load 2>/dev/null || true
+        settings_publish
+    fi
     type lock_reset_check >/dev/null 2>&1 && lock_reset_check   # USB 上的锁屏密码重置文件（lock.sh）
     boot_data_check
     cut -d. -f1 /proc/uptime > $W/booted     # compile.sh：开机完成一分钟后才开始后台预编译（看门狗）

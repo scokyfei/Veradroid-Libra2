@@ -6879,6 +6879,23 @@ else
     fail "P0-1 settings_publish fixture: SYSTEM_FONT_LIVE not gated by the mounted marker"
 fi
 
+# Cold boot: veradroid.sh's boot-time settings_publish runs before the async
+# sysfont_mount (container_start, mount namespace) writes $W/sysfont/mounted,
+# so after_boot must republish once boot finishes. Assert the marker guard is
+# after after_boot clears the sysfont.try 2-boot failure counter.
+AB_BODY=$(awk '/^after_boot\(\)/,/^}/' "$AFTER")
+ab_try=$(printf '%s\n' "$AB_BODY" | grep -nF 'rm -f $SYS/sysfont.try' | head -n 1 | cut -d: -f1)
+ab_live=$(printf '%s\n' "$AB_BODY" | grep -nF '[ -f "$W/sysfont/mounted" ]' | head -n 1 | cut -d: -f1)
+ab_pub=$(printf '%s\n' "$AB_BODY" | grep -nE '^[[:space:]]*settings_publish[[:space:]]*$' | head -n 1 | cut -d: -f1)
+if [ -n "$AB_BODY" ] && [ -n "$ab_try" ] && [ -n "$ab_live" ] && [ -n "$ab_pub" ] \
+    && [ "$ab_live" -gt "$ab_try" ] && [ "$ab_pub" -gt "$ab_try" ] \
+    && printf '%s\n' "$AB_BODY" | grep -qF 'type settings_publish >/dev/null 2>&1' \
+    && printf '%s\n' "$AB_BODY" | grep -qF 'settings_load 2>/dev/null || true'; then
+    ok "P0-1 afterboot.sh static: post-boot republish after sysfont.try clear reports SYSTEM_FONT_LIVE once sysfont/mounted exists"
+else
+    fail "P0-1 afterboot.sh static: missing post-boot settings_load/settings_publish for the async sysfont_mount marker"
+fi
+
 check_sysfont_mount_copy() (
     set +eu
     D=$T/p01-mount; rm -rf "$D"; mkdir -p "$D/w/sysfont" "$D/r/dev" "$D/r/system/etc" "$D/vd/fonts" || exit 1
