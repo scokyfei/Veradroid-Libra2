@@ -2,15 +2,15 @@
 
 *An optimized Android 7.1.1 reading environment (VeraDroid port) for **Kobo Libra 2 (N418)** — supporting both **NickelMenu** and **KOReader**, true `mem` deep sleep, NEON Skia E-Ink rendering, and incremental offline upgrades.*
 
-将开源项目 [VeraDroid](https://github.com/xyc0677/veradroid)（`legacy` 分支，Android 7.1.1 / 32-bit ARMv7）深度移植并优化到 **Kobo Libra 2 (N418)**，复用并融合 [Koboweread](https://github.com/scokyfei/Koboweread) 的内核模块与阅读器硬件调优方案。
+将开源项目 [VeraDroid](https://github.com/xyc0677/veradroid)（`legacy` 分支，Android 7.1.1 / 32-bit ARMv7）深度移植并优化到 **Kobo Libra 2 (N418)**，完成 Kobo 内核模块适配与全套阅读器硬件及墨水屏调优。
 
 Android 运行在独立的 `ext4` 系统镜像（`veradroid-sys.img`）与挂载命名空间容器内，**不刷机、不替换 Kobo 内核、不改动 Kobo 系统分区与原生书库**；退出后自动卸载镜像与 loop 设备，不影响 USB 传书，随时一键返回 Kobo 原生界面（Nickel）或 KOReader。
 
 - **上游项目**：[VeraDroid](https://github.com/xyc0677/veradroid)（原作者 `ajie` · [veradroid.wenjin.jp](https://veradroid.wenjin.jp)）
-- **Kobo 移植与优化**：`scokyfei`（参考 [Koboweread](https://github.com/scokyfei/Koboweread)）
+- **Kobo 移植与优化**：`scokyfei`
 - **开源协议**：GPL-3.0-or-later（见 [`LICENSE`](LICENSE)、[`NOTICE`](NOTICE)、[`THIRD_PARTY.md`](THIRD_PARTY.md)）
 
-> 本项目为社区开源项目，与 Rakuten Kobo、Google、腾讯或 Amazon 均无关联。发布的安装包不含任何个人数据或第三方闭源应用 APK（如微信读书需由用户自行安装）。
+> 本项目为社区开源项目，与 Rakuten Kobo、Google 或 Amazon 均无关联。发布的安装包不含任何个人数据或第三方闭源应用 APK，所需第三方阅读应用请由用户自行安装。
 
 ---
 
@@ -43,7 +43,7 @@ Android 运行在独立的 `ext4` 系统镜像（`veradroid-sys.img`）与挂载
   - 基于 Kobo 原生 BlueZ 5.63 与 BlueALSA，支持 **蓝牙 HID 翻页器**（`vdbtkeys` 实时键位映射与方向互换）及 **A2DP 蓝牙耳机/音箱音频输出**（内置自研 `audio.primary.kindle.so` HAL，听书/朗读直接走蓝牙，播放期间自动防休眠）。
 - **低内存、流畅翻页与深度省电调优**：
   - `256 MB` ZRAM + `vdsqueeze` 冷页预挤压 + 零 FUSE `kobo-sdcard` 绑定挂载 + 后台应用智能 `speed-profile` / `speed` AOT 预编译；
-  - 微信读书专项流畅度调优（`WRCommonPool` 防优先级反转、保守 CMS 堆窗口防连环 GC、实体翻页键按下即解除限频与 400 ms Boost、阅读模式全刷静默优化）；
+  - 单核阅读流畅度调优（线程池防优先级反转、保守 CMS 堆窗口防连环 GC、实体翻页键按下即解除限频与 400 ms Boost、阅读模式全刷静默优化）；
   - **真 `mem` 深度休眠**（过滤 Linux 4.1 伪 RTC 唤醒，待机功耗低至 ~0.1%/h）、阅读静止 15s 自动 Wi-Fi LPS 省电（充电/SSH 期间自动保持全速）、CPU 静止柔和限频、独立无操作息灯。
 - **完整 VeraHome 桌面生态**：
   - 6 大分层设置、6 格快捷下拉面板（含蓝牙开关与长按管理）、顶栏蓝牙状态图标、内置应用商店 & 字体商店（6 位绑定码登录）、本机 APK 一键扫描安装、局域网网页传书 / Kobo 专属管理后台（PIN 保护）、离线阅读器、阅读时长统计、自定义屏保与锁屏（支持 Kobo 根目录 `reset-pin.txt` 重置）。
@@ -52,7 +52,7 @@ Android 运行在独立的 `ext4` 系统镜像（`veradroid-sys.img`）与挂载
   - 支持**配置一键备份与还原**（归档至 `.adds/Veradroid-Libra2/backup/`，自动剔除凭证与锁屏密码）及**一键导出诊断日志包**（直出至 Kobo 盘根目录或经 Web 管理端直接下载）；
   - 内置桌面与双入口离线升级管理器（`localupdate.sh`），支持 SHA-256 校验、防降级检查、失败自动回滚，增量升级 **100% 保留已装应用、书籍、阅读进度与设置**。
 
-完整的技术实现、微信读书专项优化与实机基准测试数据见：[`docs/kobo-libra2-optimizations.md`](docs/kobo-libra2-optimizations.md)。
+完整的技术实现、系统级优化与硬件适配说明见：[`docs/kobo-libra2-optimizations.md`](docs/kobo-libra2-optimizations.md)。
 
 ---
 
@@ -88,7 +88,7 @@ Android 运行在独立的 `ext4` 系统镜像（`veradroid-sys.img`）与挂载
 - **方式 B（USB 覆盖解压）**：
   - 将 `-upgrade.zip` 中的 `.adds` 目录直接解压覆盖到 Kobo 根目录即可（升级包不含 `veradroid-sys.img` 与 `settings.conf`，不会清除任何个人数据）。
 
-### 三、安装第三方应用（如微信读书墨水屏版）
+### 三、安装第三方应用
 
 1. **应用商店**：进入桌面 →「应用商店」直接搜索安装；
 2. **USB 自动安装**：将 32 位 ARM（`armeabi-v7a`）APK 放入 `.adds/Veradroid-Libra2/apps/`，启动后自动安装并清理原 APK；
@@ -119,7 +119,7 @@ TOOLS_DIR=/path/to/tools bash tools/kobo/build-verahome.sh
 BIN_DIR=build/kobo-bin \
 EXTRA_BIN_DIR=/path/to/extra-kobo-bins \
 LEGACY_DIR=/path/to/veradroid-legacy/veradroid-pw6 \
-KMOD_DIR=/path/to/Koboweread/kernels \
+KMOD_DIR=/path/to/kobo-kernels \
   sh tools/kobo/build-release.sh dist
 ```
 
@@ -134,7 +134,7 @@ KMOD_DIR=/path/to/Koboweread/kernels \
 | [`input/legacy/vinput.c`](input/legacy/vinput.c) | 触摸 / 实体翻页键 / `kx122` 自动旋转 / 边缘滑光输入前端 |
 | [`android/packages/VeraHome/`](android/packages/VeraHome/) | Kobo 适配版 VeraHome 桌面与系统服务源码 |
 | [`tools/kobo/`](tools/kobo/) | Kobo 编译、打包、Bionic `madvise`/Skia NEON 垫片与运行时优化脚本 |
-| [`docs/kobo-libra2-optimizations.md`](docs/kobo-libra2-optimizations.md) | 完整功能清单、优化说明与 Kobo Libra 2 实机基准测试记录 |
+| [`docs/kobo-libra2-optimizations.md`](docs/kobo-libra2-optimizations.md) | 完整功能清单、硬件适配与系统级优化说明 |
 
 ## 致谢与许可
 
