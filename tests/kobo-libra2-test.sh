@@ -6,11 +6,38 @@ set -eu
 TOP=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/vd-kobo-tests.XXXXXX")
 trap 'rm -rf "$T"' EXIT
-FAIL=0
-SKIP=0
-ok()   { echo "PASS: $*"; }
-skip() { echo "SKIP: $*"; SKIP=$((SKIP + 1)); }
-fail() { echo "FAIL: $*" >&2; FAIL=$((FAIL + 1)); }
+
+# Shared PASS/FAIL/SKIP counters, macOS/BusyBox stat shim, JDK/Zig discovery,
+# module selection (KOBO_TEST_ONLY) and timing (KOBO_TEST_TIMING) live in the
+# modular harness library. Keep this file's variables (TOP/T) set before it.
+. "$TOP/tests/kobo/lib.sh"
+
+# Reject KOBO_TEST_ONLY typos before running anything: an unknown name would
+# otherwise select no tests at all and still print "ALL ... PASSED".
+if [ -n "${KOBO_TEST_ONLY:-}" ]; then
+    kobo_known=core
+    for kobo_m in "$TOP"/tests/kobo/*-test.sh; do
+        [ -f "$kobo_m" ] || continue
+        kobo_mod=$(kobo_module_name "${kobo_m##*/}") || continue
+        kobo_known="$kobo_known $kobo_mod"
+    done
+    kobo_only_rest=$KOBO_TEST_ONLY,
+    while [ -n "$kobo_only_rest" ]; do
+        kobo_only_tok=${kobo_only_rest%%,*}
+        kobo_only_rest=${kobo_only_rest#*,}
+        kobo_only_ok=0
+        for kobo_valid in $kobo_known; do
+            [ "$kobo_valid" = "$kobo_only_tok" ] && { kobo_only_ok=1; break; }
+        done
+        [ "$kobo_only_ok" = 1 ] || fail "unknown KOBO_TEST_ONLY module: $kobo_only_tok"
+    done
+    [ "$FAIL" -eq 0 ] || exit 1
+fi
+
+# The big in-file suite is module "core". With KOBO_TEST_ONLY set and "core"
+# not listed we skip straight to the tests/kobo/*-test.sh modules below.
+if kobo_test_want core; then
+kobo_timing_begin
 
 # 1. Shell syntax check on all Kobo host & build scripts
 bad_sh=
@@ -6914,7 +6941,7 @@ fi
 # the original post-boot spot (after the dexopt grace clear, before lock reset).
 AB_BODY=$(awk '/^after_boot\(\)/,/^}/' "$AFTER")
 AB_SFD_BODY=$(awk '/^afterboot_sysfont_done\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$AFTER")
-ab_sfd_try=$(printf '%s\n' "$AB_SFD_BODY" | grep -nF 'rm -f $SYS/sysfont.try' | head -n 1 | cut -d: -f1)
+ab_sfd_try=$(printf '%s\n' "$AB_SFD_BODY" | grep -nF 'rm -f "$SYS/sysfont.try"' | head -n 1 | cut -d: -f1)
 ab_sfd_live=$(printf '%s\n' "$AB_SFD_BODY" | grep -nF '[ -f "$W/sysfont/mounted" ]' | head -n 1 | cut -d: -f1)
 ab_sfd_pub=$(printf '%s\n' "$AB_SFD_BODY" | grep -nE '^[[:space:]]*settings_publish[[:space:]]*$' | head -n 1 | cut -d: -f1)
 ab_call=$(printf '%s\n' "$AB_BODY" | grep -nE '^[[:space:]]*afterboot_sysfont_done[[:space:]]*$' | head -n 1 | cut -d: -f1)
@@ -7337,6 +7364,52 @@ if grep -q 'private static final String\[\] FLASH_V = { "0", "1", "3", "6", "8",
 else
     fail "P0-2 Panel: 10/20-page steps missing from FLASH_V or labels"
 fi
+
+kobo_timing_report core
+fi  # kobo_test_want core
+
+# ---------------------------------------------------------------------------
+# Modular suites (P2): tests/kobo/*-test.sh
+#
+# Each module is a standalone POSIX-sh script that sources tests/kobo/lib.sh,
+# prints PASS/FAIL/SKIP lines and ends with a machine-readable SUMMARY line.
+# With no KOBO_TEST_ONLY the modules run after the core suite; with
+# KOBO_TEST_ONLY=audio,fonts,vinput only those modules run (core only when
+# "core" is listed), which keeps targeted Kobo checks to a few seconds.
+# ---------------------------------------------------------------------------
+for kobo_m in "$TOP"/tests/kobo/*-test.sh; do
+    [ -f "$kobo_m" ] || continue
+    kobo_file=${kobo_m##*/}
+    kobo_mod=$(kobo_module_name "$kobo_file") || continue
+    kobo_test_want "$kobo_mod" || continue
+
+    kobo_out=$T/module-$kobo_mod.out
+    kobo_err=$T/module-$kobo_mod.err
+    kobo_rc=0
+    kobo_timing_begin
+    sh "$kobo_m" > "$kobo_out" 2> "$kobo_err" || kobo_rc=$?
+    cat "$kobo_out"
+    if [ -s "$kobo_err" ]; then cat "$kobo_err" >&2; fi
+    kobo_timing_report "$kobo_mod"
+
+    kobo_sum=$(grep '^SUMMARY: ' "$kobo_out" | tail -n 1 || true)
+    _mp=0 _mf=0 _ms=0
+    if [ -n "$kobo_sum" ]; then
+        kobo_counts=$(kobo_summary_counts "$kobo_sum")
+        _mp=${kobo_counts%% *}
+        kobo_rest=${kobo_counts#* }
+        _mf=${kobo_rest%% *}
+        _ms=${kobo_rest#* }
+        PASS=$((PASS + _mp))
+        FAIL=$((FAIL + _mf))
+        SKIP=$((SKIP + _ms))
+    fi
+    # A module that crashed/was interrupted before printing its summary must
+    # fail the overall run even though its own counters never made it out.
+    if [ "$kobo_rc" -ne 0 ] && { [ -z "$kobo_sum" ] || [ "$_mf" -eq 0 ]; }; then
+        fail "module $kobo_mod failed (exit $kobo_rc)"
+    fi
+done
 
 [ "$FAIL" -eq 0 ] || exit 1
 if [ "${REQUIRE_ALL:-0}" = 1 ] && [ "$SKIP" -gt 0 ]; then

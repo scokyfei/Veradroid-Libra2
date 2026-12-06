@@ -180,7 +180,7 @@ boot_data_check() {
 # settings_publish 之后几秒才写 $W/sysfont/mounted；这里再发布一次，让 SYSTEM_FONT_LIVE 生效。
 # 独立成函数，测试可以按真实冷启动顺序（prepare -> 启动时 publish -> mounted -> 本函数）驱动。
 afterboot_sysfont_done() {
-    rm -f $SYS/sysfont.try
+    rm -f "$SYS/sysfont.try"
     if [ -f "$W/sysfont/mounted" ] && type settings_publish >/dev/null 2>&1; then
         settings_load 2>/dev/null || true
         settings_publish

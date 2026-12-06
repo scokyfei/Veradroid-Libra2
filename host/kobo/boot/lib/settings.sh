@@ -280,7 +280,9 @@ settings_apply() {
     # 文件缺失/不可读时静默退回 0；2>/dev/null 必须写在 < 前面，否则 shell 的打开失败信息会先于重定向输出。
     _su=
     read -r _su _ 2>/dev/null < "${UPTIME_FILE:-/proc/uptime}" || true
-    _su=$(printf '%s' "$_su" | tr -d '.')
+    # Zero-fork: /proc/uptime is "<seconds>.<centiseconds>"; drop the decimal
+    # point with parameter expansion (BusyBox sh: no external printf/tr fork).
+    case $_su in *.*) _su=${_su%%.*}${_su#*.} ;; esac
     case "$_su" in ''|*[!0-9]*) _su=0 ;; esac
     sfile=$W/settings.apply.$$.$_su
     mv -f "$X/ctl/settings.new" "$sfile" 2>/dev/null || return 0

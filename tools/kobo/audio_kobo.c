@@ -20,18 +20,28 @@
 #include <time.h>
 #include <unistd.h>
 
-/* Android 7.1 Bionic (ARM32) ABI guards: 32-bit time_t + __errno() */
+/* Android 7.1 Bionic (ARM32) ABI guards: 32-bit time_t + __errno().
+ * KOBO_AUDIO_HOST_TEST is only defined by tests/kobo/audio-kobo-test.sh: the
+ * host libc has 64-bit time_t and a normal errno, so the Bionic-only block is
+ * skipped there. Production builds never define it, so the ARM32 object is
+ * byte-for-byte unchanged. */
+#ifndef KOBO_AUDIO_HOST_TEST
 _Static_assert(sizeof(struct timespec) == 8, "Bionic ARM32 timespec must be 8 bytes");
 extern int *__errno(void);
 #undef errno
 #define errno (*__errno())
+#endif
 
 #include <hardware/audio.h>
 #include <hardware/hardware.h>
 #include <system/audio.h>
 
+#ifndef AUDIO_FIFO_PATH
 #define AUDIO_FIFO_PATH   "/dev/kfb/audio.fifo"
+#endif
+#ifndef AUDIO_ACTIVE_PATH
 #define AUDIO_ACTIVE_PATH "/dev/kfb/audio.active"
+#endif
 
 #define OUT_SAMPLE_RATE   44100U
 #define OUT_CHANNELS      AUDIO_CHANNEL_OUT_STEREO
