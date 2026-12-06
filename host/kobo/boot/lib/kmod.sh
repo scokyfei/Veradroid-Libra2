@@ -1,10 +1,50 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Load Kobo Libra 2 4.1.15 out-of-tree kernel modules (binder, zsmalloc, zram, madvise, pagecache).
-# Compatible with Koboweread's verified modules for firmware 4.34.20097 and 4.38.23852.
+# Kobo Libra 2's stock 4.1.15 kernel is CONFIG_MODVERSIONS=y: Linux validates
+# exported symbol CRCs and the ABI suffix (SMP/preempt/modversions/ARMv7). The
+# fallback is restricted to the 4.1.15 series because binder_linux.ko and
+# kobo_madvise.ko resolve internal 4.1.15 mm/fd helpers (e.g. zap_page_range,
+# __alloc_fd) through kallsyms_lookup_name, which do not exist in other kernel
+# series.
 
 kmod_dir() {
-    rel=$(uname -r)
-    [ -f "$VD/kmod/$rel/binder_linux.ko" ] && { echo "$VD/kmod/$rel"; return 0; }
+    if [ -L "$VD/kmod" ]; then
+        return 1
+    fi
+
+    rel=$(uname -r 2>/dev/null) || rel=
+
+    # Fast path: modules bundled for this exact kernel release.
+    case "$rel" in
+        ''|*/*|*..*) ;;
+        *)
+            if [ ! -L "$VD/kmod/$rel" ] &&
+                [ -f "$VD/kmod/$rel/binder_linux.ko" ]; then
+                echo "$VD/kmod/$rel"
+                return 0
+            fi
+            ;;
+    esac
+
+    # The fallback modules target 4.1.15 internals; never load them elsewhere.
+    case "$rel" in
+        4.1.15|4.1.15-*) ;;
+        *) return 1 ;;
+    esac
+
+    base=$VD/kmod/4.1.15-00868-g58a2758be07
+    if [ -d "$base" ] && [ ! -L "$base" ] && [ -f "$base/binder_linux.ko" ]; then
+        echo "$base"
+        return 0
+    fi
+    for d in "$VD/kmod"/4.1.15-*; do
+        [ -d "$d" ] || continue
+        if [ -L "$d" ]; then continue; fi
+        if [ -f "$d/binder_linux.ko" ]; then
+            echo "$d"
+            return 0
+        fi
+    done
     return 1
 }
 
@@ -21,8 +61,12 @@ kmod_load_one() { # mod_name ko_path [args...]
 }
 
 kmod_load() {
-    d=$(kmod_dir) || { t "kmod: no modules found for kernel $(uname -r)"; return 1; }
-    t "kmod: using $d"
+    rel=$(uname -r 2>/dev/null || echo unknown)
+    d=$(kmod_dir) || { t "kmod: no modules found for kernel $rel"; return 1; }
+    t "kmod: using $d (kernel $rel)"
+    if [ "$d" != "$VD/kmod/$rel" ]; then
+        t "kmod: WARNING unverified 4.1.15 kernel $rel; using fallback modules from $d"
+    fi
     # 1. Binder IPC (/dev/binder)
     if ! grep -qw binder /proc/misc 2>/dev/null; then
         kmod_load_one binder_linux "$d/binder_linux.ko" || return 1

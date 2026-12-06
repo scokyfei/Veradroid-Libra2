@@ -6490,5 +6490,185 @@ else
     fail "Step 2A: kobo.sh generic power loops still fork cat, or watchdog status reads are not zero-fork/carrier-gated"
 fi
 
+
+# ---------------------------------------------------------------------------
+# 20. Firmware-version-independent modules: no install-time kernel gate and a
+#     direct bundled CONFIG_MODVERSIONS fallback in kmod_dir().
+# ---------------------------------------------------------------------------
+KMOD=$TOP/host/kobo/boot/lib/kmod.sh
+VER=$TOP/host/kobo/boot/veradroid.sh
+km_static=1
+if grep -qF 'Unsupported Kobo kernel' "$INS"; then km_static=0; fi
+if grep -qF 'vdkmodpatch' "$TOP/tools/kobo/build-kobo-bin.sh" \
+        "$TOP/tools/kobo/build-release.sh" "$TOP/tools/kobo/deploy-kobo.sh" \
+        "$KMOD" "$INS" "$VER" "$TOP/README.md" "$TOP/host/kobo/README.md"; then
+    km_static=0
+fi
+if sed -n '/^REQ_BINS="/,/^"$/p' "$BR" | grep -qx 'vdkmodpatch'; then km_static=0; fi
+grep -qF '支持固件：不限制 Kobo Libra 2 原系统固件版本（兼容 4.1.15 内核 MODVERSIONS 自动加载）' "$BR" || km_static=0
+grep -qF '不限制 Kobo Libra 2 原系统固件版本' "$TOP/README.md" || km_static=0
+grep -qF 'CONFIG_MODVERSIONS' "$TOP/README.md" || km_static=0
+grep -qF 'CONFIG_MODVERSIONS' "$TOP/host/kobo/README.md" || km_static=0
+grep -qF '不限制原系统固件版本' "$TOP/host/kobo/README.md" || km_static=0
+if grep -qF '**4.38.23852**' "$TOP/README.md"; then km_static=0; fi
+if grep -qF '当前固件内核暂不支持' "$VER"; then km_static=0; fi
+grep -qF '内核模块加载失败' "$VER" || km_static=0
+grep -qF 'CONFIG_MODVERSIONS' "$KMOD" || km_static=0
+grep -qF 'if [ "$d" != "$VD/kmod/$rel" ]; then' "$KMOD" || km_static=0
+grep -qF 'kmod: WARNING unverified 4.1.15 kernel $rel; using fallback modules from $d' "$KMOD" || km_static=0
+grep -qF 'for d in "$VD/kmod"/4.1.15-*' "$KMOD" || km_static=0
+if awk '/^kmod_dir\(\)/,/^}/' "$KMOD" | grep -qE '(^|[^A-Za-z0-9_])t[[:space:]]'; then km_static=0; fi
+if [ "$km_static" = 1 ]; then
+    ok "no install-time kernel gate or vdkmodpatch requirement; docs/runtime describe the direct CONFIG_MODVERSIONS fallback"
+else
+    fail "firmware lock-in or vdkmodpatch remnants remain in installer/build/docs/runtime"
+fi
+
+# install.sh must accept an unbundled 4.1.15 kernel instead of aborting.
+check_km_install_unknown() (
+    set +eu
+    R=$T/km-install; VD=$R/vd
+    rm -rf "$R"
+    mkdir -p "$VD/boot/lib" "$VD/bin" "$VD/kmod/4.1.15-00868-g58a2758be07" "$R/bin" "$R/w" || exit 1
+    cp "$TOP/host/kobo/boot/lib/common.sh" "$VD/boot/lib/common.sh" || exit 1
+    : > "$VD/kmod/4.1.15-00868-g58a2758be07/binder_linux.ko" || exit 1
+    : > "$VD/veradroid-sys.img" || exit 1
+    sed "s#/tmp/veradroid#$R/w#g" "$INS" > "$VD/install.sh" || exit 1
+    chmod 755 "$VD/install.sh" || exit 1
+    cat > "$R/bin/uname" <<'EOF'
+#!/bin/sh
+case "$1" in
+    -r) printf '%s\n' "${KM_TEST_UNAME_R:-4.1.15-99999-gabcdef012345}" ;;
+    *)  printf 'Linux\n' ;;
+esac
+EOF
+    chmod 755 "$R/bin/uname" || exit 1
+
+    PATH="$R/bin:$PATH" KM_TEST_UNAME_R=4.1.15-99999-gabcdef012345 \
+        sh "$VD/install.sh" >"$R/out-unknown" 2>&1 || exit 1
+    grep -qF 'Kernel:      4.1.15-99999-gabcdef012345 (unverified 4.1.15 release; will use bundled fallback modules at boot)' \
+        "$R/out-unknown" || exit 1
+    if grep -qF 'Unsupported Kobo kernel' "$R/out-unknown"; then exit 1; fi
+
+    mkdir -p "$VD/kmod/4.1.15-99999-gabcdef012345" || exit 1
+    : > "$VD/kmod/4.1.15-99999-gabcdef012345/binder_linux.ko" || exit 1
+    PATH="$R/bin:$PATH" KM_TEST_UNAME_R=4.1.15-99999-gabcdef012345 \
+        sh "$VD/install.sh" >"$R/out-known" 2>&1 || exit 1
+    grep -qF 'Kernel OK:   4.1.15-99999-gabcdef012345 (exact bundled modules)' "$R/out-known" || exit 1
+
+    # A foreign kernel series must warn but never abort, even with 4.1.15 modules.
+    PATH="$R/bin:$PATH" KM_TEST_UNAME_R=4.9.113-kobo \
+        sh "$VD/install.sh" >"$R/out-foreign" 2>&1 || exit 1
+    grep -qF 'WARNING:     kernel 4.9.113-kobo has no matching 4.1.15 modules' "$R/out-foreign" || exit 1
+
+    # An empty kmod/ for a 4.1.15 release must warn but still exit 0.
+    rm -rf "$VD/kmod" || exit 1
+    PATH="$R/bin:$PATH" KM_TEST_UNAME_R=4.1.15-99999-gabcdef012345 \
+        sh "$VD/install.sh" >"$R/out-empty" 2>&1 || exit 1
+    grep -qF 'WARNING:     kernel 4.1.15-99999-gabcdef012345 has no matching 4.1.15 modules' "$R/out-empty" || exit 1
+    exit 0
+)
+if check_km_install_unknown; then
+    ok "install.sh fixture: unknown 4.1.15 kernel exits 0 with the fallback notice; exact bundle uses the exact notice; foreign kernel and empty kmod/ warn but exit 0"
+else
+    fail "install.sh fixture: unknown kernel still aborts or the kernel status notices are wrong"
+fi
+
+# kmod_dir(): exact fast path, direct bundled fallback, symlink safety, one line.
+check_km_kmod_dir() (
+    set +eu
+    R=$T/km-kmod
+    rm -rf "$R"
+    VD=$R/vd
+    REL=4.1.15-99999-gabcdef012345
+    BASE=4.1.15-00868-g58a2758be07
+    ALT=4.1.15-00000-gaaaaaaaaaaa
+    mkdir -p "$VD/kmod/$BASE" "$R/bin" || exit 1
+    : > "$VD/kmod/$BASE/binder_linux.ko" || exit 1
+    cat > "$R/bin/uname" <<'EOF'
+#!/bin/sh
+case "$1" in
+    -r) printf '%s\n' "${KM_TEST_UNAME_R:-4.1.15-99999-gabcdef012345}" ;;
+    *)  printf 'Linux\n' ;;
+esac
+EOF
+    chmod 755 "$R/bin/uname" || exit 1
+    PATH="$R/bin:$PATH"
+    KM_TEST_UNAME_R=$REL
+    export PATH KM_TEST_UNAME_R
+
+    . "$TOP/host/kobo/boot/lib/kmod.sh" || exit 1
+    t() { echo "LOG-POLLUTION:$*"; }
+
+    # Exact bundled uname -r uses the fast path.
+    mkdir -p "$VD/kmod/$REL" || exit 1
+    : > "$VD/kmod/$REL/binder_linux.ko" || exit 1
+    OUT=$(kmod_dir) || exit 1
+    [ "$OUT" = "$VD/kmod/$REL" ] || exit 1
+    [ "$(printf '%s\n' "$OUT" | wc -l | tr -d ' ')" = 1 ] || exit 1
+    rm -rf "$VD/kmod/$REL"
+
+    # Unknown 4.1.15 release falls back directly to the verified 00868 set.
+    OUT=$(kmod_dir) || exit 1
+    [ "$OUT" = "$VD/kmod/$BASE" ] || exit 1
+    [ "$(printf '%s\n' "$OUT" | wc -l | tr -d ' ')" = 1 ] || exit 1
+    case "$OUT" in *LOG-POLLUTION*) exit 1 ;; esac
+
+    # A stray non-4.1.15 dir with a binder module must never win.
+    mkdir -p "$VD/kmod/0old" || exit 1
+    : > "$VD/kmod/0old/binder_linux.ko" || exit 1
+    OUT=$(kmod_dir) || exit 1
+    [ "$OUT" = "$VD/kmod/$BASE" ] || exit 1
+    rm -rf "$VD/kmod/0old"
+
+    # The fallback is restricted to the 4.1.15 series.
+    KM_TEST_UNAME_R=4.9.113-kobo
+    if kmod_dir > "$R/foreign.out" 2>&1; then exit 1; fi
+    [ ! -s "$R/foreign.out" ] || exit 1
+    KM_TEST_UNAME_R=$REL
+
+    # With 00868 absent (or a symlink), the first non-symlink 4.1.15 dir wins.
+    mv "$VD/kmod/$BASE" "$VD/kmod/$ALT" || exit 1
+    ln -s "$VD/kmod/$ALT" "$VD/kmod/$BASE" || exit 1
+    OUT=$(kmod_dir) || exit 1
+    [ "$OUT" = "$VD/kmod/$ALT" ] || exit 1
+    [ ! -L "$OUT" ] || exit 1
+    rm -f "$VD/kmod/$BASE" || exit 1
+
+    # A symlinked exact-match leaf dir must fail, not silently fall back.
+    SVD=$R/vd-exact-link
+    mkdir -p "$SVD/kmod" "$R/exact-target" || exit 1
+    : > "$R/exact-target/binder_linux.ko" || exit 1
+    ln -s "$R/exact-target" "$SVD/kmod/$REL" || exit 1
+    VD=$SVD
+    if kmod_dir > "$R/exactlink.out" 2>&1; then exit 1; fi
+    [ ! -s "$R/exactlink.out" ] || exit 1
+
+    # A single symlinked 4.1.15 leaf dir must not be followed.
+    LVD=$R/vd-linkonly
+    mkdir -p "$LVD/kmod" "$R/outside" || exit 1
+    : > "$R/outside/binder_linux.ko" || exit 1
+    ln -s "$R/outside" "$LVD/kmod/4.1.15-99999-link" || exit 1
+    VD=$LVD
+    if kmod_dir > "$R/linkonly.out" 2>&1; then exit 1; fi
+    [ ! -s "$R/linkonly.out" ] || exit 1
+
+    # A symlinked $VD/kmod root blocks even an exact-rel tree behind it.
+    RVD=$R/vd-rootlink
+    mkdir -p "$R/realroot/$REL" "$RVD" || exit 1
+    : > "$R/realroot/$REL/binder_linux.ko" || exit 1
+    ln -s "$R/realroot" "$RVD/kmod" || exit 1
+    VD=$RVD
+    if kmod_dir > "$R/rootlink.out" 2>&1; then exit 1; fi
+    [ ! -s "$R/rootlink.out" ] || exit 1
+    exit 0
+)
+if check_km_kmod_dir; then
+    ok "kmod_dir fixture: exact fast path; symlinked root/exact/leaf dirs refused; non-4.1.15 fallback refused; stray 0old ignored; first non-symlink 4.1.15 dir used; only one path line printed"
+else
+    fail "kmod_dir series-gated direct CONFIG_MODVERSIONS fallback fixture failed"
+fi
+
+
 [ "$FAIL" -eq 0 ] || exit 1
 echo "ALL KOBO LIBRA 2 STATIC CHECKS PASSED"

@@ -57,15 +57,39 @@ echo "=== VeraDroid for Kobo Libra 2 Installer ==="
 echo "Install dir: $VD"
 echo "Version:     $(cat "$VD/VERSION" 2>/dev/null || echo unknown)"
 
-# 1. Verify kernel compatibility
-KREL=$(uname -r)
-if [ ! -f "$VD/kmod/$KREL/binder_linux.ko" ]; then
-    echo "ERROR: Unsupported Kobo kernel: $KREL" >&2
-    echo "Supported kernels bundled in $VD/kmod/:" >&2
-    ls -1 "$VD/kmod/" >&2 || true
-    exit 1
+# 1. Report kernel info. Do not block installation on stock firmware version:
+#    Linux 4.1.15 with CONFIG_MODVERSIONS=y loads the bundled modules across
+#    ABI-compatible Kobo Libra 2 firmware releases without requiring an exact
+#    uname -r directory match.
+KREL=$(uname -r 2>/dev/null || echo unknown)
+kmod_exact=0
+if [ ! -L "$VD/kmod" ] && [ ! -L "$VD/kmod/$KREL" ] &&
+    [ -f "$VD/kmod/$KREL/binder_linux.ko" ]; then
+    kmod_exact=1
 fi
-echo "Kernel OK:   $KREL"
+if [ "$kmod_exact" = 1 ]; then
+    echo "Kernel OK:   $KREL (exact bundled modules)"
+else
+    kmod_fallback=0
+    case "$KREL" in
+        4.1.15|4.1.15-*)
+            if [ ! -L "$VD/kmod" ]; then
+                for kd in "$VD/kmod"/4.1.15-*; do
+                    if [ -d "$kd" ] && [ ! -L "$kd" ] &&
+                        [ -f "$kd/binder_linux.ko" ]; then
+                        kmod_fallback=1
+                        break
+                    fi
+                done
+            fi
+            ;;
+    esac
+    if [ "$kmod_fallback" = 1 ]; then
+        echo "Kernel:      $KREL (unverified 4.1.15 release; will use bundled fallback modules at boot)"
+    else
+        echo "WARNING:     kernel $KREL has no matching 4.1.15 modules in $VD/kmod (install continues; boot may fail if incompatible)" >&2
+    fi
+fi
 
 # 2. Stop VeraDroid safely if running (without restarting Nickel to preserve SSH/Wi-Fi)
 if [ -f /tmp/veradroid/pid ] && kill -0 "$(cat /tmp/veradroid/pid 2>/dev/null)" 2>/dev/null; then

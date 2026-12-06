@@ -8,7 +8,7 @@
 |---|---|
 | SoC / RAM | Freescale i.MX6 SoloLite（单核 Cortex-A9 + NEON），512 MB RAM，Linux 4.1.15 |
 | 容器隔离 | `busybox unshare -m` 私有挂载命名空间 + 静态 `pivot_init` 切换根文件系统 + `HOSTNS=1` 共用 `wlan0`（`VdHostNet`） |
-| 内核模块 | 复用 Koboweread 已在实机验证的 `binder_linux.ko`、`kobo_zsmalloc.ko`、`kobo_zram.ko`（支持固件 `4.38.23852` / `4.34.20097`） |
+| 内核模块 | 复用 Koboweread 已在实机验证的 `binder_linux.ko`、`kobo_zsmalloc.ko`、`kobo_zram.ko` 等模块；Kobo Libra 2 4.1.15 内核启用 `CONFIG_MODVERSIONS`，启动时直接复用已打包模块（由内核校验 ABI 后缀与 `__versions` CRC），不限制原系统固件版本（已在 `4.38.23852` / `4.34.20097` 实机验证） |
 | 墨水屏显示 | `veradroid-epd`（`display/legacy/epd.c` + FBInk `FBINK_FOR_KOBO` + NEON 灰度转换），原生 `1264×1680`（300 ppi）局部刷新 / REAGL / A2 滚动 |
 | 触摸与实体按键 | `veradroid-input`（`input/legacy/vinput.c` 新增 `--swap-xy` 适配 Elan 触摸屏 `1680×1264 → 1264×1680`，`--keydev` 独占 `gpio-keys`：上键 193 下一页、下键 194 上一页、电源键 116 休眠/唤醒） |
 | 前光 / 色温 / 电量 | `host/kobo/boot/lib/kobo.sh` 直接读写 sysfs：`mxc_msp430.0/brightness`（0–100）、`lm3630a_led/color`（10–0 反转映射到 0–24）、`mc13892_bat` |

@@ -209,7 +209,7 @@ if [ -f "$VD/rootfs.tar.gz" ]; then
         fi
     fi
     if [ "$need_init" = 1 ]; then
-        kmod_load || { t "kmod_load failed before init-sysimg"; splash "VeraDroid：当前固件内核暂不支持 ($(uname -r))" 32; sleep 5; exit 1; }
+        kmod_load || { t "kmod_load failed before init-sysimg"; splash "VeraDroid：内核模块加载失败 ($(uname -r))" 32; sleep 5; exit 1; }
         storage_umount 2>/dev/null || true
         FRAMEWORK_AFTER_SAVE=
         framework_stop || { t "cannot pause kobo ui for init-sysimg"; exit 1; }
