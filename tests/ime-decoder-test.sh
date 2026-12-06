@@ -10,7 +10,17 @@ DAT=1; [ -f $M/assets/pinyin.dat ] || { DAT=; echo "assets/pinyin.dat not genera
 grep -q 'LOCAL_AAPT_FLAGS := -0 .dat' $M/Android.mk || fail "pinyin.dat must be stored uncompressed (it is mapped)"
 grep -q 'LGPL-2.1-or-later' $M/assets/NOTICE-pinyin.txt || fail "NOTICE-pinyin.txt without the data licence"
 grep -q 'fb75a179065e690dfc4559ce1807cbaf4fbe4f0111a5005615be9f435e6b9d76' tools/ime/gen_pinyin_dict.py || fail "generator does not pin its sources"
-grep -q 'pinyin.tsv' $M/src/com/veradroid/ime/*.java && fail "the old pinyin.tsv is still referenced"
+# pinyin.tsv is the last-resort fallback when the VPY1 asset cannot be opened; it must never replace it elsewhere.
+grep -q 'pinyin\.tsv' $M/src/com/veradroid/ime/VeraImeService.java || fail "the VPY1 open failure no longer falls back to pinyin.tsv"
+awk '
+    /catch \(IOException \| RuntimeException binaryError\)/ { fallback = 1 }
+    /decoder = new PinyinDecoder\(dict\)/ { fallback = 0 }
+    /pinyin\.tsv/ { if (fallback) seen = 1; else bad = 1 }
+    END { exit (bad || !seen) }
+' $M/src/com/veradroid/ime/VeraImeService.java || fail "pinyin.tsv may only be opened inside the VPY1 fallback catch block"
+if grep -l 'pinyin\.tsv' $M/src/com/veradroid/ime/*.java | grep -vq 'VeraImeService\.java$'; then
+    fail "the old pinyin.tsv is still referenced outside the VeraImeService fallback"
+fi
 grep -q '"HINT 2500 5' $M/src/com/veradroid/ime/VeraImeService.java || fail "IME close HINT (0.96) lost"
 grep -q 'HorizontalScrollView' $M/src/com/veradroid/ime/*.java && fail "candidate bar must page, not scroll"
 grep -qE 'Animat|ValueAnimator' $M/src/com/veradroid/ime/*.java && fail "no animations in the IME"

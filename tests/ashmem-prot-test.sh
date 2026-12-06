@@ -10,8 +10,15 @@ set -eu
 R=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
-sed 's/^int ioctl(int fd, int req, \.\.\.)$/int ioctl(int fd, unsigned long req, ...)/' "$R/android/device/veradroid/kindle/shim/vdshim.c" > "$T/vdshim.c"
-grep -q 'unsigned long req' "$T/vdshim.c" || { echo "FAIL: ioctl prototype not found in vdshim.c"; exit 1; }
+SRC=$R/android/device/veradroid/kindle/shim/vdshim.c
+# glibc declares ioctl(int, unsigned long, ...); bionic uses int. Current vdshim.c exports ioctl through
+# __asm__("ioctl") (so the glibc prototype does not clash); older revisions declare ioctl() directly.
+if grep -qF '__asm__("ioctl")' "$SRC"; then
+    cp "$SRC" "$T/vdshim.c"
+else
+    sed 's/^int ioctl(int fd, int req, \.\.\.)$/int ioctl(int fd, unsigned long req, ...)/' "$SRC" > "$T/vdshim.c"
+    grep -q 'unsigned long req' "$T/vdshim.c" || { echo "FAIL: ioctl prototype not found in vdshim.c"; exit 1; }
+fi
 gcc -O2 -std=gnu99 -Wall -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -o "$T/run" "$T/vdshim.c" "$R/tests/ashmem/run.c"
 rc=0
 "$T/run" || rc=1

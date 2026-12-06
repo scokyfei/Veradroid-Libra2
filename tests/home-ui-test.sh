@@ -36,7 +36,7 @@ need   "$S/Lib.java" 'private static final Map<String, Book> known' 'library kee
 need   "$S/Lib.java" 'isLowRamDevice' 'low-RAM devices cap cover size'
 need   "$S/Books.java" 'inJustDecodeBounds' 'large EPUB covers decode bounds first'
 need   "$S/Books.java" 'inSampleSize' 'large EPUB covers are downsampled before decode'
-need   "$S/Lib.java" 'fs\[i\]\.delete\(\)' 'cover disk cache is bounded'
+need   "$S/Lib.java" '(fs\[i\]\.delete\(\)|jpgs\.get\(i\)\.delete\(\))' 'cover disk cache is bounded'
 need   "$S/Store.java" 'purgeLegacyCloud' 'old Google Drive tokens are purged'
 forbid "$S/HomeActivity.java" 'Cloud\.' 'Google Drive cloud UI/code is gone'
 need   "$S/LibraryPage.java" 'void refreshSoon\(\)' 'cover loads coalesce redraws'

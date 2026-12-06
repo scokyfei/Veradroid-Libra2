@@ -7,7 +7,9 @@ TOP=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/vd-kobo-tests.XXXXXX")
 trap 'rm -rf "$T"' EXIT
 FAIL=0
+SKIP=0
 ok()   { echo "PASS: $*"; }
+skip() { echo "SKIP: $*"; SKIP=$((SKIP + 1)); }
 fail() { echo "FAIL: $*" >&2; FAIL=$((FAIL + 1)); }
 
 # 1. Shell syntax check on all Kobo host & build scripts
@@ -652,7 +654,9 @@ check_compile_guards() (
         [ -e "$W/worker-started" ]
     }
     alive() { return 1; }
-    stat() { if [ "$1" = "-c" ] && [ "$2" = "%Y" ]; then command stat -f %m "$3"; else command stat "$@"; fi; }
+    if ! stat -c %Y / >/dev/null 2>&1; then
+        stat() { if [ "$1" = "-c" ] && [ "$2" = "%Y" ]; then command stat -f %m "$3"; else command stat "$@"; fi; }
+    fi
     mkdir "$W/compile.lock" || exit 1
     compile_kick || exit 1
     wait_worker 5 && exit 1                                      # fresh lock: grace window, do not steal
@@ -1936,7 +1940,8 @@ check_power_buttons() (
     cp "$TOP/host/kobo/boot/lib/settings.sh" "$A/vd/boot/lib/settings.sh" || exit 1
     printf 'POWER_SHORT=power\nPOWER_LONG=none\nPOWER_LONG_MS=1500\n' > "$A/vd/sys/settings.conf" || exit 1
     mkfifo "$A/w/power.fifo" || exit 1
-    sleep 30 & _spid=$!
+    sleep 30 >/dev/null 2>&1 & _spid=$!
+    trap '[ -n "${_spid:-}" ] && kill "$_spid" 2>/dev/null || true' EXIT
     echo "$_spid" > "$A/w/cmd.pid"
     wait_cmd() { _i=0; while [ ! -s "$A/w/kfb/ctl/cmd" ] && [ "$_i" -lt 5 ]; do sleep 1; _i=$((_i+1)); done; [ -s "$A/w/kfb/ctl/cmd" ]; }
     run_power() {
@@ -1988,6 +1993,8 @@ check_power_buttons() (
     [ ! -s "$A/w/power.out" ] || exit 1
     kill "$_spid" 2>/dev/null || true
     wait "$_spid" 2>/dev/null || true
+    _spid=
+    trap - EXIT
     exit 0
 )
 if check_power_buttons; then
@@ -2353,6 +2360,8 @@ check_b4_watch_ctl() (
     set -e
     R=$T/b4-watchctl
     rm -rf "$R"; mkdir -p "$R/w" "$R/x/ctl" "$R/x/home"
+    : > "$R/x/ctl/cmd"   # live trees have the cmd FIFO; watch_ctl reads its gid as a uid fallback
+    id -u > "$R/w/verahome.uid" || exit 1
     if ! stat -c %Y / >/dev/null 2>&1; then
         stat() {
             case "$1:$2" in
@@ -2838,7 +2847,7 @@ if [ -n "$A_ZIG" ] && [ -x "$A_ZIG" ] && [ -f "$A_FB/fbink.h" ]; then
         fail "S3 epd.c ARM compile failed: $(head -3 "$T/epd-warn.txt" 2>/dev/null | tr '\n' ' ')"
     fi
 else
-    ok "S3 epd.c ARM compile skipped (Zig/FBInk checkout not available)"
+    skip "S3 epd.c ARM compile skipped (Zig/FBInk checkout not available)"
 fi
 
 # -- A-S5: /data/local/tmp + WeRead font extraction hardening --------------------------
@@ -3173,7 +3182,7 @@ if command -v python3 >/dev/null 2>&1; then
         fail "R1 audit_stage falsely rejected known-safe /home strings (rc=$a_aud_safe_rc): $(head -3 "$A_AUD/audit-safe.log" | tr '\n' ' ')"
     fi
 else
-    ok "R1 deflated .jar audit skipped (python3 unavailable)"
+    skip "R1 deflated .jar audit skipped (python3 unavailable)"
 fi
 
 # R3 nit: VER must match the updater's parser (no '-' inside a pre-release / '+build').
@@ -3535,7 +3544,7 @@ AEOF
         fi
     fi
 else
-    ok "S4 vdsign/localupdate E2E skipped (Zig, zip, unzip or sha256sum not available)"
+    skip "S4 vdsign/localupdate E2E skipped (Zig, zip, unzip or sha256sum not available)"
 fi
 
 # 16d. Batch B: trust-boundary hardening (S6-S10): private ctl/, atomic W-staged
@@ -4418,7 +4427,7 @@ check_c_recover_running_refuse() (
     printf '1.0.0-kobo-libra2\n' > "$VD/state/upgrade.bak/VERSION" || exit 1
     printf 'old boot\n' > "$VD/state/upgrade.bak/boot/veradroid.sh" || exit 1
     sleep 300 & live=$!
-    trap 'kill "$live" 2>/dev/null || true' EXIT
+    trap '[ -n "${live:-}" ] && kill "$live" 2>/dev/null || true' EXIT
     echo "$live" > "$R/w/pid" || exit 1
     VD=$VD sh "$R/localupdate.sh" recover --quiet >/dev/null 2>&1
     [ $? -eq 1 ] || exit 1
@@ -4460,7 +4469,7 @@ else
     fail "R3 veradroid.sh: early-exit storage_umount trap, instance marker or explicit failure-path unmounts missing/misordered"
 fi
 c_inst_line=$(grep -n '^printf .* > "\$W/instance"' "$VER" | head -1 | cut -d: -f1)
-c_inst_count=$(grep -cF '> "$W/instance"' "$VER")
+c_inst_count=$(grep -cF '> "$W/instance"' "$VER" || true)
 c_vd_line=$(grep -nF 'echo "$VD" > "$W/vd"' "$VER" | head -1 | cut -d: -f1)
 c_stop_inst=$(awk '/^stop_clear_instance\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$TOP/host/kobo/boot/stop.sh")
 if [ -n "$c_inst_line" ] && [ -n "$c_vd_line" ] && [ "$c_inst_count" = 1 ] &&
@@ -4768,7 +4777,7 @@ EOF
     exit 0
 )
 if ! command -v sha256sum >/dev/null 2>&1; then
-    ok "R5 install.sh fixture skipped (sha256sum not available)"
+    skip "R5 install.sh fixture skipped (sha256sum not available)"
 elif check_c_install_rootfs; then
     ok "R5 install.sh fixture: mounted \$VD/sys skips fsck+probe; probe failure / e2fsck rc>=4 / failed upgrade all keep rootfs.tar.gz; success and verified-unchanged/legacy delete it"
 else
@@ -4840,7 +4849,7 @@ EOF
     chmod 755 "$VD/boot/stop.sh" || exit 1
     printf 'menu_item:main:Veradroid-Libra2 卸载:cmd_output:9000:/bin/sh x\n' > "$R/nm/Veradroid-Libra2" || exit 1
     sleep 300 & live=$!
-    trap 'kill "$live" 2>/dev/null || true' EXIT
+    trap '[ -n "${live:-}" ] && kill "$live" 2>/dev/null || true' EXIT
     echo "$live" > "$R/w/pid" || exit 1
     printf '%s\n' "$VD" > "$R/w/instance" || exit 1
     : > "$R/mounts" || exit 1
@@ -4884,7 +4893,7 @@ exit 0
 EOF
     chmod 755 "$VD/boot/stop.sh" || exit 1
     sleep 300 & live=$!
-    trap 'kill "$live" 2>/dev/null || true' EXIT
+    trap '[ -n "${live:-}" ] && kill "$live" 2>/dev/null || true' EXIT
     echo "$live" > "$R/w/pid" || exit 1
     printf '%s\n' "$VD" > "$R/w/instance" || exit 1
     : > "$R/mounts" || exit 1
@@ -4919,7 +4928,7 @@ exit 0
 EOF
     chmod 755 "$VD/boot/stop.sh" || exit 1
     sleep 300 & live=$!
-    trap 'kill "$live" 2>/dev/null || true' EXIT
+    trap '[ -n "${live:-}" ] && kill "$live" 2>/dev/null || true' EXIT
     echo "$live" > "$R/w/pid" || exit 1
     printf '%s\n' "$VD" > "$R/w/instance" || exit 1
     : > "$R/mounts" || exit 1
@@ -5217,13 +5226,16 @@ check_c_launch_live_lock() (
         printf '#!/bin/sh\necho booted > "%s/booted"\n' "$R" > "$VD/state/update.stage/boot.old/veradroid.sh" || exit 1
         printf '#!/bin/sh\nexit 0\n' > "$VD/state/update.stage/boot.old/lib/common.sh" || exit 1
         printf '#!/bin/sh\nexit 0\n' > "$VD/state/update.stage/boot.old/lib/localupdate.sh" || exit 1
-        sleep 300 & live=$!
+        sleep 300 >/dev/null 2>&1 & live=$!
+        trap '[ -n "${live:-}" ] && kill "$live" 2>/dev/null || true' EXIT
         echo "$live" > "$W/$lockdir/pid" || exit 1
         W=$W VD=$VD sh "$LAUNCH" home >/dev/null 2>&1 || exit 1
         [ ! -e "$VD/boot" ] && [ ! -e "$R/booted" ] || exit 1
         grep -q 'already in progress' "$VD/logs/launch.log" || exit 1
         kill "$live" 2>/dev/null || true
         wait "$live" 2>/dev/null || true
+        live=
+        trap - EXIT
         # Non-numeric lock content must not block the next launch.
         printf 'not-a-pid\n' > "$W/$lockdir/pid" || exit 1
         W=$W VD=$VD sh "$LAUNCH" home >/dev/null 2>&1 || exit 1
@@ -5319,7 +5331,7 @@ exit 0
 EOF
     chmod 755 "$VD/boot/stop.sh" || exit 1
     sleep 300 & live=$!
-    trap 'kill "$live" 2>/dev/null || true' EXIT
+    trap '[ -n "${live:-}" ] && kill "$live" 2>/dev/null || true' EXIT
     echo "$live" > "$R/w/pid" || exit 1
     printf '%s\n' "$VD" > "$R/w/instance" || exit 1
     printf '/dev/loop0 %s/sys ext4 rw 0 0\n' "$VD" > "$R/mounts" || exit 1
@@ -5704,7 +5716,8 @@ check_d_wrmaint_lock() (
     numeric() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; }
     # macOS has no /proc/PID/stat; use kill -0 so the live-contention assertion is meaningful here.
     pid_alive() { case "$1" in ''|0|*[!0-9]*) return 1 ;; esac; kill -0 "$1" 2>/dev/null; }
-    sleep 300 & holder=$!
+    sleep 300 >/dev/null 2>&1 & holder=$!
+    trap '[ -n "${holder:-}" ] && kill "$holder" 2>/dev/null || true' EXIT
     mkdir -p "$W/wrmaint.wal.lock" || exit 1
     printf '%s\n' "$holder" > "$W/wrmaint.wal.lock/pid" || exit 1
     # Contention must never clobber the active worker's running receipt.
@@ -5718,6 +5731,8 @@ check_d_wrmaint_lock() (
     [ "$(cat "$BD/result")" = "request=8
 state=busy" ] || exit 1
     kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+    holder=
+    trap - EXIT
     rm -rf "$W/wrmaint.wal.lock"
     ( wrmaint_cmd "wal 9" ) >/dev/null 2>&1
     [ ! -e "$W/wrmaint.wal.lock" ] || exit 1
@@ -5832,9 +5847,17 @@ D_JAVAC=${JAVAC:-}
 if [ -z "$D_JAVAC" ] || ! "$D_JAVAC" -version >/dev/null 2>&1; then
     D_JAVAC=$TOP/build/tools/jdk17/Contents/Home/bin/javac
 fi
+if [ -z "$D_JAVAC" ] || ! "$D_JAVAC" -version >/dev/null 2>&1; then
+    D_JAVAC=$(command -v javac 2>/dev/null || true)
+    if [ -n "$D_JAVAC" ] && ! "$D_JAVAC" -version >/dev/null 2>&1; then D_JAVAC=; fi
+fi
 D_JAVA=${JAVA:-}
 if [ -z "$D_JAVA" ] || ! "$D_JAVA" -version >/dev/null 2>&1; then
     D_JAVA=$TOP/build/tools/jdk17/Contents/Home/bin/java
+fi
+if [ -z "$D_JAVA" ] || ! "$D_JAVA" -version >/dev/null 2>&1; then
+    D_JAVA=$(command -v java 2>/dev/null || true)
+    if [ -n "$D_JAVA" ] && ! "$D_JAVA" -version >/dev/null 2>&1; then D_JAVA=; fi
 fi
 if [ -x "$D_JAVAC" ] && [ -x "$D_JAVA" ]; then
     check_d_epub_entities() (
@@ -5859,7 +5882,7 @@ JEOF
         fail "R12 JVM: numeric internal sentinel was emitted into visible EPUB text"
     fi
 else
-    ok "R12 JVM skipped (host javac/java not available)"
+    skip "R12 JVM skipped (host javac/java not available)"
 fi
 
 # -- M1: true release build -> localupdate install (1.3.0-dev -> 1.3.0) -> same-version skip (3)
@@ -5934,7 +5957,7 @@ LEOF
         fail "M1 E2E: signed build-release package did not install or same-version re-run did not skip (rc/3)"
     fi
 else
-    ok "M1 E2E skipped (Zig/vdsign/zip/unzip/sha256sum not available)"
+    skip "M1 E2E skipped (Zig/vdsign/zip/unzip/sha256sum not available)"
 fi
 
 # 9. Release version bump: only the -kobo-* platform suffix is stripped and the
@@ -7189,4 +7212,11 @@ else
 fi
 
 [ "$FAIL" -eq 0 ] || exit 1
+if [ "${REQUIRE_ALL:-0}" = 1 ] && [ "$SKIP" -gt 0 ]; then
+    echo "FAIL: REQUIRE_ALL=1 but $SKIP check group(s) were skipped" >&2
+    exit 1
+fi
+if [ "$SKIP" -gt 0 ]; then
+    echo "SUMMARY: $SKIP check group(s) SKIPPED (optional tooling unavailable; see SKIP lines above)"
+fi
 echo "ALL KOBO LIBRA 2 STATIC CHECKS PASSED"

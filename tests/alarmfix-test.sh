@@ -15,10 +15,18 @@ cmp -s /tmp/vd-af.$$.pw6 /tmp/vd-af.$$.k49 && { [ -z "$HL" ] || cmp -s /tmp/vd-a
 rm -f /tmp/vd-af.$$.*
 T=$(mktemp -d) || exit 2
 trap 'rm -rf "$T"' EXIT
+hexesc() { # hex bytes -> POSIX printf %b escapes (dash's printf has no hex escapes)
+    _s=$1 _o=
+    while [ -n "$_s" ]; do
+        _o="$_o$(printf '\\0%03o' $((0x${_s%"${_s#??}"})))"
+        _s=${_s#??}
+    done
+    printf '%s' "$_o"
+}
 mk() {   # mk <file> <table hex> <movt hex>: a 166540-byte file with the two runs at their offsets
     mkdir -p "${1%/*}"; dd if=/dev/zero of="$1" bs=166540 count=1 2>/dev/null
-    printf "$(printf '%s' "$2" | sed 's/../\\x&/g')" | dd of="$1" bs=1 seek=154856 conv=notrunc 2>/dev/null
-    printf "$(printf '%s' "$3" | sed 's/../\\x&/g')" | dd of="$1" bs=1 seek=52736 conv=notrunc 2>/dev/null
+    printf '%b' "$(hexesc "$2")" | dd of="$1" bs=1 seek=154856 conv=notrunc 2>/dev/null
+    printf '%b' "$(hexesc "$3")" | dd of="$1" bs=1 seek=52736 conv=notrunc 2>/dev/null
 }
 run() { R=$T/r W=$T/w sh -c 't() { echo "LOG $*"; }; eval "$(sed -n "/^ALARMFIX_LIB=/,/^alarmfix_mount()/p" host/pw6/boot/lib/container.sh | sed "\$d")"; '"$1"; }
 mkdir -p $T/w

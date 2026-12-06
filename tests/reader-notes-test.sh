@@ -13,7 +13,7 @@ need   "$S/Epub.java" 'static Note note\(Link k, String label, Chapter target, S
 need   "$S/Epub.java" 'k\.inline = alt' 'notes written in an image alt'
 need   "$S/Epub.java" '\(k\.img \|\| k\.inline != null\)' 'only real image markers become empty-text links (not Duokan empty back links)'
 need   "$S/ReaderActivity.java" 'Epub\.note\(k, label' 'the reader asks Epub.note'
-need   "$S/ReaderActivity.java" 'else jumpTo\(ci, off\);' 'not a note / no text: jump on the first tap'
+need   "$S/ReaderActivity.java" 'else (if \(ci >= 0\) )?jumpTo\(ci, off\);' 'not a note / no text: jump on the first tap'
 need   "$S/ReaderActivity.java" 'HostLink\.epd\("H R "' 'popup region gets a clean all-pixel refresh (bridge H hint)'
 forbid "$S/ReaderActivity.java" 'HostLink\.epd\("H F "' 'H F flashes the whole screen (force_full), not the popup region'
 need   "$S/ReaderActivity.java" 'if \(clean\) epdClean\(\);' 'and again when it closes'

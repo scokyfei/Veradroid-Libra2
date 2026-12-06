@@ -48,6 +48,7 @@ for f in cloud/static/bootstrap.sh cloud/static/bootstrap-legacy.sh host/*/boot/
     [ "$(blk "$f")" = "$(blk $ref)" ] || bad "$f: vd_root_tidy block differs from $ref"
 done
 for v in host/*/boot/lib/common.sh; do
+    case "$v" in host/kobo/*) continue ;; esac   # Kobo has no Kindle tidy.sh / vd_root_tidy
     grep -q 'boot/lib/tidy.sh' "$v" || bad "$v does not source tidy.sh"
 done
 

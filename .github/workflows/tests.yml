@@ -1,19 +1,77 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Static tests: shell + python only (no device, no AOSP build).
+# Static/CI tests for the Kobo Libra 2 port: shell + python + host JVM only (no device, no AOSP build).
 name: tests
 on:
   push:
   pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: '0 3 * * 1'   # weekly: also runs the slow non-Kobo vinput replay
 permissions:
   contents: read
 jobs:
+  kobo:
+    name: Kobo Libra 2 harness
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Cache Zig 0.13.0
+        uses: actions/cache@v4
+        with:
+          path: /tmp/zig-linux-x86_64-0.13.0
+          key: zig-0.13.0-${{ runner.os }}
+      - name: Install Zig 0.13.0
+        run: |
+          if [ ! -x /tmp/zig-linux-x86_64-0.13.0/zig ]; then
+            curl -fsSL https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz -o /tmp/zig.tar.xz
+            tar -xJf /tmp/zig.tar.xz -C /tmp
+          fi
+          echo "/tmp/zig-linux-x86_64-0.13.0" >> "$GITHUB_PATH"
+          /tmp/zig-linux-x86_64-0.13.0/zig version
+      - name: Cache FBInk
+        uses: actions/cache@v4
+        with:
+          path: /tmp/fbink
+          key: fbink-shallow1-${{ runner.os }}
+      - name: Shallow-clone FBInk
+        run: |
+          if [ ! -f /tmp/fbink/fbink.h ] || [ ! -f /tmp/fbink/stb/stb_image_write.h ]; then
+            rm -rf /tmp/fbink
+            git clone --depth 1 https://github.com/NiLuJe/FBInk.git /tmp/fbink
+            # S3 compiles epd.c against the public header and stb/stb_image_write.h.
+            git -C /tmp/fbink submodule update --init --depth 1 stb
+          fi
+      - name: Install zip/unzip
+        run: sudo apt-get update && sudo apt-get install -y zip unzip
+      - name: Kobo Libra 2 static + E2E tests (strict, no skips)
+        run: FBINK_DIR=/tmp/fbink REQUIRE_ALL=1 sh tests/kobo-libra2-test.sh
+
   static:
+    name: Static suite
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.x'
-      - name: Static tests
-        run: sh tests/run-static.sh
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Static tests (skip slow vinput and the separately-run kobo harness)
+        run: SKIP_SLOW=1 SKIP_KOBO=1 sh tests/run-static.sh
+
+  vinput:
+    name: vinput replay (slow)
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Replay input/vinput.c (not the shipped Kobo input/legacy/vinput.c)
+        run: sh tests/vinput-test.sh

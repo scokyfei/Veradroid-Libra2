@@ -56,6 +56,7 @@ for B in cloud/static/bootstrap.sh cloud/static/bootstrap-legacy.sh; do
     grep -q '^vd_retire_uninstall_entry$' "$B" || F "$B: old uninstall entry not removed on upgrade"
 done
 for U in host/*/boot/uninstall.sh; do
+    case "$U" in host/kobo/*) continue ;; esac   # Kobo has no Kindle bookshelf entries to retire
     ours "$U" || continue
     grep -q '^vd_retire_uninstall_entry$' "$U" || F "$U: does not remove a copied uninstall entry"
 done

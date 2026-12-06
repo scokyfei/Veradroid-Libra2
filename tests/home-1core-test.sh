@@ -21,7 +21,7 @@ need   "$S/BlocksHome.java" 'Ui\.ONE_CORE \?' 'single core prebuilds the tabs on
 need   "$S/HomeActivity.java" 'if \(!sameList\) appsGen\+\+;' 'apps version only on change'
 need   "$S/HomeActivity.java" 'long appsVersion\(\) \{ return appsGen; \}' 'blocks pages key on appsGen'
 need   "$S/HomeActivity.java" 'private Drawable cachedIcon\(' 'icon disk cache'
-need   "$S/HomeActivity.java" 'if \(appsLoadedAt == 0\) reloadAfterFirstDraw\(\);' 'blocks: first app list read after the first frame'
+need   "$S/HomeActivity.java" 'if \(appsLoadedAt == 0( \|\| reloadNeeded)?\) reloadAfterFirstDraw\(\);' 'blocks: first app list read after the first frame'
 # home page: changed cards are replaced in place; never during a gesture
 need   "$S/BlocksHome.java" 'key == HOME && patchHome\(\)' 'home patches changed cards'
 need   "$S/BlocksHome.java" 'if \(a\.touching\(\)\) \{ a\.afterTouch\(dataChangedLater\); return; \}' 'dataChanged waits for the finger'

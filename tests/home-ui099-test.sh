@@ -11,7 +11,7 @@ forbid() { grep -qE "$2" "$1" && { echo "FAIL $(basename "$1"): $3"; fail=1; } |
 need   "$S/PageScrollView.java" 'if \(dir > 0 && y \+ h >= content - tailPad\) return false;' 'page() stops at the last page in both styles'
 need   "$S/PageScrollView.java" 'int pages\(\) \{ return stops\(\)\.size\(\); \}' 'page count from the real page stops'
 # Home keeps the device density (多看's forced density must not relaunch / enlarge Home) and says fg home itself
-need   "$S/HomeActivity.java" 'DisplayMetrics\.DENSITY_DEVICE' 'Home pins its density'
+need   "$S/HomeActivity.java" 'DisplayMetrics\.(DENSITY_DEVICE|class\.getField\("DENSITY_DEVICE"\))' 'Home pins its density'
 need   "$S/HomeActivity.java" 'HostService\.foregroundHome\(\)' 'Home sends fg home on resume'
 need   "$S/AppProf.java" 'HostService\.profPkg = pkg;' 'launching records the announced package'
 need   "$S/BlocksHome.java" 'a\.touching\(\)' 'home rebuild waits for the finger to lift'

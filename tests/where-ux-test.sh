@@ -167,15 +167,15 @@ for v in pw6 k49 legacy; do
     grep -q 'type saver_dir_fix >/dev/null 2>&1 && saver_dir_fix' host/$v/boot/lib/afterboot.sh || F "$v: after_boot does not create Screensaver"
     D=$T/sd-$v; mkdir -p "$D/data/media/0"
     SYS=$D sh -eu -c ". $sv; saver_dir_fix; saver_dir_fix; echo done" | grep -q done || F "$v: saver_dir_fix fails under sh -eu"
-    [ "$(stat -f %Lp "$D/data/media/0/Screensaver" 2>/dev/null || stat -c %a "$D/data/media/0/Screensaver")" = 777 ] || F "$v: Screensaver not 777"
+    [ "$(stat -c %a "$D/data/media/0/Screensaver" 2>/dev/null || stat -f %Lp "$D/data/media/0/Screensaver" 2>/dev/null)" = 777 ] || F "$v: Screensaver not 777"
     grep -q 'veradroid/screensaver' "$D/data/media/0/Screensaver/把屏保图片放这里.txt" 2>/dev/null || F "$v: Android screensaver note missing"
     grep -q 'chown 1023:1023 "$sdd/Screensaver"' "$sv" || F "$v: Screensaver not given to media_rw"
     D=$T/sd2-$v; mkdir -p "$D/data/media/0"; echo user > "$D/data/media/0/Screensaver"
     SYS=$D sh -eu -c ". $sv; saver_dir_fix"; [ "$(cat "$D/data/media/0/Screensaver")" = user ] || F "$v: saver_dir_fix touched a user file named Screensaver"
 done
 J=android/packages/VeraHome/src/com/veradroid/home/ScreensaverActivity.java
-grep -q 'Kindle 盘 → veradroid → screensaver' "$J" || F "screensaver page: USB place"
-grep -q '内部存储 → Screensaver' "$J" || F "screensaver page: Android place"
+grep -qF 'Kobo Onboard/.adds/Veradroid-Libra2/screensaver' "$J" || grep -q 'Kindle 盘 → veradroid → screensaver' "$J" || F "screensaver page: USB place"
+grep -qF 'Android 内部存储：Screensaver 文件夹' "$J" || grep -q '内部存储 → Screensaver' "$J" || F "screensaver page: Android place"
 grep -q '传书网页' "$J" || F "screensaver page: transfer page"
 grep -q 'foundText.setText(found(nSd, nVd));' "$J" || F "screensaver page does not show how many images were found"
 grep -q '"找到 " + (nSd + nVd) + " 张你的图片' "$J" || F "screensaver page count text"

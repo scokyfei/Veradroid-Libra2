@@ -93,9 +93,17 @@ JAVAC=${JAVAC:-}
 if [ -z "$JAVAC" ] || ! "$JAVAC" -version >/dev/null 2>&1; then
     JAVAC=$PWD/build/tools/jdk17/Contents/Home/bin/javac
 fi
+if [ -z "$JAVAC" ] || ! "$JAVAC" -version >/dev/null 2>&1; then
+    JAVAC=$(command -v javac 2>/dev/null || true)
+    if [ -n "$JAVAC" ] && ! "$JAVAC" -version >/dev/null 2>&1; then JAVAC=; fi
+fi
 JAVA=${JAVA:-}
 if [ -z "$JAVA" ] || ! "$JAVA" -version >/dev/null 2>&1; then
     JAVA=$PWD/build/tools/jdk17/Contents/Home/bin/java
+fi
+if [ -z "$JAVA" ] || ! "$JAVA" -version >/dev/null 2>&1; then
+    JAVA=$(command -v java 2>/dev/null || true)
+    if [ -n "$JAVA" ] && ! "$JAVA" -version >/dev/null 2>&1; then JAVA=; fi
 fi
 if [ -x "$JAVAC" ] && [ -x "$JAVA" ]; then
     J=$W/jvm; rm -rf "$J"; mkdir -p "$J/src/android/os" "$J/src/android/util" "$J/src/org/json" "$J/src/com/veradroid/home" "$J/classes"
@@ -207,7 +215,9 @@ EOF
             fail "Dl.awaitSegments returned while a cancelled segment thread was still writing"
         echo "dl-block-test: Dl.java awaitSegments joins cancelled workers"
     else
-        echo "dl-block-test: Dl.java JVM test SKIP (compile failed; see $J/javac.log)"
+        echo "dl-block-test: Dl.java JVM test FAILED to compile although javac is available" >&2
+        tail -20 "$J/javac.log" >&2
+        fail "Dl.java JVM test compile failed (see above)"
     fi
 else
     echo "dl-block-test: Dl.java JVM test SKIP (no host javac/java)"
