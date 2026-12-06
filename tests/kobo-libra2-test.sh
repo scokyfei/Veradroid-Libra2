@@ -6826,6 +6826,10 @@ fi
 check_settings_sysfont() (
     set +eu
     D=$T/p01-set; rm -rf "$D"; mkdir -p "$D/w" "$D/x/ctl" "$D/sys" "$D/r" || exit 1
+    # Injectable uptime clock: exercises the real settings.apply.<pid>.<uptime> staging path
+    # (and keeps stderr clean on macOS, where /proc/uptime does not exist).
+    printf '1234.56 1000.00\n' > "$D/uptime" || exit 1
+    UPTIME_FILE=$D/uptime; export UPTIME_FILE
     . "$CT" || exit 1
     . "$SET" || exit 1
     W=$D/w; X=$D/x; SYS=$D/sys; R=$D/r; VD=$D/vd
@@ -6838,6 +6842,7 @@ check_settings_sysfont() (
     }
     settings_conf_set() {
         _k=$1; _v=$2
+        printf '%s\n' "$sfile" >> "$D/sfile.seen"
         touch "$SYS/settings.conf"
         grep -v "^$_k=" "$SYS/settings.conf" > "$SYS/settings.conf.tmp" 2>/dev/null || :
         case "$_v" in ''|default) ;; *) printf '%s=%s\n' "$_k" "$_v" >> "$SYS/settings.conf.tmp" ;; esac
@@ -6851,6 +6856,7 @@ check_settings_sysfont() (
     printf '2\n/data/media/0/Fonts/new.ttf\n' > "$SYS/sysfont.try" || exit 1
     printf 'SYSTEM_FONT=/data/media/0/Fonts/new.ttf\n' > "$X/ctl/settings.new" || exit 1
     settings_apply || exit 1
+    [ "$(head -n 1 "$D/sfile.seen" 2>/dev/null)" = "$W/settings.apply.$$.123456" ] || exit 1
     [ ! -e "$SYS/sysfont.bad" ] || exit 1
     [ ! -e "$SYS/sysfont.try" ] || exit 1
     grep -qx 'SYSTEM_FONT=/data/media/0/Fonts/new.ttf' "$SYS/settings.conf" || exit 1
@@ -6903,20 +6909,83 @@ else
 fi
 
 # Cold boot: veradroid.sh's boot-time settings_publish runs before the async
-# sysfont_mount (container_start, mount namespace) writes $W/sysfont/mounted,
-# so after_boot must republish once boot finishes. Assert the marker guard is
-# after after_boot clears the sysfont.try 2-boot failure counter.
+# sysfont_mount (container_start, mount namespace) writes $W/sysfont/mounted.
+# The republish lives in afterboot_sysfont_done(); after_boot must call it at
+# the original post-boot spot (after the dexopt grace clear, before lock reset).
 AB_BODY=$(awk '/^after_boot\(\)/,/^}/' "$AFTER")
-ab_try=$(printf '%s\n' "$AB_BODY" | grep -nF 'rm -f $SYS/sysfont.try' | head -n 1 | cut -d: -f1)
-ab_live=$(printf '%s\n' "$AB_BODY" | grep -nF '[ -f "$W/sysfont/mounted" ]' | head -n 1 | cut -d: -f1)
-ab_pub=$(printf '%s\n' "$AB_BODY" | grep -nE '^[[:space:]]*settings_publish[[:space:]]*$' | head -n 1 | cut -d: -f1)
-if [ -n "$AB_BODY" ] && [ -n "$ab_try" ] && [ -n "$ab_live" ] && [ -n "$ab_pub" ] \
-    && [ "$ab_live" -gt "$ab_try" ] && [ "$ab_pub" -gt "$ab_try" ] \
-    && printf '%s\n' "$AB_BODY" | grep -qF 'type settings_publish >/dev/null 2>&1' \
-    && printf '%s\n' "$AB_BODY" | grep -qF 'settings_load 2>/dev/null || true'; then
-    ok "P0-1 afterboot.sh static: post-boot republish after sysfont.try clear reports SYSTEM_FONT_LIVE once sysfont/mounted exists"
+AB_SFD_BODY=$(awk '/^afterboot_sysfont_done\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$AFTER")
+ab_sfd_try=$(printf '%s\n' "$AB_SFD_BODY" | grep -nF 'rm -f $SYS/sysfont.try' | head -n 1 | cut -d: -f1)
+ab_sfd_live=$(printf '%s\n' "$AB_SFD_BODY" | grep -nF '[ -f "$W/sysfont/mounted" ]' | head -n 1 | cut -d: -f1)
+ab_sfd_pub=$(printf '%s\n' "$AB_SFD_BODY" | grep -nE '^[[:space:]]*settings_publish[[:space:]]*$' | head -n 1 | cut -d: -f1)
+ab_call=$(printf '%s\n' "$AB_BODY" | grep -nE '^[[:space:]]*afterboot_sysfont_done[[:space:]]*$' | head -n 1 | cut -d: -f1)
+ab_grace=$(printf '%s\n' "$AB_BODY" | grep -nF 'rm -f "$VD/state/boot.dexopt.grace"' | head -n 1 | cut -d: -f1)
+ab_lock=$(printf '%s\n' "$AB_BODY" | grep -nF 'lock_reset_check' | head -n 1 | cut -d: -f1)
+if [ -n "$AB_SFD_BODY" ] && [ -n "$ab_sfd_try" ] && [ -n "$ab_sfd_live" ] && [ -n "$ab_sfd_pub" ] \
+    && [ "$ab_sfd_live" -gt "$ab_sfd_try" ] && [ "$ab_sfd_pub" -gt "$ab_sfd_try" ] \
+    && [ -n "$ab_call" ] && [ -n "$ab_grace" ] && [ -n "$ab_lock" ] \
+    && [ "$ab_call" -gt "$ab_grace" ] && [ "$ab_call" -lt "$ab_lock" ] \
+    && printf '%s\n' "$AB_SFD_BODY" | grep -qF 'type settings_publish >/dev/null 2>&1' \
+    && printf '%s\n' "$AB_SFD_BODY" | grep -qF 'settings_load 2>/dev/null || true'; then
+    ok "P0-1 afterboot.sh static: after_boot calls afterboot_sysfont_done() at the post-boot spot; helper clears sysfont.try then republishes when sysfont/mounted exists"
 else
-    fail "P0-1 afterboot.sh static: missing post-boot settings_load/settings_publish for the async sysfont_mount marker"
+    fail "P0-1 afterboot.sh static: afterboot_sysfont_done call/helper or its sysfont.try + republish ordering is wrong"
+fi
+
+# Real cold-boot sequence: sysfont_prepare writes sysfont.try, veradroid.sh's
+# boot-time settings_publish runs before async sysfont_mount, then after_boot's
+# helper republishes once $W/sysfont/mounted appears. Exercise both mount success
+# and mount failure (marker absent -> SYSTEM_FONT_LIVE stays empty).
+check_afterboot_sysfont_done() (
+    set +eu
+    D=$T/p01-ab-sysfont; rm -rf "$D"
+    mkdir -p "$D/vd/fonts" "$D/sys" "$D/w" "$D/x" "$D/r/system/etc" || exit 1
+    . "$CT" || exit 1
+    t() { printf '%s\n' "$*" >> "$D/log"; }
+    VD=$D/vd; SYS=$D/sys; W=$D/w; X=$D/x; R=$D/r
+    VD_COMMON_HELPERS_ONLY=1 . "$TOP/host/kobo/boot/lib/common.sh" || exit 1
+    . "$SET" || exit 1
+    . "$AFTER" || exit 1
+    SYSTEM_FONT=/data/media/0/Fonts/MyFont.ttf
+    export VD SYS W X R SYSTEM_FONT
+    dd if=/dev/zero of="$VD/fonts/MyFont.ttf" bs=20480 count=1 2>/dev/null || exit 1
+    printf '\000\001\000\000' | dd of="$VD/fonts/MyFont.ttf" bs=1 seek=0 conv=notrunc 2>/dev/null || exit 1
+    cat > "$R/system/etc/fonts.xml" <<'XML'
+<?xml version="1.0" encoding="utf-8"?>
+<familyset version="21">
+    <family name="sans-serif">
+        <font weight="400" style="normal">Roboto-Regular.ttf</font>
+    </family>
+</familyset>
+XML
+    settings_load() { :; }
+    sysfont_prepare || exit 1
+    [ -f "$SYS/sysfont.try" ] || exit 1
+    [ "$(sed -n 1p "$SYS/sysfont.try")" = 1 ] || exit 1
+    [ ! -e "$W/sysfont/mounted" ] || exit 1
+    # veradroid.sh boot-time publish: async sysfont_mount has not run yet.
+    settings_publish || exit 1
+    grep -qx 'SYSTEM_FONT_LIVE=' "$X/settings" || exit 1
+    # async sysfont_mount succeeded after the boot publish -> after_boot republishes.
+    : > "$W/sysfont/mounted" || exit 1
+    afterboot_sysfont_done || exit 1
+    [ ! -e "$SYS/sysfont.try" ] || exit 1
+    grep -qx "SYSTEM_FONT_LIVE=$SYSTEM_FONT" "$X/settings" || exit 1
+    # Failure case: async mount never wrote the marker. The boot publish and the
+    # after_boot helper must both keep SYSTEM_FONT_LIVE empty while still clearing
+    # the 2-boot failure counter.
+    rm -f "$W/sysfont/mounted" || exit 1
+    printf '1\n%s\n' "$SYSTEM_FONT" > "$SYS/sysfont.try" || exit 1
+    settings_publish || exit 1
+    grep -qx 'SYSTEM_FONT_LIVE=' "$X/settings" || exit 1
+    afterboot_sysfont_done || exit 1
+    [ ! -e "$SYS/sysfont.try" ] || exit 1
+    grep -qx 'SYSTEM_FONT_LIVE=' "$X/settings" || exit 1
+    exit 0
+)
+if check_afterboot_sysfont_done; then
+    ok "P0-1 afterboot_sysfont_done fixture: cold boot (try -> boot publish empty -> mounted -> helper reports font + clears try); absent marker clears try and stays empty"
+else
+    fail "P0-1 afterboot_sysfont_done fixture: cold-boot republish race or mount-failure path wrong"
 fi
 
 check_sysfont_mount_copy() (
@@ -6995,7 +7064,12 @@ AF_BODY=$(awk '/^appprof_fg\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$APPF")
 af_unlock=$(printf '%s\n' "$AF_BODY" | grep -n '_appprof_unlock' | tail -1 | cut -d: -f1)
 af_send=$(printf '%s\n' "$AF_BODY" | grep -n 'appprof_send;' | head -1 | cut -d: -f1)
 if grep -q '^_appprof_now()' "$APPF" \
-    && grep -qF 'read -r _apn _ < /proc/uptime' "$APPF" \
+    && grep -qF '_apu=${UPTIME_FILE:-/proc/uptime}' "$APPF" \
+    && grep -qF 'read -r _apn _ 2>/dev/null < "$_apu"' "$APPF" \
+    && grep -qF '_apn=$(date +%s 2>/dev/null)' "$APPF" \
+    && grep -qF 'APPPROF_LOCK_TRIES:-40' "$APPF" \
+    && grep -qF 'read -r _su _ 2>/dev/null < "${UPTIME_FILE:-/proc/uptime}"' "$SET" \
+    && grep -qF 'sfile=$W/settings.apply.$$.$_su' "$SET" \
     && grep -q '^_appprof_dir_mtime()' "$APPF" \
     && grep -q "stat -c '%Y'" "$APPF" \
     && grep -q "stat -f '%m'" "$APPF" \
@@ -7020,7 +7094,7 @@ if grep -q '^_appprof_now()' "$APPF" \
     && [ -n "$APR_BODY" ] && printf '%s\n' "$APR_BODY" | grep -q '_appprof_unlock' \
     && [ -n "$af_unlock" ] && [ -n "$af_send" ] && [ "$af_unlock" -lt "$af_send" ] \
     && ! printf '%s\n' "$APR_BODY" | grep -qE 'NEWWIN|appprof_density|appprof_ack|epd_send|settings_load'; then
-    ok "P0-2 static: zero-fork fast lock + mtime no-owner recovery + 8 s owned timeout, timeout still runs density/ack, unique settings.app mktemp, KFB_FLASH-only override, rebuild ordering/side-effect free"
+    ok "P0-2 static: injectable UPTIME_FILE clock + zero-fork fast lock + mtime no-owner recovery + 8 s owned timeout, timeout still runs density/ack, unique settings.app mktemp, KFB_FLASH-only override, rebuild ordering/side-effect free"
 else
     fail "P0-2 static: lock/mktemp/FLASH-only override/rebuild ordering missing"
 fi
@@ -7041,6 +7115,9 @@ fi
 check_appprof_flash() (
     set +eu
     D=$T/p02-appprof; rm -rf "$D"; mkdir -p "$D/w" "$D/x/ctl" "$D/sys" || exit 1
+    # Injectable uptime clock for settings_apply's real staging filename.
+    printf '1234.56 1000.00\n' > "$D/uptime" || exit 1
+    UPTIME_FILE=$D/uptime; export UPTIME_FILE
     W=$D/w; X=$D/x; SYS=$D/sys; VD=$TOP/host/kobo; R=$D/r
     export W X SYS VD R
     VD_COMMON_HELPERS_ONLY=1 . "$TOP/host/kobo/boot/lib/common.sh" || exit 1
@@ -7054,6 +7131,7 @@ check_appprof_flash() (
     }
     settings_conf_set() {
         _k=$1; _v=$2
+        printf '%s\n' "$sfile" >> "$D/sfile.seen"
         touch "$SYS/settings.conf"
         grep -v "^$_k=" "$SYS/settings.conf" > "$SYS/settings.conf.tmp" 2>/dev/null || :
         case "$_v" in ''|default) ;; *) printf '%s=%s\n' "$_k" "$_v" >> "$SYS/settings.conf.tmp" ;; esac
@@ -7082,6 +7160,7 @@ check_appprof_flash() (
     : > "$D/epd"
     printf 'KFB_FLASH=6\n' > "$X/ctl/settings.new" || exit 1
     settings_apply >/dev/null 2>&1 || exit 1
+    [ "$(head -n 1 "$D/sfile.seen" 2>/dev/null)" = "$W/settings.apply.$$.123456" ] || exit 1
     ! grep -q '^KFB_FLASH=' "$SYS/settings.app" || exit 1
     grep -qx 'KFB_MODE=1' "$SYS/settings.app" || exit 1
     grep -qx 'KFB_HOLD=40' "$SYS/settings.app" || exit 1
@@ -7180,6 +7259,54 @@ if check_appprof_lock_no_owner; then
     ok "P0-2 appprof lock fixture: empty ownerless lock with backdated dir mtime is reclaimed immediately from mtime, not after the 2 s wait"
 else
     fail "P0-2 appprof lock fixture: no-owner stale directory still deadlocks/times out"
+fi
+
+# Behavioral 8 s timeout test: the owner pid is a real live process, so only the
+# injected UPTIME_FILE clock can decide stale (>=8 s) vs fresh (<8 s).
+check_appprof_lock_live_pid() (
+    set +eu
+    D=$T/p02-lock-live; rm -rf "$D"; mkdir -p "$D/w" || exit 1
+    W=$D/w
+    . "$APPF" || exit 1
+    printf '100.00 50.00\n' > "$D/uptime" || exit 1
+    UPTIME_FILE=$D/uptime; export UPTIME_FILE
+    sleep 30 >/dev/null 2>&1 &
+    holder=$!
+    trap '[ -n "${holder:-}" ] && kill "$holder" 2>/dev/null || true' EXIT
+    # 1. Stale owned lock (91 -> now 100 = 9 s) with a LIVE pid: must be reclaimed
+    #    immediately and re-owned with the current token.
+    mkdir "$W/appprof.lock" || exit 1
+    printf '%s 91 tok-old\n' "$holder" > "$W/appprof.lock/owner" || exit 1
+    _appprof_lock || exit 1
+    [ -n "$_appprof_lock_tok" ] || exit 1
+    read -r _ll_pid _ll_ts _ll_tok _ll_rest < "$W/appprof.lock/owner" || exit 1
+    [ "$_ll_pid" = "$$" ] || exit 1
+    [ "$_ll_ts" = 100 ] || exit 1
+    [ "$_ll_tok" = "$_appprof_lock_tok" ] || exit 1
+    _appprof_unlock || exit 1
+    [ ! -d "$W/appprof.lock" ] || exit 1
+    # 2. Fresh owned lock (95 -> now 100 = 5 s) with the same LIVE pid: a contender
+    #    must NOT steal it. APPPROF_LOCK_TRIES=2 keeps the failed wait at ~0.05 s.
+    mkdir "$W/appprof.lock" || exit 1
+    printf '%s 95 tok-fresh\n' "$holder" > "$W/appprof.lock/owner" || exit 1
+    APPPROF_LOCK_TRIES=2
+    _appprof_lock && exit 1
+    [ -z "${_appprof_lock_tok:-}" ] || exit 1
+    read -r _ll_pid _ll_ts _ll_tok _ll_rest < "$W/appprof.lock/owner" || exit 1
+    [ "$_ll_pid" = "$holder" ] || exit 1
+    [ "$_ll_ts" = 95 ] || exit 1
+    [ "$_ll_tok" = tok-fresh ] || exit 1
+    rm -rf "$W/appprof.lock"
+    kill "$holder" 2>/dev/null || true
+    wait "$holder" 2>/dev/null || true
+    holder=
+    trap - EXIT
+    exit 0
+)
+if check_appprof_lock_live_pid; then
+    ok "P0-2 appprof lock fixture: live-pid owner reclaimed at 9 s (injected UPTIME_FILE), fresh 5 s lock not stolen with APPPROF_LOCK_TRIES=2"
+else
+    fail "P0-2 appprof lock fixture: live-pid 8 s stale reclaim or fresh-lock protection broken"
 fi
 
 check_appprof_lock_timeout_density() (

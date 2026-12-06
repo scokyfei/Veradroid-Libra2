@@ -175,6 +175,17 @@ boot_data_check() {
     fi
     return 0
 }
+# 带着系统字体开机完成了（container.sh 的 sysfont_prepare）：清掉 2 次开机失败计数。
+# container_start 的 sysfont_mount 在 mount namespace 里异步跑，会在 veradroid.sh 启动时
+# settings_publish 之后几秒才写 $W/sysfont/mounted；这里再发布一次，让 SYSTEM_FONT_LIVE 生效。
+# 独立成函数，测试可以按真实冷启动顺序（prepare -> 启动时 publish -> mounted -> 本函数）驱动。
+afterboot_sysfont_done() {
+    rm -f $SYS/sysfont.try
+    if [ -f "$W/sysfont/mounted" ] && type settings_publish >/dev/null 2>&1; then
+        settings_load 2>/dev/null || true
+        settings_publish
+    fi
+}
 after_boot() {
     # Re-assert binder before waiting — covers init races that hide the node.
     binder_repair 2>/dev/null || true
@@ -214,14 +225,7 @@ after_boot() {
     # Only $X itself stays sticky; cmd_fifo_permissions booted just tightened $X/ctl and $X/home to 0700.
     chmod 1777 "$X" 2>/dev/null || true
     rm -f "$VD/state/boot.dexopt.grace"
-    rm -f $SYS/sysfont.try       # 带着系统字体开机完成了（container.sh 的 sysfont_prepare）
-    # container_start runs sysfont_mount asynchronously in the mount namespace,
-    # writing $W/sysfont/mounted a few seconds after veradroid.sh's boot-time
-    # settings_publish; republish once boot finishes so SYSTEM_FONT_LIVE is live.
-    if [ -f "$W/sysfont/mounted" ] && type settings_publish >/dev/null 2>&1; then
-        settings_load 2>/dev/null || true
-        settings_publish
-    fi
+    afterboot_sysfont_done
     type lock_reset_check >/dev/null 2>&1 && lock_reset_check   # USB 上的锁屏密码重置文件（lock.sh）
     boot_data_check
     cut -d. -f1 /proc/uptime > $W/booted     # compile.sh：开机完成一分钟后才开始后台预编译（看门狗）

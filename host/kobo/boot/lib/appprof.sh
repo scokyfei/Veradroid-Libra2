@@ -80,11 +80,13 @@ appprof_ack() {
 # $W/appprof.pkg / $SYS/settings.app。ash 里后台子进程和父进程共用 $$，所以固定用 $$
 # 命名 tmp 会撞；两边也必须在同一个临界区里读-改-写，否则 fg 可能被 rebuild 抢先写成
 # “参数没变”而漏发 SET。锁是 $W/appprof.lock 目录，owner 里写 pid / 时间 / 唯一 token。
-# 当前秒数：Kobo 上从 /proc/uptime 用 read 内建读，不 fork；macOS 测试才回退 date。
+# 当前秒数：Kobo 上从 ${UPTIME_FILE:-/proc/uptime} 用 read 内建读，不 fork；文件不可读/
+# 非数字（macOS 测试没注入时）才回退 date。测试注入 UPTIME_FILE 就能控制锁的 8 秒时钟域。
 _appprof_now() {
     _apn=
-    if [ -r /proc/uptime ]; then
-        read -r _apn _ < /proc/uptime 2>/dev/null
+    _apu=${UPTIME_FILE:-/proc/uptime}
+    if [ -r "$_apu" ]; then
+        read -r _apn _ 2>/dev/null < "$_apu" || true
     fi
     _apn=${_apn%%.*}
     case "$_apn" in ''|*[!0-9]*) _apn=$(date +%s 2>/dev/null) ;; esac
@@ -173,7 +175,10 @@ _appprof_lock() {
             fi
         fi
         _apl_tries=$((_apl_tries + 1))
-        [ "$_apl_tries" -ge 40 ] && return 1
+        # 默认 40 次（约 2 s）；测试可注入 APPPROF_LOCK_TRIES=2 快速验证“新鲜锁不被抢”。
+        _apl_max=${APPPROF_LOCK_TRIES:-40}
+        case "$_apl_max" in ''|*[!0-9]*) _apl_max=40 ;; esac
+        [ "$_apl_tries" -ge "$_apl_max" ] && return 1
         # Kobo BusyBox 有 usleep（约 50 ms x 40 = 2 s）；macOS 测试用 sleep 的 0.05。
         usleep 50000 2>/dev/null || sleep 0.05 2>/dev/null || sleep 1
     done

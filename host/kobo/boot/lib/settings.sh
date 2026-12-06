@@ -275,8 +275,14 @@ settings_publish() {
 }
 
 settings_apply() {
-    local line k v mtp_request= hall_node hall_on su vh_uid= sfile_ok sn
-    sfile=$W/settings.apply.$$.$(cut -d' ' -f1 /proc/uptime | tr -d .)
+    local line k v mtp_request= hall_node hall_on su vh_uid= sfile_ok sn _su
+    # 注入 UPTIME_FILE（macOS 测试/调试）：Kobo 上 /proc/uptime 永远存在，read 是内建，不 fork cut。
+    # 文件缺失/不可读时静默退回 0；2>/dev/null 必须写在 < 前面，否则 shell 的打开失败信息会先于重定向输出。
+    _su=
+    read -r _su _ 2>/dev/null < "${UPTIME_FILE:-/proc/uptime}" || true
+    _su=$(printf '%s' "$_su" | tr -d '.')
+    case "$_su" in ''|*[!0-9]*) _su=0 ;; esac
+    sfile=$W/settings.apply.$$.$_su
     mv -f "$X/ctl/settings.new" "$sfile" 2>/dev/null || return 0
     # Only root or VeraHome may change settings. The request is moved into root-owned
     # $W first, then checked there, so a swapped ctl/settings.new cannot race the test.
