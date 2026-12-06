@@ -432,7 +432,11 @@ final class BlocksSettings {
         add(group, Blocks.row(a, "系统字体应用到所有应用", "Apply to all apps", toggle(prefs.getBoolean("system_font_all", true), new Icons.Toggle.Listener() {
             @Override public void onToggle(boolean on) {
                 prefs.edit().putBoolean("system_font_all", on).commit();
-                a.systemFontAll(on ? prefs.getString("system_font_path", null) : null);
+                if (!a.systemFontAll(on ? prefs.getString("system_font_path", null) : null)) {
+                    // 校验失败时 systemFontAll 已把偏好改回 false：重搭正在显示的页面，开关马上回到关。
+                    if (h.current() == BlocksHome.S_DISPLAY) a.reloadBlocks(BlocksHome.S_DISPLAY);
+                    else a.reloadBlocks(BlocksHome.S_FONT_MANAGEMENT);
+                }
             } })));
     }
 

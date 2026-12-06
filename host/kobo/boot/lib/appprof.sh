@@ -76,24 +76,185 @@ appprof_ack() {
         rm -f "$_df_tmp"
 }
 
+# appprof_fg（cmd 命令循环）和 appprof_rebuild_fg（watchdog 的 settings_apply）都会改
+# $W/appprof.pkg / $SYS/settings.app。ash 里后台子进程和父进程共用 $$，所以固定用 $$
+# 命名 tmp 会撞；两边也必须在同一个临界区里读-改-写，否则 fg 可能被 rebuild 抢先写成
+# “参数没变”而漏发 SET。锁是 $W/appprof.lock 目录，owner 里写 pid / 时间 / 唯一 token。
+# 当前秒数：Kobo 上从 /proc/uptime 用 read 内建读，不 fork；macOS 测试才回退 date。
+_appprof_now() {
+    _apn=
+    if [ -r /proc/uptime ]; then
+        read -r _apn _ < /proc/uptime 2>/dev/null
+    fi
+    _apn=${_apn%%.*}
+    case "$_apn" in ''|*[!0-9]*) _apn=$(date +%s 2>/dev/null) ;; esac
+    case "$_apn" in ''|*[!0-9]*) _apn=0 ;; esac
+}
+# 锁目录自己的 mtime（epoch 秒）：BusyBox 用 stat -c，macOS 测试用 stat -f。
+_appprof_dir_mtime() {
+    _apm=$(stat -c '%Y' "$1" 2>/dev/null)
+    case "$_apm" in ''|*[!0-9]*) _apm=$(stat -f '%m' "$1" 2>/dev/null) ;; esac
+    case "$_apm" in ''|*[!0-9]*) _apm=0 ;; esac
+}
+# 已拿到锁目录：只做内建 read + printf 和一个 mkdir，不 fork date/mktemp/rm。
+_appprof_lock_own() {
+    _appprof_lock_seq=$(( ${_appprof_lock_seq:-0} + 1 ))
+    _appprof_now
+    _appprof_lock_tok="$$-${_apn}-${_appprof_lock_seq}"
+    if ! printf '%s %s %s\n' "$$" "$_apn" "$_appprof_lock_tok" > "$W/appprof.lock/owner" 2>/dev/null; then
+        rm -rf "$W/appprof.lock" 2>/dev/null || true
+        _appprof_lock_tok=
+        return 1
+    fi
+    return 0
+}
+_appprof_lock() {
+    _appprof_lock_tok=
+    if mkdir "$W/appprof.lock" 2>/dev/null; then
+        _appprof_lock_own
+        return $?
+    fi
+    _apl_tries=0
+    while ! mkdir "$W/appprof.lock" 2>/dev/null; do
+        _apl_pid=; _apl_ts=0; _apl_tok=; _apl_rest=
+        if [ -f "$W/appprof.lock/owner" ] && [ ! -L "$W/appprof.lock/owner" ]; then
+            read -r _apl_pid _apl_ts _apl_tok _apl_rest 2>/dev/null < "$W/appprof.lock/owner" || true
+        fi
+        case "$_apl_pid" in ''|*[!0-9]*) _apl_pid= ;; esac
+        case "$_apl_ts" in ''|*[!0-9]*) _apl_ts=0 ;; esac
+        _apl_stale=0
+        if [ -n "$_apl_pid" ] && [ "$_apl_ts" -gt 0 ]; then
+            # 有 owner：pid 不是自己且已死 -> 立即回收；否则按 8 秒超时（单核 zram 抖动更稳）。
+            if [ "$_apl_pid" != "$$" ] && ! kill -0 "$_apl_pid" 2>/dev/null; then
+                _apl_stale=1
+            else
+                _appprof_now
+                if [ "$_apn" -gt 0 ] && [ $((_apn - _apl_ts)) -ge 8 ]; then
+                    _apl_stale=1
+                fi
+            fi
+        else
+            # owner 不在 / 时间戳是空的：用锁目录自己的 mtime，不用“我等了多久”。
+            _appprof_dir_mtime "$W/appprof.lock"
+            _apl_epoch=$(date +%s 2>/dev/null)
+            case "$_apl_epoch" in ''|*[!0-9]*) _apl_epoch=0 ;; esac
+            if [ "$_apl_epoch" -gt 0 ] && [ "$_apm" -gt 0 ] &&
+                [ $((_apl_epoch - _apm)) -ge 5 ]; then
+                _apl_stale=1
+            fi
+        fi
+        if [ "$_apl_stale" = 1 ]; then
+            if [ -n "$_apl_pid" ] && [ "$_apl_ts" -gt 0 ]; then
+                # 回收前再核对 owner，避免删掉别人刚拿到的新锁。
+                _apl_cur=
+                if [ -f "$W/appprof.lock/owner" ] && [ ! -L "$W/appprof.lock/owner" ]; then
+                    _apl_cpid=; _apl_cts=; _apl_ctok=; _apl_crest=
+                    read -r _apl_cpid _apl_cts _apl_ctok _apl_crest 2>/dev/null < "$W/appprof.lock/owner" || true
+                    _apl_cur="$_apl_cpid $_apl_cts $_apl_ctok"
+                fi
+                [ "$_apl_cur" = "$_apl_pid $_apl_ts $_apl_tok" ] && rm -rf "$W/appprof.lock" 2>/dev/null
+            else
+                # 没 owner / 空时间戳：确认 owner 仍无效且目录 mtime 仍然老，才回收。
+                _apl_cur_ok=0
+                if [ -f "$W/appprof.lock/owner" ] && [ ! -L "$W/appprof.lock/owner" ]; then
+                    _apl_cpid=; _apl_cts=; _apl_ctok=; _apl_crest=
+                    read -r _apl_cpid _apl_cts _apl_ctok _apl_crest 2>/dev/null < "$W/appprof.lock/owner" || true
+                    case "$_apl_cpid" in ''|*[!0-9]*) _apl_cpid= ;; esac
+                    case "$_apl_cts" in ''|*[!0-9]*) _apl_cts=0 ;; esac
+                    [ -n "$_apl_cpid" ] && [ "$_apl_cts" -gt 0 ] && _apl_cur_ok=1
+                fi
+                _appprof_dir_mtime "$W/appprof.lock"
+                _apl_epoch2=$(date +%s 2>/dev/null)
+                case "$_apl_epoch2" in ''|*[!0-9]*) _apl_epoch2=0 ;; esac
+                if [ "$_apl_cur_ok" = 0 ] && [ "$_apl_epoch2" -gt 0 ] && [ "$_apm" -gt 0 ] &&
+                    [ $((_apl_epoch2 - _apm)) -ge 5 ]; then
+                    rm -rf "$W/appprof.lock" 2>/dev/null
+                fi
+            fi
+        fi
+        _apl_tries=$((_apl_tries + 1))
+        [ "$_apl_tries" -ge 40 ] && return 1
+        # Kobo BusyBox 有 usleep（约 50 ms x 40 = 2 s）；macOS 测试用 sleep 的 0.05。
+        usleep 50000 2>/dev/null || sleep 0.05 2>/dev/null || sleep 1
+    done
+    _appprof_lock_own
+    return $?
+}
+_appprof_unlock() {
+    [ -n "${_appprof_lock_tok:-}" ] || return 0
+    _aul_pid=; _aul_ts=; _aul_tok=; _aul_rest=
+    if [ -f "$W/appprof.lock/owner" ]; then
+        read -r _aul_pid _aul_ts _aul_tok _aul_rest 2>/dev/null < "$W/appprof.lock/owner" || true
+    fi
+    if [ -n "$_aul_tok" ] && [ "$_aul_tok" = "$_appprof_lock_tok" ]; then
+        rm -rf "$W/appprof.lock" 2>/dev/null || true
+    fi
+    _appprof_lock_tok=
+    return 0
+}
+
+# 这个包当前生效的 settings.app 行：只留白名单键，SLIM= 不写进显示参数。
+# 用户在 settings.conf 里明确设过全局 KFB_FLASH，内置推荐（b）里的 KFB_FLASH 就要让位：
+# 全局 KFB_FLASH=6 必须盖住微信读书内置的 KFB_FLASH=10。其余全局视觉键不动内置值：
+# KFB_CONTRAST / KFB_LIGHTF / KFB_DARKEN 往往是内置推荐专门给这个应用调过的，改全局时
+# 不能把它们悄悄删掉。内置 tuned 的 KFB_MODE/HOLD/SETTLE/PACE 同样保持不动；
+# 用户给这个应用存的设置（u / ub）整行盖住内置推荐，照样优先于全局。
+_appprof_compute_app_lines() {
+    apc_pkg=$1; apc_spec=$2
+    apc_new=$(appprof_lines "$apc_spec" | grep -v '^SLIM=')
+    [ -n "$apc_new" ] || return 0
+    [ "$(appprof_src "$apc_pkg")" = b ] || { printf '%s\n' "$apc_new"; return 0; }
+    if grep -q '^KFB_FLASH=' "$SYS/settings.conf" 2>/dev/null; then
+        apc_new=$(printf '%s\n' "$apc_new" | grep -v '^KFB_FLASH=')
+    fi
+    [ -n "$apc_new" ] && printf '%s\n' "$apc_new"
+}
+
 appprof_fg() {
     ap_pkg=$1
     [ "$ap_pkg" = com.veradroid.home ] && ap_pkg=home
     [ "$ap_pkg" = home ] || appprof_valid_pkg "$ap_pkg" || return 0
-    # 同一个包：显示参数不动；密度照样核对一次（返回 Kindle 时换回了默认，解冻后再打开同一个应用要换回去；没变化就什么都不做）
-    [ "$ap_pkg" = "$(cat $W/appprof.pkg 2>/dev/null)" ] && { appprof_density_fg "$ap_pkg"; appprof_ack "$ap_pkg"; return 0; }
-    echo "$ap_pkg" > $W/appprof.pkg
-    # 显示密度先换（应用要在画第一帧之前拿到新的配置）；和下面的显示桥参数互不相干，“same as before”也照样要看
+    if ! _appprof_lock; then
+        t "app display $ap_pkg: lock timeout, applying density/ack only"
+        appprof_density_fg "$ap_pkg"
+        appprof_ack "$ap_pkg"
+        return 0
+    fi
+    # 同一个包：显示参数不动；换密度 / ack 是慢操作，放到锁外再做。
+    if [ "$ap_pkg" = "$(cat "$W/appprof.pkg" 2>/dev/null)" ]; then
+        _appprof_unlock
+        appprof_density_fg "$ap_pkg"
+        appprof_ack "$ap_pkg"
+        return 0
+    fi
+    ap_spec=; [ "$ap_pkg" = home ] || ap_spec=$(appprof_spec "$ap_pkg")
+    ap_new=$(_appprof_compute_app_lines "$ap_pkg" "$ap_spec")
+    ap_old=$(cat "$SYS/settings.app" 2>/dev/null)
+    ap_write_failed=0
+    if [ "$ap_new" != "$ap_old" ]; then
+        if [ -n "$ap_new" ]; then
+            ap_tmp=$(mktemp "$SYS/settings.app.XXXXXX") || ap_tmp=
+            if [ -n "$ap_tmp" ] && printf '%s\n' "$ap_new" > "$ap_tmp" &&
+                mv -f "$ap_tmp" "$SYS/settings.app"; then
+                :
+            else
+                [ -n "$ap_tmp" ] && rm -f "$ap_tmp"
+                ap_write_failed=1
+            fi
+        else
+            rm -f "$SYS/settings.app" 2>/dev/null
+            [ -e "$SYS/settings.app" ] && ap_write_failed=1
+        fi
+    fi
+    [ "$ap_write_failed" = 0 ] && printf '%s\n' "$ap_pkg" > "$W/appprof.pkg"
+    _appprof_unlock
+    # 显示密度先换（应用要在画第一帧之前拿到新的配置）；和显示桥参数互不相干。
     appprof_density_fg "$ap_pkg"
     appprof_ack "$ap_pkg"
-    ap_spec=; [ "$ap_pkg" = home ] || ap_spec=$(appprof_spec "$ap_pkg")
-    ap_new=$(appprof_lines "$ap_spec" | grep -v '^SLIM=')
-    # 用户在全局里明确选了“不全刷”（settings.conf 里 KFB_FLASH=0）：内置推荐不能替他打开按页数全刷（0.96 用户反馈“更新后会黑屏全刷”）。
-    # 用户自己给这个应用存的设置（u / ub）照旧生效。
-    if [ -n "$ap_new" ] && grep -qx 'KFB_FLASH=0' "$SYS/settings.conf" 2>/dev/null && [ "$(appprof_src "$ap_pkg")" = b ]; then
-        ap_new=$(printf '%s\n' "$ap_new" | grep -v '^KFB_FLASH=')
+    if [ "$ap_write_failed" = 1 ]; then
+        t "app display $ap_pkg: settings.app write failed"
+        return 0
     fi
-    ap_old=$(cat $SYS/settings.app 2>/dev/null)
     if [ "$ap_new" = "$ap_old" ]; then
         # 参数没变也算换了窗口：KFB_NEWWIN=1 时照样让新应用的第一屏闪刷一次；桌面 / 应用之间切换时数页开关（FLIPCOUNT）照样要换
         ap_msg=; [ "$ap_pkg" = home ] && ap_msg="FLIPCOUNT 0" || ap_msg="FLIPCOUNT 1"
@@ -108,9 +269,38 @@ NEWWIN"
         fi
         t "app display $ap_pkg: same as before (${ap_spec:-global})"; return 0
     fi
-    if [ -n "$ap_new" ]; then printf '%s\n' "$ap_new" > "$SYS/settings.app.tmp.$$" && mv -f "$SYS/settings.app.tmp.$$" "$SYS/settings.app"; else rm -f "$SYS/settings.app"; fi
     ap_newpkg=1; appprof_send; ap_newpkg=0
     t "app display $ap_pkg: ${ap_spec:-global}"
+}
+
+# 全局 KFB_FLASH 变了以后，settings_apply 在 settings_load / settings_publish / epd_send
+# 之前调用这里：只重算当前前台应用的 settings.app。不碰 $W/appprof.pkg、不触发 NEWWIN、
+# 不换密度、不 ack、不发 EPD 命令（settings_apply 紧接着统一发一次）。
+appprof_rebuild_fg() {
+    _appprof_lock || return 0
+    ap_pkg=$(cat "$W/appprof.pkg" 2>/dev/null)
+    if [ -z "$ap_pkg" ] || { [ "$ap_pkg" != home ] && ! appprof_valid_pkg "$ap_pkg"; }; then
+        _appprof_unlock
+        return 0
+    fi
+    ap_spec=; [ "$ap_pkg" = home ] || ap_spec=$(appprof_spec "$ap_pkg")
+    ap_new=$(_appprof_compute_app_lines "$ap_pkg" "$ap_spec")
+    ap_old=$(cat "$SYS/settings.app" 2>/dev/null)
+    if [ "$ap_new" != "$ap_old" ]; then
+        if [ -n "$ap_new" ]; then
+            ap_tmp=$(mktemp "$SYS/settings.app.XXXXXX") || ap_tmp=
+            if [ -n "$ap_tmp" ] && printf '%s\n' "$ap_new" > "$ap_tmp" &&
+                mv -f "$ap_tmp" "$SYS/settings.app"; then
+                :
+            else
+                [ -n "$ap_tmp" ] && rm -f "$ap_tmp"
+            fi
+        else
+            rm -f "$SYS/settings.app" 2>/dev/null
+        fi
+    fi
+    _appprof_unlock
+    return 0
 }
 
 # 把 settings.app（已经写好）发给显示桥

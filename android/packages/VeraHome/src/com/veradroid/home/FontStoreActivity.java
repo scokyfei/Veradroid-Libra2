@@ -457,14 +457,14 @@ public class FontStoreActivity extends Activity {
     }
 
     private void useSystem(Item it) {
-        Fonts.setSystem(this, it.local.getAbsolutePath(), it.name);
+        if (!Fonts.setSystem(this, it.local.getAbsolutePath(), it.name)) return;
         VeraToast.show(this, "系统字体已设为 " + it.name);
         if (jobId.get() < 0) jobMsg = null;
         tabsRender(); render();      // 列表用新字体重画一次（标题等下次打开再换）
     }
 
     private void useReader(Item it) {
-        Fonts.setReader(this, it.local.getAbsolutePath(), it.name);
+        if (!Fonts.setReader(this, it.local.getAbsolutePath(), it.name)) return;
         VeraToast.show(this, "阅读字体已设为 " + it.name);
         if (jobId.get() < 0) jobMsg = null;
         render();

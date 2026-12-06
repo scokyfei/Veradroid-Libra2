@@ -729,7 +729,7 @@ if grep -q 'appslim slim' "$VERADR" \
     && grep -q 'APP_SLIM) case "$v" in auto|0|off|1|on)' "$SET" \
     && grep -q 'ANDROID_DNS|APP_COMPILE|APP_SLIM|BG_NICE' "$SET" \
     && grep -q 'SLIM=\[01\]' "$APPF" \
-    && grep -qF 'ap_new=$(appprof_lines "$ap_spec" | grep -v' "$APPF" \
+    && grep -qF 'apc_new=$(appprof_lines "$apc_spec" | grep -v' "$APPF" \
     && grep -qF 'appslim_lowprio; appslim_apply "$ap_p" setting ) </dev/null >>"$LOG" 2>&1 3>&- &' "$APPF" \
     && grep -qF 'appslim_lowprio; appslim_all setting ) </dev/null >>"$LOG" 2>&1 3>&- &' "$APPF" \
     && grep -qF 'appslim_lowprio; appslim_all boot' "$AFTER" \
@@ -6669,6 +6669,507 @@ else
     fail "kmod_dir series-gated direct CONFIG_MODVERSIONS fallback fixture failed"
 fi
 
+# ===========================================================================
+# Batch 1 P0-1: system-font white-screen guard + 2-boot auto-fallback (Kobo)
+# ===========================================================================
+CT=$TOP/host/kobo/boot/lib/container.sh
+SFM_BODY=$(awk '/^sysfont_mount\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$CT")
+sfm_bind=$(printf '%s\n' "$SFM_BODY" | grep -n 'mount --bind "$W/sysfont/fonts.xml"' | head -1 | cut -d: -f1)
+sfm_marker=$(printf '%s\n' "$SFM_BODY" | grep -n ': > "$W/sysfont/mounted"' | head -1 | cut -d: -f1)
+if grep -qF '[ ! -L "$1" ] && [ -r "$1" ]' "$CT" \
+    && grep -qF 'od -An -v -tx1' "$CT" \
+    && grep -qF '" 66 76 61 72 "' "$CT" \
+    && grep -qF '" 43 46 46 32 "' "$CT" \
+    && grep -qF 'sysfont.bad.tmp.$$' "$CT" \
+    && grep -qF 'sysfont.try.tmp.$$' "$CT" \
+    && grep -qF 'index="0"' "$CT" \
+    && grep -qF 'Roboto-Regular.ttf' "$CT" \
+    && grep -qF 'chmod 755 "$R/dev/vdfont"' "$CT" \
+    && grep -qF 'case "$sf_src" in "$VD/fonts/"*) chmod a+r "$sf_src" 2>/dev/null || true ;; esac' "$CT" \
+    && [ "$(grep -c 'chmod a+r "$sf_src"' "$CT")" = 1 ] \
+    && grep -qF 'sf_sz=$(wc -c < "$sf_src" 2>/dev/null || echo 0)' "$CT" \
+    && grep -qF '20971520' "$CT" \
+    && grep -qF '[ ! -L "$sf_src" ] &&' "$CT" \
+    && grep -qF ': > "$W/sysfont/mounted"' "$CT" \
+    && grep -qF 'cp "$sf_src" "$sf_dst"' "$CT" \
+    && [ -n "$SFM_BODY" ] && [ -n "$sfm_bind" ] && [ -n "$sfm_marker" ] && [ "$sfm_bind" -lt "$sfm_marker" ] \
+    && ! printf '%s\n' "$SFM_BODY" | grep -q 'remount,ro' \
+    && ! printf '%s\n' "$SFM_BODY" | grep -q 'KoboFonts'; then
+    ok "P0-1 container.sh static: 16 KB/magic/fvar-CFF2 guard, TTC/Roboto fallbacks, 2-boot files, chmod only \$VD/fonts, 20 MiB copy cap, post-bind symlink recheck, mounted marker after fonts.xml bind, no ro-remount"
+else
+    fail "P0-1 container.sh static guard/fallback wiring missing or ro-remount/chmod/copy-cap regressed"
+fi
+
+if grep -qF '[ -f "$W/sysfont/mounted" ]' "$SET" \
+    && grep -qF '"$_sf_live" >> "$_sptmp"' "$SET" \
+    && [ "$(grep -c 'cat "$W/sysfont/android"' "$SET")" = 1 ]; then
+    ok "P0-1 settings_publish static: SYSTEM_FONT_LIVE only comes from sysfont/android when the sysfont/mounted marker exists"
+else
+    fail "P0-1 settings_publish static: SYSTEM_FONT_LIVE is not gated by the mounted marker"
+fi
+
+check_sysfont_ok() (
+    set +eu
+    D=$T/p01-ok; rm -rf "$D"; mkdir -p "$D" || exit 1
+    . "$CT" || exit 1
+    sf_mk() { # <path> <size> <printf-magic>
+        dd if=/dev/zero of="$1" bs="$2" count=1 2>/dev/null || exit 1
+        printf "$3" | dd of="$1" bs=1 seek=0 conv=notrunc 2>/dev/null || exit 1
+    }
+    sf_put() { printf "$2" | dd of="$1" bs=1 seek="$3" conv=notrunc 2>/dev/null || exit 1; }
+    sf_mk "$D/ttf" 16384 '\000\001\000\000' && sysfont_ok "$D/ttf" || exit 1
+    sf_mk "$D/otf" 16384 'OTTO' && sysfont_ok "$D/otf" || exit 1
+    sf_mk "$D/true" 16384 'true' && sysfont_ok "$D/true" || exit 1
+    sf_mk "$D/ttc" 16384 'ttcf' && sysfont_ok "$D/ttc" || exit 1
+    sf_mk "$D/small" 16000 '\000\001\000\000'
+    sysfont_ok "$D/small" && exit 1
+    sf_mk "$D/junk" 16384 'JUNK'
+    sysfont_ok "$D/junk" && exit 1
+    # fvar starting at byte 13 crosses od's 16-byte line boundary.
+    sf_mk "$D/fvar" 16384 '\000\001\000\000' && sf_put "$D/fvar" 'fvar' 13
+    sysfont_ok "$D/fvar" && exit 1
+    sf_mk "$D/cff2" 16384 'OTTO' && sf_put "$D/cff2" 'CFF2' 1000
+    sysfont_ok "$D/cff2" && exit 1
+    # Nibble-shifted false positive: bytes are 36 67 76 61 72, so a space-stripped
+    # hex grep would see 66766172 at offset 1 and wrongly reject this valid font.
+    sf_mk "$D/nibble" 16384 '\000\001\000\000' && sf_put "$D/nibble" '\066\147\166\141\162' 200
+    sysfont_ok "$D/nibble" || exit 1
+    ln -s "$D/ttf" "$D/link" || exit 1
+    sysfont_ok "$D/link" && exit 1
+    exit 0
+)
+if check_sysfont_ok; then
+    ok "P0-1 sysfont_ok fixture: TTF/OTTO/true/TTC >=16 KB accepted; small/non-font/symlink/fvar/CFF2 rejected; nibble-shifted tag not a false positive"
+else
+    fail "P0-1 sysfont_ok fixture: guard accepted a bad font or rejected a valid one"
+fi
+
+check_sysfont_prepare() (
+    set +eu
+    D=$T/p01-prep; rm -rf "$D"; mkdir -p "$D/vd/fonts" "$D/sys" "$D/w" "$D/r/system/etc" || exit 1
+    . "$CT" || exit 1
+    t() { printf '%s\n' "$*" >> "$D/log"; }
+    VD=$D/vd; SYS=$D/sys; W=$D/w; R=$D/r
+    SYSTEM_FONT=/data/media/0/Fonts/MyFont.ttc
+    export VD SYS W R SYSTEM_FONT
+    dd if=/dev/zero of="$VD/fonts/MyFont.ttc" bs=16384 count=1 2>/dev/null || exit 1
+    printf 'ttcf' | dd of="$VD/fonts/MyFont.ttc" bs=1 seek=0 conv=notrunc 2>/dev/null || exit 1
+    cat > "$R/system/etc/fonts.xml" <<'XML'
+<?xml version="1.0" encoding="utf-8"?>
+<familyset version="21">
+    <family name="sans-serif">
+        <font weight="400" style="normal">Roboto-Regular.ttf</font>
+        <font weight="700" style="normal">Roboto-Bold.ttf</font>
+    </family>
+    <family name="serif">
+        <font weight="400" style="normal">NotoSerif.ttf</font>
+    </family>
+</familyset>
+XML
+    # 1st boot: fonts.xml rewrite, TTC index, Roboto fallback, try=1.
+    sysfont_prepare || exit 1
+    [ -f "$W/sysfont/fonts.xml" ] || exit 1
+    [ "$(cat "$W/sysfont/name")" = system.ttc ] || exit 1
+    [ "$(cat "$W/sysfont/android")" = "$SYSTEM_FONT" ] || exit 1
+    grep -q 'index="0">../../dev/vdfont/system.ttc' "$W/sysfont/fonts.xml" || exit 1
+    grep -q '<font weight="400" style="normal">Roboto-Regular.ttf</font>' "$W/sysfont/fonts.xml" || exit 1
+    grep -q 'lang="zh-Hans"' "$W/sysfont/fonts.xml" || exit 1
+    grep -q 'lang="zh-Hant"' "$W/sysfont/fonts.xml" || exit 1
+    grep -q 'lang="ja"' "$W/sysfont/fonts.xml" || exit 1
+    [ "$(sed -n 1p "$SYS/sysfont.try")" = 1 ] || exit 1
+    [ "$(sed -n 2p "$SYS/sysfont.try")" = "$SYSTEM_FONT" ] || exit 1
+    # 2nd boot without afterboot clearing sysfont.try: try=2.
+    sysfont_prepare || exit 1
+    [ "$(sed -n 1p "$SYS/sysfont.try")" = 2 ] || exit 1
+    # 3rd boot: quarantine the font, drop try, keep stock fonts.
+    sysfont_prepare || exit 1
+    [ -f "$SYS/sysfont.bad" ] || exit 1
+    [ "$(cat "$SYS/sysfont.bad")" = "$SYSTEM_FONT" ] || exit 1
+    [ ! -e "$SYS/sysfont.try" ] || exit 1
+    [ ! -d "$W/sysfont" ] || exit 1
+    # 4th boot with the same quarantined font: stays on stock fonts.
+    : > "$D/log"
+    sysfont_prepare || exit 1
+    [ ! -d "$W/sysfont" ] || exit 1
+    grep -q 'failed to boot twice before' "$D/log" || exit 1
+    exit 0
+)
+if check_sysfont_prepare; then
+    ok "P0-1 sysfont_prepare fixture: .ttc index + Roboto/lang fallbacks, try 1->2, third boot writes sysfont.bad and stock fonts, quarantined font stays off"
+else
+    fail "P0-1 sysfont_prepare fixture: 2-boot fallback or fonts.xml rewrite wrong"
+fi
+
+check_settings_sysfont() (
+    set +eu
+    D=$T/p01-set; rm -rf "$D"; mkdir -p "$D/w" "$D/x/ctl" "$D/sys" "$D/r" || exit 1
+    . "$CT" || exit 1
+    . "$SET" || exit 1
+    W=$D/w; X=$D/x; SYS=$D/sys; R=$D/r; VD=$D/vd
+    export W X SYS R VD
+    t() { :; }
+    stat() {
+        if [ "$1" = "-c" ] && [ "$2" = "%u" ]; then echo 0; return 0; fi
+        if [ "$1" = "-c" ] && [ "$2" = "%h" ]; then echo 1; return 0; fi
+        command stat "$@"
+    }
+    settings_conf_set() {
+        _k=$1; _v=$2
+        touch "$SYS/settings.conf"
+        grep -v "^$_k=" "$SYS/settings.conf" > "$SYS/settings.conf.tmp" 2>/dev/null || :
+        case "$_v" in ''|default) ;; *) printf '%s=%s\n' "$_k" "$_v" >> "$SYS/settings.conf.tmp" ;; esac
+        mv -f "$SYS/settings.conf.tmp" "$SYS/settings.conf"
+        return 0
+    }
+    settings_load() { :; }; settings_publish() { :; }; epd_send() { :; }; epd_send_scroll() { :; }
+    skia_opt_sync() { :; }; gestures_write() { :; }; rotate_apply() { :; }; status_write() { :; }
+    kobo_hall_wakeup_sync() { :; }
+    printf '/data/media/0/Fonts/new.ttf\n' > "$SYS/sysfont.bad" || exit 1
+    printf '2\n/data/media/0/Fonts/new.ttf\n' > "$SYS/sysfont.try" || exit 1
+    printf 'SYSTEM_FONT=/data/media/0/Fonts/new.ttf\n' > "$X/ctl/settings.new" || exit 1
+    settings_apply || exit 1
+    [ ! -e "$SYS/sysfont.bad" ] || exit 1
+    [ ! -e "$SYS/sysfont.try" ] || exit 1
+    grep -qx 'SYSTEM_FONT=/data/media/0/Fonts/new.ttf' "$SYS/settings.conf" || exit 1
+    # Shell metacharacters are rejected before sysfont_host; quarantine stays.
+    printf '/data/media/0/Fonts/new.ttf\n' > "$SYS/sysfont.bad" || exit 1
+    printf '2\n/data/media/0/Fonts/new.ttf\n' > "$SYS/sysfont.try" || exit 1
+    printf "SYSTEM_FONT=/data/media/0/Fonts/a'b.ttf\n" > "$X/ctl/settings.new" || exit 1
+    settings_apply 2>/dev/null || true
+    [ -f "$SYS/sysfont.bad" ] || exit 1
+    [ -f "$SYS/sysfont.try" ] || exit 1
+    grep -q "a'b" "$SYS/settings.conf" && exit 1
+    # Not a known font folder: rejected, quarantine untouched, host never told.
+    printf 'SYSTEM_FONT=/etc/passwd\n' > "$X/ctl/settings.new" || exit 1
+    settings_apply 2>/dev/null || true
+    [ -f "$SYS/sysfont.bad" ] || exit 1
+    [ -f "$SYS/sysfont.try" ] || exit 1
+    grep -q '^SYSTEM_FONT=/etc/passwd' "$SYS/settings.conf" && exit 1
+    # Choosing "default" also clears the quarantine.
+    printf 'SYSTEM_FONT=default\n' > "$X/ctl/settings.new" || exit 1
+    settings_apply || exit 1
+    [ ! -e "$SYS/sysfont.bad" ] || exit 1
+    [ ! -e "$SYS/sysfont.try" ] || exit 1
+    exit 0
+)
+if check_settings_sysfont; then
+    ok "P0-1 settings_apply fixture: a new SYSTEM_FONT clears sysfont.bad/sysfont.try; metachar and non-font-folder values are rejected and keep quarantine"
+else
+    fail "P0-1 settings_apply fixture: re-select does not reset quarantine or metachar values leak through"
+fi
+
+check_settings_publish_font_live() (
+    set +eu
+    D=$T/p01-live; rm -rf "$D"; mkdir -p "$D/w/sysfont" "$D/x" "$D/sys" || exit 1
+    W=$D/w; X=$D/x; SYS=$D/sys; VD=$D/vd
+    export W X SYS VD
+    VD_COMMON_HELPERS_ONLY=1 . "$TOP/host/kobo/boot/lib/common.sh" || exit 1
+    . "$SET" || exit 1
+    printf '/data/media/0/Fonts/a.ttf\n' > "$W/sysfont/android" || exit 1
+    settings_publish || exit 1
+    grep -qx 'SYSTEM_FONT_LIVE=' "$X/settings" || exit 1
+    : > "$W/sysfont/mounted" || exit 1
+    settings_publish || exit 1
+    grep -qx 'SYSTEM_FONT_LIVE=/data/media/0/Fonts/a.ttf' "$X/settings" || exit 1
+    exit 0
+)
+if check_settings_publish_font_live; then
+    ok "P0-1 settings_publish fixture: fine without sysfont/mounted, SYSTEM_FONT_LIVE empty; with the marker it reports the mounted font path"
+else
+    fail "P0-1 settings_publish fixture: SYSTEM_FONT_LIVE not gated by the mounted marker"
+fi
+
+check_sysfont_mount_copy() (
+    set +eu
+    D=$T/p01-mount; rm -rf "$D"; mkdir -p "$D/w/sysfont" "$D/r/dev" "$D/r/system/etc" "$D/vd/fonts" || exit 1
+    W=$D/w; R=$D/r; SYS=$D/s; VD=$D/vd
+    export W R SYS VD
+    . "$CT" || exit 1
+    printf '<familyset></familyset>\n' > "$W/sysfont/fonts.xml" || exit 1
+    printf '<familyset></familyset>\n' > "$R/system/etc/fonts.xml" || exit 1
+    # >20 MiB: never copied into tmpfs, no mounted marker.
+    dd if=/dev/zero of="$VD/fonts/big.ttf" bs=22020096 count=1 2>/dev/null || exit 1
+    printf '\000\001\000\000' | dd of="$VD/fonts/big.ttf" bs=1 seek=0 conv=notrunc 2>/dev/null || exit 1
+    printf '%s\n' "$VD/fonts/big.ttf" > "$W/sysfont/src" || exit 1
+    printf 'system.ttf\n' > "$W/sysfont/name" || exit 1
+    mount() { case "$*" in *fonts.xml*) return 0 ;; *) return 1 ;; esac; }
+    umount() { return 1; }
+    sysfont_mount 2>"$D/err" || exit 1
+    [ ! -e "$R/dev/vdfont/system.ttf" ] || exit 1
+    [ ! -e "$W/sysfont/mounted" ] || exit 1
+    grep -q 'too large for tmpfs copy' "$D/err" || exit 1
+    # Small font: tmpfs copy fallback succeeds, then fonts.xml bind sets the marker.
+    dd if=/dev/zero of="$VD/fonts/small.ttf" bs=16384 count=1 2>/dev/null || exit 1
+    printf '\000\001\000\000' | dd of="$VD/fonts/small.ttf" bs=1 seek=0 conv=notrunc 2>/dev/null || exit 1
+    printf '%s\n' "$VD/fonts/small.ttf" > "$W/sysfont/src" || exit 1
+    printf 'system.ttf\n' > "$W/sysfont/name" || exit 1
+    sysfont_mount || exit 1
+    [ -f "$R/dev/vdfont/system.ttf" ] || exit 1
+    [ -f "$W/sysfont/mounted" ] || exit 1
+    cmp "$VD/fonts/small.ttf" "$R/dev/vdfont/system.ttf" || exit 1
+    exit 0
+)
+if check_sysfont_mount_copy; then
+    ok "P0-1 sysfont_mount fixture: >20 MiB tmpfs copy refused with stderr + no marker; small copy succeeds and only then creates sysfont/mounted"
+else
+    fail "P0-1 sysfont_mount fixture: copy cap fallback or mounted marker wrong"
+fi
+
+J=$TOP/android/packages/VeraHome/src/com/veradroid/home
+VR_BODY=$(awk '/static boolean validateRender\(File f\)/{f=1} f{print} f&&/^    }$/{exit}' "$J/Fonts.java")
+vr_metrics=$(printf '%s\n' "$VR_BODY" | grep -n 'getFontMetrics' | head -1 | cut -d: -f1)
+vr_alloc=$(printf '%s\n' "$VR_BODY" | grep -n 'Bitmap.createBitmap' | head -1 | cut -d: -f1)
+if grep -q 'static boolean validateRender(File f)' "$J/Fonts.java" \
+    && grep -q 'INVALID_FONT_MSG' "$J/Fonts.java" \
+    && grep -q 'static boolean isSafePath(String path)' "$J/Fonts.java" \
+    && grep -q 'static boolean setSystem' "$J/Fonts.java" \
+    && grep -q 'static boolean setReader' "$J/Fonts.java" \
+    && grep -q '!Fonts.setSystem(this, it.local.getAbsolutePath(), it.name)' "$J/FontStoreActivity.java" \
+    && grep -q '!Fonts.setReader(this, it.local.getAbsolutePath(), it.name)' "$J/FontStoreActivity.java" \
+    && grep -q 'Fonts.isSafePath' "$J/HomeActivity.java" \
+    && grep -q 'Fonts.validateRender' "$J/HomeActivity.java" \
+    && grep -q 'say("字体文件名无效")' "$J/HomeActivity.java" \
+    && grep -q 'say(Fonts.INVALID_FONT_MSG)' "$J/HomeActivity.java" \
+    && grep -q 'putBoolean("system_font_all", false)' "$J/HomeActivity.java" \
+    && grep -q 'boolean systemFontAll(String path)' "$J/HomeActivity.java" \
+    && grep -q 'if (!systemFontAll(' "$J/HomeActivity.java" \
+    && grep -q 'if (!a.systemFontAll(' "$J/BlocksSettings.java" \
+    && grep -q 'reloadBlocks(BlocksHome.S_FONT_MANAGEMENT)' "$J/BlocksSettings.java" \
+    && grep -q 'bmp.getPixels(px, 0, 96, 0, 0, 96, 48)' "$J/Fonts.java" \
+    && grep -q 'Float.isInfinite(baseline)' "$J/Fonts.java" \
+    && grep -q 'KINDLE_FONT_DIRS' "$J/Fonts.java" \
+    && grep -q 'if (!HostLink.isKobo())' "$J/Fonts.java" \
+    && grep -q '"/sdcard/KindleFonts"' "$J/Fonts.java" \
+    && ! grep -q 'bmp.getPixel(' "$J/Fonts.java" \
+    && [ -n "$vr_metrics" ] && [ -n "$vr_alloc" ] && [ "$vr_metrics" -lt "$vr_alloc" ]; then
+    ok "P0-1 VeraHome static: metrics-before-bitmap + bulk getPixels; setReader/setSystem boolean gates; systemFontAll distinguishes bad path vs bad render, reverts and refreshes classic + blocks toggles"
+else
+    fail "P0-1 VeraHome static: validation API, reader gate, or apply-all toggle refresh missing"
+fi
+
+# ===========================================================================
+# Batch 1 P0-2: KFB_FLASH global override + Panel 10/20 steps
+# ===========================================================================
+APR_BODY=$(awk '/^appprof_rebuild_fg\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$APPF")
+AF_BODY=$(awk '/^appprof_fg\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$APPF")
+af_unlock=$(printf '%s\n' "$AF_BODY" | grep -n '_appprof_unlock' | tail -1 | cut -d: -f1)
+af_send=$(printf '%s\n' "$AF_BODY" | grep -n 'appprof_send;' | head -1 | cut -d: -f1)
+if grep -q '^_appprof_now()' "$APPF" \
+    && grep -qF 'read -r _apn _ < /proc/uptime' "$APPF" \
+    && grep -q '^_appprof_dir_mtime()' "$APPF" \
+    && grep -q "stat -c '%Y'" "$APPF" \
+    && grep -q "stat -f '%m'" "$APPF" \
+    && grep -q '^_appprof_lock()' "$APPF" \
+    && grep -q '^_appprof_unlock()' "$APPF" \
+    && grep -qF 'mkdir "$W/appprof.lock"' "$APPF" \
+    && grep -q 'if ! _appprof_lock; then' "$APPF" \
+    && grep -q '_appprof_lock || return 0' "$APPF" \
+    && grep -qF '_appprof_lock_seq=$(( ${_appprof_lock_seq:-0} + 1 ))' "$APPF" \
+    && grep -qF '_appprof_lock_tok="$$-${_apn}-${_appprof_lock_seq}"' "$APPF" \
+    && grep -qF '[ "$_apl_pid" != "$$" ]' "$APPF" \
+    && grep -qF -- '-ge 8' "$APPF" \
+    && grep -qF 'applying density/ack only' "$APPF" \
+    && [ "$(grep -c 'mktemp "$SYS/settings.app.XXXXXX"' "$APPF")" -ge 2 ] \
+    && ! grep -qF 'settings.app.tmp.$$' "$APPF" \
+    && grep -q '^appprof_rebuild_fg()' "$APPF" \
+    && [ "$(grep -c 'ap_new=$(_appprof_compute_app_lines' "$APPF")" -ge 2 ] \
+    && grep -qF "grep -q '^KFB_FLASH='" "$APPF" \
+    && ! grep -q 'for apc_k' "$APPF" \
+    && grep -qF 'type appprof_rebuild_fg >/dev/null 2>&1' "$SET" \
+    && grep -qF '[ "$k" = KFB_FLASH ] && appprof_key_changed=1' "$SET" \
+    && [ -n "$APR_BODY" ] && printf '%s\n' "$APR_BODY" | grep -q '_appprof_unlock' \
+    && [ -n "$af_unlock" ] && [ -n "$af_send" ] && [ "$af_unlock" -lt "$af_send" ] \
+    && ! printf '%s\n' "$APR_BODY" | grep -qE 'NEWWIN|appprof_density|appprof_ack|epd_send|settings_load'; then
+    ok "P0-2 static: zero-fork fast lock + mtime no-owner recovery + 8 s owned timeout, timeout still runs density/ack, unique settings.app mktemp, KFB_FLASH-only override, rebuild ordering/side-effect free"
+else
+    fail "P0-2 static: lock/mktemp/FLASH-only override/rebuild ordering missing"
+fi
+VDS=$TOP/host/kobo/boot/veradroid.sh
+if [ "$(grep -c 'rm -rf "$W/appprof.lock"' "$VDS")" -ge 2 ]; then
+    ok "P0-2 cold start: veradroid.sh clears W/appprof.lock alongside settings.app/appprof.pkg"
+else
+    fail "P0-2 cold start: veradroid.sh does not clear a crashed appprof.lock"
+fi
+rebuild_ln=$(awk '/^settings_apply\(\) \{/{f=1} f&&/appprof_rebuild_fg/{print NR; exit}' "$SET")
+load_ln=$(awk '/^settings_apply\(\) \{/{f=1} f&&/^    settings_load$/{print NR; exit}' "$SET")
+if [ -n "$rebuild_ln" ] && [ -n "$load_ln" ] && [ "$rebuild_ln" -lt "$load_ln" ]; then
+    ok "P0-2 settings_apply: appprof_rebuild_fg runs before settings_load/settings_publish/EPD"
+else
+    fail "P0-2 settings_apply: rebuild does not run before settings_load"
+fi
+
+check_appprof_flash() (
+    set +eu
+    D=$T/p02-appprof; rm -rf "$D"; mkdir -p "$D/w" "$D/x/ctl" "$D/sys" || exit 1
+    W=$D/w; X=$D/x; SYS=$D/sys; VD=$TOP/host/kobo; R=$D/r
+    export W X SYS VD R
+    VD_COMMON_HELPERS_ONLY=1 . "$TOP/host/kobo/boot/lib/common.sh" || exit 1
+    . "$APPF" || exit 1
+    . "$SET" || exit 1
+    t() { printf '%s\n' "$*" >> "$D/log"; }
+    stat() {
+        if [ "$1" = "-c" ] && [ "$2" = "%u" ]; then echo 0; return 0; fi
+        if [ "$1" = "-c" ] && [ "$2" = "%h" ]; then echo 1; return 0; fi
+        command stat "$@"
+    }
+    settings_conf_set() {
+        _k=$1; _v=$2
+        touch "$SYS/settings.conf"
+        grep -v "^$_k=" "$SYS/settings.conf" > "$SYS/settings.conf.tmp" 2>/dev/null || :
+        case "$_v" in ''|default) ;; *) printf '%s=%s\n' "$_k" "$_v" >> "$SYS/settings.conf.tmp" ;; esac
+        mv -f "$SYS/settings.conf.tmp" "$SYS/settings.conf"
+        return 0
+    }
+    appprof_density_fg() { printf 'density\n' >> "$D/calls"; }
+    appprof_ack() { printf 'ack\n' >> "$D/calls"; }
+    appprof_send() { printf 'send\n' >> "$D/calls"; }
+    settings_load() { printf 'load\n' >> "$D/calls"; cp "$SYS/settings.app" "$SYS/settings.app.seen" 2>/dev/null || :; }
+    settings_publish() { :; }
+    epd_send() { printf '%s\n' "$*" >> "$D/epd"; }
+    epd_send_scroll() { :; }; skia_opt_sync() { :; }; gestures_write() { :; }
+    rotate_apply() { :; }; status_write() { :; }; kobo_hall_wakeup_sync() { :; }
+    appprof_publish
+    appprof_fg com.tencent.weread.eink >/dev/null 2>&1 || exit 1
+    # A. No KFB_FLASH in settings.conf: built-in WeRead FLASH=10 and tuned Kobo keys survive.
+    grep -qx 'KFB_FLASH=10' "$SYS/settings.app" || exit 1
+    grep -qx 'KFB_MODE=1' "$SYS/settings.app" || exit 1
+    grep -qx 'KFB_HOLD=40' "$SYS/settings.app" || exit 1
+    grep -qx 'KFB_SETTLE=30' "$SYS/settings.app" || exit 1
+    grep -qx 'KFB_PACE=1' "$SYS/settings.app" || exit 1
+    # B. Global KFB_FLASH=6 (plus deliberately different MODE/HOLD/SETTLE/PACE):
+    #    global FLASH wins, but the built-in Kobo MODE/HOLD/SETTLE/PACE are preserved.
+    printf 'KFB_FLASH=6\nKFB_MODE=2\nKFB_HOLD=70\nKFB_SETTLE=0\nKFB_PACE=0\n' > "$SYS/settings.conf" || exit 1
+    : > "$D/epd"
+    printf 'KFB_FLASH=6\n' > "$X/ctl/settings.new" || exit 1
+    settings_apply >/dev/null 2>&1 || exit 1
+    ! grep -q '^KFB_FLASH=' "$SYS/settings.app" || exit 1
+    grep -qx 'KFB_MODE=1' "$SYS/settings.app" || exit 1
+    grep -qx 'KFB_HOLD=40' "$SYS/settings.app" || exit 1
+    grep -qx 'KFB_SETTLE=30' "$SYS/settings.app" || exit 1
+    grep -qx 'KFB_PACE=1' "$SYS/settings.app" || exit 1
+    ! grep -q '^KFB_FLASH=' "$SYS/settings.app.seen" || exit 1
+    [ "$(grep -c '^SET ' "$D/epd")" = 1 ] || exit 1
+    # C. Explicit per-app override still beats the global value.
+    printf 'com.tencent.weread.eink KFB_FLASH=20\n' > "$SYS/settings.apps" || exit 1
+    appprof_publish || exit 1
+    [ "$(appprof_src com.tencent.weread.eink)" = ub ] || exit 1
+    rm -f "$W/appprof.pkg"
+    appprof_fg com.tencent.weread.eink >/dev/null 2>&1 || exit 1
+    grep -qx 'KFB_FLASH=20' "$SYS/settings.app" || exit 1
+    # D. appprof_rebuild_fg updates settings.app with no NEWWIN/density/ack/send/load/EPD.
+    rm -f "$SYS/settings.apps"
+    appprof_publish || exit 1
+    printf 'KFB_MODE=1\nKFB_FLASH=10\nKFB_SETTLE=30\nKFB_HOLD=40\nKFB_PACE=1\n' > "$SYS/settings.app" || exit 1
+    : > "$D/calls"; : > "$D/epd"
+    appprof_rebuild_fg || exit 1
+    ! grep -q '^KFB_FLASH=' "$SYS/settings.app" || exit 1
+    grep -qx 'KFB_MODE=1' "$SYS/settings.app" || exit 1
+    [ ! -s "$D/calls" ] || exit 1
+    [ ! -s "$D/epd" ] || exit 1
+    [ "$(cat "$W/appprof.pkg")" = com.tencent.weread.eink ] || exit 1
+    # E. Only FLASH is overridden. CONTRAST/LIGHTF/DARKEN are built-in tuned
+    # values for this app and must survive a global settings change.
+    printf 'com.test.visual b KFB_FLASH=10;KFB_CONTRAST=1.9;KFB_LIGHTF=3;KFB_DARKEN=2;KFB_MODE=1\n' > "$X/appprof" || exit 1
+    printf 'KFB_FLASH=6\nKFB_CONTRAST=1.3\nKFB_LIGHTF=1\nKFB_DARKEN=0\nKFB_MODE=2\n' > "$SYS/settings.conf" || exit 1
+    printf 'com.test.visual\n' > "$W/appprof.pkg" || exit 1
+    : > "$D/calls"
+    appprof_rebuild_fg || exit 1
+    ! grep -q '^KFB_FLASH=' "$SYS/settings.app" || exit 1
+    grep -qx 'KFB_CONTRAST=1.9' "$SYS/settings.app" || exit 1
+    grep -qx 'KFB_LIGHTF=3' "$SYS/settings.app" || exit 1
+    grep -qx 'KFB_DARKEN=2' "$SYS/settings.app" || exit 1
+    grep -qx 'KFB_MODE=1' "$SYS/settings.app" || exit 1
+    [ ! -s "$D/calls" ] || exit 1
+    # F. A global CONTRAST change must NOT trigger the app-profile rebuild.
+    # settings.conf still has KFB_FLASH=6, so a rebuild would strip FLASH=10.
+    printf 'KFB_MODE=1\nKFB_FLASH=10\nKFB_CONTRAST=1.9\nKFB_LIGHTF=3\nKFB_DARKEN=2\n' > "$SYS/settings.app" || exit 1
+    printf 'KFB_CONTRAST=1.5\n' > "$X/ctl/settings.new" || exit 1
+    settings_apply >/dev/null 2>&1 || exit 1
+    grep -qx 'KFB_FLASH=10' "$SYS/settings.app" || exit 1
+    grep -qx 'KFB_CONTRAST=1.9' "$SYS/settings.app" || exit 1
+    grep -qx 'KFB_CONTRAST=1.5' "$SYS/settings.conf" || exit 1
+    exit 0
+)
+if check_appprof_flash; then
+    ok "P0-2 appprof fixture: builtin FLASH=10 kept by default; global FLASH=6 wins while MODE/HOLD/SETTLE/PACE stay; CONTRAST/LIGHTF/DARKEN never stripped; per-app FLASH=20 wins; non-FLASH apply does not rebuild; rebuild_fg is side-effect-free"
+else
+    fail "P0-2 appprof fixture: override is not FLASH-only, Kobo tuned keys clobbered, per-app lost, or rebuild caused side effects"
+fi
+
+check_appprof_lock() (
+    set +eu
+    D=$T/p02-lock; rm -rf "$D"; mkdir -p "$D/w" || exit 1
+    W=$D/w
+    . "$APPF" || exit 1
+    _appprof_lock || exit 1
+    [ -d "$W/appprof.lock" ] || exit 1
+    [ -n "$_appprof_lock_tok" ] || exit 1
+    _appprof_unlock || exit 1
+    [ ! -d "$W/appprof.lock" ] || exit 1
+    # Stale owner (old timestamp, dead pid) is reclaimed instead of blocking fg.
+    mkdir "$W/appprof.lock" || exit 1
+    printf '999999 %s stale-owner\n' "$(( $(date +%s) - 10 ))" > "$W/appprof.lock/owner" || exit 1
+    _appprof_lock || exit 1
+    _appprof_unlock || exit 1
+    [ ! -d "$W/appprof.lock" ] || exit 1
+    exit 0
+)
+if check_appprof_lock; then
+    ok "P0-2 appprof lock fixture: mkdir lock + unique token, unlock removes it, stale owner timestamp reclaimed"
+else
+    fail "P0-2 appprof lock fixture: lock create/unlock/stale recovery broken"
+fi
+
+check_appprof_lock_no_owner() (
+    set +eu
+    D=$T/p02-lock-noowner; rm -rf "$D"; mkdir -p "$D/w" || exit 1
+    W=$D/w
+    . "$APPF" || exit 1
+    mkdir "$W/appprof.lock" || exit 1
+    touch -t 200001010000 "$W/appprof.lock" || exit 1
+    t0=$(date +%s)
+    _appprof_lock || exit 1
+    t1=$(date +%s)
+    [ -n "$_appprof_lock_tok" ] || exit 1
+    [ $((t1 - t0)) -le 1 ] || exit 1
+    _appprof_unlock || exit 1
+    [ ! -d "$W/appprof.lock" ] || exit 1
+    exit 0
+)
+if check_appprof_lock_no_owner; then
+    ok "P0-2 appprof lock fixture: empty ownerless lock with backdated dir mtime is reclaimed immediately from mtime, not after the 2 s wait"
+else
+    fail "P0-2 appprof lock fixture: no-owner stale directory still deadlocks/times out"
+fi
+
+check_appprof_lock_timeout_density() (
+    set +eu
+    D=$T/p02-timeout; rm -rf "$D"; mkdir -p "$D/w" "$D/x" "$D/s" || exit 1
+    W=$D/w; X=$D/x; SYS=$D/s
+    export W X SYS
+    VD_COMMON_HELPERS_ONLY=1 . "$TOP/host/kobo/boot/lib/common.sh" || exit 1
+    . "$APPF" || exit 1
+    t() { :; }
+    _appprof_lock() { return 1; }
+    appprof_density_fg() { printf '%s\n' "$1" > "$D/density"; }
+    appprof_fg com.test.app >/dev/null 2>&1 || exit 1
+    [ "$(cat "$D/density")" = com.test.app ] || exit 1
+    [ "$(cat "$X/density.fg")" = com.test.app ] || exit 1
+    [ ! -e "$SYS/settings.app" ] || exit 1
+    exit 0
+)
+if check_appprof_lock_timeout_density; then
+    ok "P0-2 appprof lock fixture: fg lock timeout still runs appprof_density_fg and writes X/density.fg via appprof_ack"
+else
+    fail "P0-2 appprof lock fixture: fg lock timeout skips density/ack and can hang the launcher"
+fi
+
+if grep -q 'private static final String\[\] FLASH_V = { "0", "1", "3", "6", "8", "10", "20" };' "$J/Panel.java" \
+    && grep -q '"10 页", "20 页"' "$J/Panel.java"; then
+    ok "P0-2 Panel: FLASH_V and the segmented labels both carry 10/20-page steps"
+else
+    fail "P0-2 Panel: 10/20-page steps missing from FLASH_V or labels"
+fi
 
 [ "$FAIL" -eq 0 ] || exit 1
 echo "ALL KOBO LIBRA 2 STATIC CHECKS PASSED"

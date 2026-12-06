@@ -404,39 +404,139 @@ sysfont_host() {
     esac
 }
 sysfont_ok() {
-    [ -f "$1" ] && [ -r "$1" ] || return 1
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -r "$1" ] || return 1
     [ "$(wc -c < "$1" 2>/dev/null || echo 0)" -ge 16384 ] || return 1
-    case "$(head -c 4 "$1" 2>/dev/null | od -An -tx1 | tr -d ' \n')" in 00010000|4f54544f|74727565|74746366) return 0 ;; esac
-    return 1
+    # od -v：重复的 16 字节行不能被压成 '*'（否则 4 KB 里的表标签会被吞掉）。
+    # 字节之间统一成一个空格：od 的换行会插在任意字节位置，表标签可能正好跨行。
+    sf_sp=$(head -c 4096 "$1" 2>/dev/null | od -An -v -tx1 | tr '\n\r\t' '   ' | tr -s ' ')
+    sf_hdr=$(printf '%s' "$sf_sp" | tr -d ' ')
+    case "$sf_hdr" in 00010000*|4f54544f*|74727565*|74746366*) ;; *) return 1 ;; esac
+    # 可变字体（fvar）/ CFF2：Android 7.1 的 FreeType 2.6 不支持，会白屏。按空格分隔的字节查标签，避免半字节错位误判。
+    case " $sf_sp " in *" 66 76 61 72 "*|*" 43 46 46 32 "*) return 1 ;; esac
+    return 0
 }
 sysfont_prepare() {
     rm -rf "$W/sysfont"
     case "${SYSTEM_FONT:-}" in ''|default|none) rm -f "$SYS/sysfont.try"; return 0 ;; esac
-    sf_src=$(sysfont_host "$SYSTEM_FONT") || return 0
-    sysfont_ok "$sf_src" || return 0
+    sf_src=$(sysfont_host "$SYSTEM_FONT") || { t "sysfont: ignored (not in a font folder): $SYSTEM_FONT"; return 0; }
+    # 2 次开机保护：带着这个字体连续两次没等到 boot_completed（afterboot.sh 启动成功后删 sysfont.try），
+    # 就记进 sysfont.bad，不再拿它赌白屏；用户重新选一次字体时 settings_apply 会清掉。
+    if [ -f "$SYS/sysfont.bad" ] && [ ! -L "$SYS/sysfont.bad" ] &&
+        [ "$(cat "$SYS/sysfont.bad" 2>/dev/null)" = "$SYSTEM_FONT" ]; then
+        t "sysfont: $SYSTEM_FONT failed to boot twice before, using stock fonts (pick it again to retry)"
+        return 0
+    fi
+    sf_try=0
+    if [ -f "$SYS/sysfont.try" ] && [ ! -L "$SYS/sysfont.try" ] &&
+        [ "$(sed -n 2p "$SYS/sysfont.try" 2>/dev/null)" = "$SYSTEM_FONT" ]; then
+        sf_try=$(sed -n 1p "$SYS/sysfont.try" 2>/dev/null)
+        case "$sf_try" in ''|*[!0-9]*) sf_try=0 ;; esac
+    fi
+    if [ "$sf_try" -ge 2 ]; then
+        printf '%s\n' "$SYSTEM_FONT" > "$SYS/sysfont.bad.tmp.$$" &&
+            mv -f "$SYS/sysfont.bad.tmp.$$" "$SYS/sysfont.bad"
+        rm -f "$SYS/sysfont.try"
+        t "sysfont: Android did not finish booting twice with $SYSTEM_FONT, using stock fonts"
+        return 0
+    fi
+    sysfont_ok "$sf_src" || { t "sysfont: $sf_src missing, unreadable, variable/CFF2 or not a font: stock fonts"; return 0; }
     sf_xml=$R/system/etc/fonts.xml
     [ -f "$sf_xml" ] || return 0
+    case "${sf_src##*.}" in
+        ttc|TTC) sf_ext=ttc ;;
+        otf|OTF) sf_ext=otf ;;
+        *) sf_ext=ttf ;;
+    esac
+    sf_idx=
+    case "$(head -c 4 "$sf_src" 2>/dev/null | od -An -v -tx1 | tr -d ' \n\r\t')" in
+        74746366) sf_ext=ttc; sf_idx=' index="0"' ;;
+    esac
+    sf_name="system.$sf_ext"
+    SYSFONT_REF="../../dev/vdfont/$sf_name"
     mkdir -p "$W/sysfont" || return 0
-    awk -v ref="$SYSFONT_REF" '
-        function fam(attr) { return "    <family" attr ">\n        <font weight=\"400\" style=\"normal\">" ref "</font>\n    </family>" }
+    awk -v ref="$SYSFONT_REF" -v idx="$sf_idx" '
+        function fam(attr) { return "    <family" attr ">\n        <font weight=\"400\" style=\"normal\"" idx ">" ref "</font>\n    </family>" }
         st == 0 && /<family[^>]*name="sans-serif"[ >\/]/ && !/<\/family>/ {
-            st = 1; print "    <family name=\"sans-serif\">"; print "        <font weight=\"400\" style=\"normal\">" ref "</font>"; print "    </family>"
+            st = 1; print "    <family name=\"sans-serif\">"
+            print "        <font weight=\"400\" style=\"normal\"" idx ">" ref "</font>"
+            print "        <font weight=\"400\" style=\"normal\">Roboto-Regular.ttf</font>"
+            print "    </family>"
             print "    <family>"; next
         }
         st == 1 { print; if (/<\/family>/) { st = 2; print fam(" lang=\"zh-Hans\""); print fam(" lang=\"zh-Hant\""); print fam(" lang=\"ja\"") } next }
         { print }
-        END { if (st != 2) exit 1 }' "$sf_xml" > "$W/sysfont/fonts.xml" 2>/dev/null || { rm -rf "$W/sysfont"; return 0; }
+        END { if (st != 2) exit 1 }' "$sf_xml" > "$W/sysfont/fonts.xml" 2>/dev/null || {
+        rm -rf "$W/sysfont"; t "sysfont: could not rewrite fonts.xml, using stock fonts"; return 0
+    }
+    grep -q '</familyset>' "$W/sysfont/fonts.xml" || {
+        rm -rf "$W/sysfont"; t "sysfont: could not rewrite fonts.xml, using stock fonts"; return 0
+    }
     chmod 644 "$W/sysfont/fonts.xml"
     printf '%s\n' "$sf_src" > "$W/sysfont/src"
+    printf '%s\n' "$sf_name" > "$W/sysfont/name"
     printf '%s\n' "$SYSTEM_FONT" > "$W/sysfont/android"
+    printf '%s\n%s\n' $((sf_try + 1)) "$SYSTEM_FONT" > "$SYS/sysfont.try.tmp.$$" &&
+        mv -f "$SYS/sysfont.try.tmp.$$" "$SYS/sysfont.try"
+    t "sysfont: $SYSTEM_FONT -> all apps (try $((sf_try + 1)))"
 }
+# KOBO RED LINE 4: never remount this bind read-only, and never modify KoboFonts
+# / /mnt/onboard/fonts (they may be the read-only source). Both are vfat;
+# BusyBox remounting read-only drops MS_BIND and read-onlys the whole onboard
+# superblock. If the bind is impossible (FAT32 without a world-readable bit, or
+# a mount failure), copy into the container tmpfs.
 sysfont_mount() {
+    # 只有真正绑上（字体 + fonts.xml）才留 mounted；先清掉上次可能留下的标记。
+    rm -f "$W/sysfont/mounted" 2>/dev/null
     [ -s "$W/sysfont/fonts.xml" ] && [ -s "$W/sysfont/src" ] || return 0
     sf_src=$(cat "$W/sysfont/src")
-    mkdir -p "$R/dev/vdfont" && touch "$R/dev/vdfont/system.ttf" || return 0
-    if mount --bind "$sf_src" "$R/dev/vdfont/system.ttf"; then
-        mount --bind "$W/sysfont/fonts.xml" "$R/system/etc/fonts.xml" && return 0
-        umount "$R/dev/vdfont/system.ttf" 2>/dev/null || true
+    sf_name=$(cat "$W/sysfont/name" 2>/dev/null)
+    case "$sf_name" in ''|*/*) sf_name=system.ttf ;; esac
+    sf_dst="$R/dev/vdfont/$sf_name"
+    mkdir -p "$R/dev/vdfont" && chmod 755 "$R/dev/vdfont" || return 0
+    [ -f "$sf_src" ] && [ ! -L "$sf_src" ] || return 0
+    # Allowlist: only the writable Fonts dir is chmod'ed. Never invoke on the
+    # read-only Kobo onboard vfat or the stock firmware font tree.
+    case "$sf_src" in "$VD/fonts/"*) chmod a+r "$sf_src" 2>/dev/null || true ;; esac
+    sf_wr=0
+    case "$(ls -l "$sf_src" 2>/dev/null)" in ???????r*) sf_wr=1 ;; esac
+    sf_mounted=0
+    if [ "$sf_wr" = 1 ]; then
+        if touch "$sf_dst" 2>/dev/null && mount --bind "$sf_src" "$sf_dst" 2>/dev/null &&
+            [ ! -L "$sf_src" ] &&
+            [ "$(wc -c < "$sf_dst" 2>/dev/null)" = "$(wc -c < "$sf_src" 2>/dev/null)" ]; then
+            sf_mounted=1
+        else
+            umount "$sf_dst" 2>/dev/null || true
+        fi
+    fi
+    if [ "$sf_mounted" = 0 ]; then
+        if [ -L "$sf_src" ]; then
+            echo "veradroid: sysfont $sf_src became a symlink during mount, stock fonts" >&2
+            rm -f "$sf_dst" 2>/dev/null
+        else
+            rm -f "$sf_dst" 2>/dev/null
+            sf_sz=$(wc -c < "$sf_src" 2>/dev/null || echo 0)
+            # 512 MB Kobo 的容器 tmpfs 很小：超过 20 MiB 的字体不复制，宁可 stock fonts。
+            if [ "$sf_sz" -le 20971520 ] 2>/dev/null; then
+                if cp "$sf_src" "$sf_dst" 2>/dev/null && chmod 644 "$sf_dst" 2>/dev/null &&
+                    [ "$(wc -c < "$sf_dst" 2>/dev/null)" = "$(wc -c < "$sf_src" 2>/dev/null)" ]; then
+                    sf_mounted=1
+                else
+                    rm -f "$sf_dst" 2>/dev/null
+                fi
+            else
+                echo "veradroid: sysfont $sf_src too large for tmpfs copy (${sf_sz}B), stock fonts" >&2
+                rm -f "$sf_dst" 2>/dev/null
+            fi
+        fi
+    fi
+    if [ "$sf_mounted" = 1 ]; then
+        if mount --bind "$W/sysfont/fonts.xml" "$R/system/etc/fonts.xml"; then
+            : > "$W/sysfont/mounted" 2>/dev/null
+            return 0
+        fi
+        umount "$sf_dst" 2>/dev/null || true
+        rm -f "$sf_dst" 2>/dev/null || true
     fi
     return 0
 }

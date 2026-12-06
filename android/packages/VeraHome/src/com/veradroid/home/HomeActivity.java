@@ -2057,11 +2057,10 @@ public class HomeActivity extends Activity {
             .items(names, new VeraDialog.OnPick() {
                 @Override public void onPick(int which) {
                     Books.Font f = fonts.get(which);
-                    prefs.edit().putString("system_font_path", f.path).putString("system_font_name", f.name)
-                        .putString("reader_font_path", f.path).putString("reader_font_name", f.name).commit();
+                    // 走 Fonts.setSystem：统一校验 + 同步阅读器字体；无效字体直接拦下，不写偏好、不通知宿主。
+                    if (!Fonts.setSystem(HomeActivity.this, f.path, f.name)) return;
                     say("系统字体已设为 " + f.name);
                     showSettings();
-                    if (prefs.getBoolean("system_font_all", true)) systemFontAll(f.path);
                 }
             })
             .selected(selected)
@@ -2073,12 +2072,26 @@ public class HomeActivity extends Activity {
      * 系统字体也给其他应用用（宿主的 SYSTEM_FONT：开机前把改过的 fonts.xml 和字体文件绑进系统，见 host 的 container.sh）。
      * path = null：其他应用回到原样字体。zygote 开机时预载字体，要重启 Android 才生效：和宿主现在用着的不一样就问一下。
      */
-    void systemFontAll(String path) {
+    boolean systemFontAll(String path) {
+        // 打开“应用到所有应用”时也要再验一次：老版本选过的坏字体不能因为一次开关就交给宿主白屏。
+        if (path != null) {
+            if (!Fonts.isSafePath(path)) {
+                prefs.edit().putBoolean("system_font_all", false).commit();
+                say("字体文件名无效");
+                return false;
+            }
+            if (!Fonts.validateRender(new File(path))) {
+                prefs.edit().putBoolean("system_font_all", false).commit();
+                say(Fonts.INVALID_FONT_MSG);
+                return false;
+            }
+        }
         HostLink.settings("SYSTEM_FONT=" + (path == null ? "default" : path) + "\n");
         String live = HostLink.kv(HostLink.KFB + "settings").get("SYSTEM_FONT_LIVE");
-        if ((path == null ? "" : path).equals(live == null ? "" : live)) return;
+        if ((path == null ? "" : path).equals(live == null ? "" : live)) return true;
         box("重启 Android", "需要重启 Android 才能让其他应用生效（约 15 秒）。", new String[] { "稍后", "现在重启" },
             new Runnable[] { null, new Runnable() { @Override public void run() { HostLink.cmd("restart"); } } });
+        return true;
     }
 
     /** One Wi-Fi switch instead of separate "open" and "close" actions. */
@@ -2627,7 +2640,8 @@ public class HomeActivity extends Activity {
                 Icons.Toggle.Listener tl = new Icons.Toggle.Listener() {
                     @Override public void onToggle(boolean on) {
                         prefs.edit().putBoolean("system_font_all", on).commit();
-                        systemFontAll(on ? prefs.getString("system_font_path", null) : null);
+                        // 字体校验失败时 systemFontAll 已把偏好改回 false：重画设置页让开关也回到关。
+                        if (!systemFontAll(on ? prefs.getString("system_font_path", null) : null)) showSettings();
                     }
                 };
                 boolean all = prefs.getBoolean("system_font_all", true);

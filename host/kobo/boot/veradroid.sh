@@ -34,6 +34,7 @@ done
 mkdir -p "$SYS" "$W" "$VD/logs"
 if ! { [ -f "$W/frozen" ] && kill -0 "$(cat "$W/pid" 2>/dev/null)" 2>/dev/null; }; then
     rm -f "$SYS/settings.app" "$W/appprof.pkg"
+    rm -rf "$W/appprof.lock"
 fi
 settings_load
 
@@ -264,6 +265,7 @@ if [ -f "$VD/rootfs.tar.gz" ]; then
 fi
 
 rm -f "$SYS/settings.app" "$W/appprof.pkg"
+rm -rf "$W/appprof.lock"
 
 ST_START=1 storage_mount || { t "storage_mount failed"; splash "VeraDroid：系统镜像挂载失败" 36; sleep 4; framework_paused && framework_start; exit 1; }
 vd_art_stack

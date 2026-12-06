@@ -147,7 +147,7 @@ final class Panel {
 
     private static final String[] CONTRAST = { "1.0", "1.3", "1.6", "1.9", "2.2" };
     private static final String[] MODE_V = { "0", "1", "2" };
-    private static final String[] FLASH_V = { "0", "1", "3", "6", "8" };   // 8 是宿主默认值，必须在表里
+    private static final String[] FLASH_V = { "0", "1", "3", "6", "8", "10", "20" };   // 8 是宿主默认值，必须在表里
     private static final int[] SLEEP_S = { 300, 600, 900, 1800, 3600, 0 };
     private static final float[] FONT_S = { 0.85f, 1.0f, 1.15f, 1.3f };
 
@@ -708,7 +708,7 @@ final class Panel {
             }
         });
         p.addView(labeled("刷新方式", mode, 76));
-        flash = new Seg(ctx, new String[] { "不全刷", "每页", "3 页", "6 页", "8 页" }, 15, new Seg.Listener() {
+        flash = new Seg(ctx, new String[] { "不全刷", "每页", "3 页", "6 页", "8 页", "10 页", "20 页" }, 15, new Seg.Listener() {
             @Override public void onPick(int i) {
                 flashGuardUntil = android.os.SystemClock.uptimeMillis() + 2500L;
                 HostLink.settings("KFB_FLASH=" + FLASH_V[i] + "\n");
@@ -936,7 +936,7 @@ final class Panel {
         s.select(nearest(values, cur, def));
     }
 
-    /** 表里没有的值（设置页的整屏刷新还有 10 / 20 页，网页的对比度还有 1.5 / 2.0 / 2.5）选最接近的一项，不再退回第一项“不全刷”。 */
+    /** 表里没有的值（网页的对比度还有 1.5 / 2.0 / 2.5）选最接近的一项，不再退回第一项“不全刷”。 */
     private static int nearest(String[] values, String cur, int def) {
         int idx = def;
         for (int i = 0; i < values.length; i++) if (values[i].equals(cur)) return i;

@@ -2,10 +2,15 @@
 package com.veradroid.home;
 
 import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.widget.TextView;
 
 import java.io.File;
+import java.io.FileInputStream;
 
 /**
  * VeraDroid 桌面自己的界面字体。
@@ -27,6 +32,18 @@ final class Fonts {
     static final String WEIGHT_KEY = "ui_weight";
     static final String[] WEIGHT_L = { "常规", "中粗", "粗" };
     static final String KINDLE = "/data/media/0/KindleFonts/";
+    static final String INVALID_FONT_MSG = "该字体不兼容当前系统（可能为可变字体或格式损坏），已阻止启用以防白屏";
+
+    /** 允许设为系统字体的目录：和宿主 container.sh 的 sysfont_host 一一对应（KindleFonts 见 isSafePath）。 */
+    private static final String[] FONT_DIRS = {
+        "/data/media/0/Fonts", "/sdcard/Fonts", "/storage/emulated/0/Fonts",
+        "/data/media/0/KoboFonts", "/sdcard/KoboFonts", "/storage/emulated/0/KoboFonts",
+        "/system/fonts"
+    };
+    /** 非 Kobo 宿主（共享 VeraHome 代码）额外的字体目录。 */
+    private static final String[] KINDLE_FONT_DIRS = {
+        "/data/media/0/KindleFonts", "/sdcard/KindleFonts", "/storage/emulated/0/KindleFonts"
+    };
 
     /** 0 常规，1 中粗，2 粗（默认）。只在方块风格、没有选系统字体时起作用。 */
     static int weight(Context c) {
@@ -109,25 +126,120 @@ final class Fonts {
     static Typeface typeface(Context c) { load(c); return cached; }
 
     /**
+     * 字体能不能真的画出来（防白屏）。Android 7.1 的 Typeface.createFromFile 会带系统 fallback，
+     * 单靠它可能把坏字体画成 fallback 字形；所以这里先扫 4 KB 文件头里的 fvar/CFF2
+     * （FreeType 2.6 不支持可变字体 / CFF2），再让这个字体实际画一遍“中Aa0”，
+     * 用 FontMetrics 的合理范围 + 非空白像素确认不是空白 / 崩溃 / 荒谬行高。
+     * 坏字体在 createFromFile / drawText 时可能抛异常，整段都包在 Throwable 里；位图一定在 finally 回收。
+     */
+    static boolean validateRender(File f) {
+        if (f == null || !f.isFile() || !f.canRead() || f.length() < 16384) return false;
+        if (hasUnsupportedFontTables(f)) return false;
+        Bitmap bmp = null;
+        try {
+            Typeface tf = Typeface.createFromFile(f);
+            if (tf == null) return false;
+            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            p.setTypeface(tf);
+            p.setTextSize(24f);
+            // 先验证行高，再分配位图：坏字体（NaN / 超大 metrics）在这里就挡掉。
+            Paint.FontMetrics fm = p.getFontMetrics();
+            float h = fm.descent - fm.ascent;
+            if (Float.isNaN(h) || Float.isInfinite(h) || !(h > 4f && h < 120f)) return false;
+            float baseline = 24f - (fm.ascent + fm.descent) * 0.5f;
+            if (Float.isNaN(baseline) || Float.isInfinite(baseline) || baseline < 4f || baseline > 44f) baseline = 32f;
+            bmp = Bitmap.createBitmap(96, 48, Bitmap.Config.ARGB_8888);
+            Canvas cv = new Canvas(bmp);
+            cv.drawColor(Color.WHITE);
+            p.setColor(Color.BLACK);
+            cv.drawText("中Aa0", 4f, baseline, p);
+            // 一次 getPixels：4608 次 JNI getPixel 在 512 MB 的单核 Kobo 上太浪费。
+            int[] px = new int[96 * 48];
+            bmp.getPixels(px, 0, 96, 0, 0, 96, 48);
+            for (int i = 0; i < px.length; i++)
+                if ((px[i] & 0x00FFFFFF) != 0x00FFFFFF) return true;
+            return false;
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            if (bmp != null) {
+                try { bmp.recycle(); } catch (Throwable ignored) { }
+            }
+        }
+    }
+
+    /** 4 KB 文件头里是否有 fvar / CFF2 表标签（Android 7.1 的 FreeType 2.6 不支持）。 */
+    private static boolean hasUnsupportedFontTables(File f) {
+        FileInputStream in = null;
+        try {
+            in = new FileInputStream(f);
+            byte[] b = new byte[4096];
+            int n = 0, r;
+            while (n < b.length && (r = in.read(b, n, b.length - n)) > 0) n += r;
+            for (int i = 0; i + 3 < n; i++) {
+                if (b[i] == 'f' && b[i + 1] == 'v' && b[i + 2] == 'a' && b[i + 3] == 'r') return true;
+                if (b[i] == 'C' && b[i + 1] == 'F' && b[i + 2] == 'F' && b[i + 3] == '2') return true;
+            }
+        } catch (Throwable t) {
+            return true;   // 打不开 = 不可用
+        } finally {
+            if (in != null) {
+                try { in.close(); } catch (Throwable ignored) { }
+            }
+        }
+        return false;
+    }
+
+    /** 只接受已知字体目录下的普通文件名（不许 ..、隐藏文件、换行 / 引号 / $ / 反引号 / 反斜杠）。 */
+    static boolean isSafePath(String path) {
+        if (path == null || path.length() == 0 || path.length() > 1024) return false;
+        if (path.indexOf("..") >= 0) return false;
+        File f = new File(path);
+        String parent = f.getParent();
+        String base = f.getName();
+        if (parent == null || base.length() == 0 || base.charAt(0) == '.') return false;
+        for (int i = 0; i < base.length(); i++) {
+            char c = base.charAt(i);
+            if (c == '\n' || c == '\r' || c == '\'' || c == '"' || c == '$' || c == '`' || c == '\\' || c == '/') return false;
+        }
+        for (String d : FONT_DIRS) if (d.equals(parent)) return true;
+        // 共享 VeraHome 代码跑在非 Kobo 宿主时，KindleFonts 也是合法字体目录；Kobo 上不放开。
+        if (!HostLink.isKobo()) {
+            for (String d : KINDLE_FONT_DIRS) if (d.equals(parent)) return true;
+        }
+        return false;
+    }
+
+    /**
      * 换系统字体（设置里的“系统字体”和字体商店都走这里）：桌面 / 设置 / 阅读器一起换；开着“应用到所有应用”时
      * 告诉宿主（SYSTEM_FONT），和宿主现在用着的不一样就问要不要重启 Android。path = null：回到系统默认。
+     * 返回 false：路径不合法或字体画不出来，调用方应保持原状（绝不把会白屏的字体交给宿主）。
      */
-    static void setSystem(final android.app.Activity a, String path, String name) {
+    static boolean setSystem(final android.app.Activity a, String path, String name) {
+        if (path != null) {
+            if (!isSafePath(path)) { VeraToast.show(a, "字体文件名无效"); return false; }
+            if (!validateRender(new File(path))) { VeraToast.show(a, INVALID_FONT_MSG); return false; }
+        }
         android.content.SharedPreferences prefs = Store.prefs(a, "home");
         prefs.edit().putString("system_font_path", path).putString("system_font_name", name)
             .putString("reader_font_path", path).putString("reader_font_name", name).commit();
-        if (!prefs.getBoolean("system_font_all", true)) return;
+        // 阅读器自己的设置里也存一份，不然它还用上次选的那个。
+        Store.prefs(a, "reader").edit().putString("font", path).putString("fontName", name).commit();
+        if (!prefs.getBoolean("system_font_all", true)) return true;
         HostLink.settings("SYSTEM_FONT=" + (path == null ? "default" : path) + "\n");
         String live = HostLink.kv(HostLink.KFB + "settings").get("SYSTEM_FONT_LIVE");
-        if ((path == null ? "" : path).equals(live == null ? "" : live)) return;
+        if ((path == null ? "" : path).equals(live == null ? "" : live)) return true;
         new VeraDialog.Builder(a).title("重启 Android").message("需要重启 Android 才能让其他应用也用这个字体（约 15 秒）。桌面和阅读器已经换好了。")
             .negative("稍后", null).positive("现在重启", new Runnable() { @Override public void run() { HostLink.cmd("restart"); } }).show();
+        return true;
     }
 
     /** 只换阅读器的正文字体（阅读器自己的设置里存的那一份也改掉，不然它还用上次选的）。path = null：系统默认。 */
-    static void setReader(Context c, String path, String name) {
+    static boolean setReader(Context c, String path, String name) {
+        if (path != null && !validateRender(new File(path))) { VeraToast.show(c, INVALID_FONT_MSG); return false; }
         Store.prefs(c, "home").edit().putString("reader_font_path", path).putString("reader_font_name", name).commit();
         Store.prefs(c, "reader").edit().putString("font", path).putString("fontName", name).commit();
+        return true;
     }
 
     static Typeface bold(Context c) { load(c); return cachedBold; }
