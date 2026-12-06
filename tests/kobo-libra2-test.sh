@@ -39,6 +39,25 @@ fi
 if kobo_test_want core; then
 kobo_timing_begin
 
+# Optional host C compiler: a real Kobo has no compiler. Probe once, silently,
+# so the compile-backed fixtures can SKIP cleanly instead of leaking a shell
+# "not found" diagnostic on a compiler-less device. Prefer an explicit $CC.
+kobo_find_host_cc() (
+    _kfhc_cand=${CC:-}
+    if [ -n "$_kfhc_cand" ] && command -v "$_kfhc_cand" >/dev/null 2>&1; then
+        printf '%s\n' "$_kfhc_cand"
+        return 0
+    fi
+    for _kfhc_cand in cc gcc clang; do
+        if command -v "$_kfhc_cand" >/dev/null 2>&1; then
+            printf '%s\n' "$_kfhc_cand"
+            return 0
+        fi
+    done
+    return 1
+)
+HOST_CC=$(kobo_find_host_cc) || HOST_CC=
+
 # 1. Shell syntax check on all Kobo host & build scripts
 bad_sh=
 for f in $(find "$TOP/host/kobo" "$TOP/tools/kobo" -name '*.sh' | sort); do
@@ -139,7 +158,13 @@ else fail "user-facing Kindle strings in host/kobo/boot: $kh_host"; fi
 
 kh_assets=$(grep -rIn 'Kindle' "$TOP/android/packages/VeraHome/assets" \
     | grep -vE 'KindleLibrary|KindleFonts|isKindleRoot' || true)
-if python3 - "$TOP/android/packages/VeraHome/src" > "$T/kindle-java" <<'PY'
+if ! command -v python3 >/dev/null 2>&1; then
+    if [ -n "$kh_assets" ]; then
+        fail "user-facing Kindle strings in VeraHome assets: $kh_assets"
+    else
+        skip "VeraHome Java branding scan skipped (python3 unavailable)"
+    fi
+elif python3 - "$TOP/android/packages/VeraHome/src" > "$T/kindle-java" <<'PY'
 import re
 import sys
 from pathlib import Path
@@ -334,11 +359,15 @@ int main(void)
     return 0;
 }
 C
-    ${CC:-cc} -std=c99 -Werror=implicit-function-declaration "$T/weread-sync.c" -o "$T/weread-sync" &&
+    "$HOST_CC" -std=c99 -Werror=implicit-function-declaration "$T/weread-sync.c" -o "$T/weread-sync" &&
         "$T/weread-sync"
 }
-check_weread_sync && ok "WeRead log sync opt-out preserves SQLite WAL and database sync" ||
-    fail "unexpected WeRead fsync/fdatasync behavior"
+if [ -n "$HOST_CC" ]; then
+    check_weread_sync && ok "WeRead log sync opt-out preserves SQLite WAL and database sync" ||
+        fail "unexpected WeRead fsync/fdatasync behavior"
+else
+    skip "WeRead log sync opt-out skipped (host C compiler not available)"
+fi
 grep -q 'kobo-weread-opt.jar' "$TOP/host/kobo/boot/lib/container.sh" \
     && grep -q 'load_weread_opt_jar' "$TOP/tools/kobo/libkobo_madvise.c" \
     && grep -q 'other_app_skia_opt_thread' "$TOP/tools/kobo/libkobo_madvise.c" \
@@ -426,10 +455,14 @@ if grep -q 'wifi-scan\.c' "$TOP/tools/kobo/build-kobo-bin.sh" \
 else
     fail "vdwifiscan missing from build/deploy/runtime wiring"
 fi
-if ${CC:-cc} -std=c99 -Wall -Wextra -Werror "$TOP/tools/kobo/wifi-scan.c" -o "$T/vdwifiscan" 2>"$T/vdwifiscan.log"; then
-    ok "wifi-scan.c compiles cleanly with -std=c99 -Wall -Wextra -Werror"
+if [ -n "$HOST_CC" ]; then
+    if "$HOST_CC" -std=c99 -Wall -Wextra -Werror "$TOP/tools/kobo/wifi-scan.c" -o "$T/vdwifiscan" 2>"$T/vdwifiscan.log"; then
+        ok "wifi-scan.c compiles cleanly with -std=c99 -Wall -Wextra -Werror"
+    else
+        fail "wifi-scan.c strict host compile failed: $(cat "$T/vdwifiscan.log")"
+    fi
 else
-    fail "wifi-scan.c strict host compile failed: $(cat "$T/vdwifiscan.log")"
+    skip "wifi-scan.c strict host compile skipped (host C compiler not available)"
 fi
 
 # 10. WeRead speed-profile script is staged into boot/ for dev deploys too
@@ -3671,9 +3704,10 @@ check_b_ctl_permissions() (
     R=$T/b-ctl; rm -rf "$R"
     mkdir -p "$R/w" "$R/x/ctl" "$R/x/home" "$R/sys/data/system" || exit 1
     W=$R/w; X=$R/x; SYS=$R/sys
+    VH_UID=10004
     t() { :; }
     eval "$(sed -n '/^cmd_fifo_permissions() {$/,/^}$/p' "$CTB")" || exit 1
-    verahome_uid() { id -u; }
+    verahome_uid() { echo "$VH_UID"; }
     chown() { printf '%s %s\n' "$1" "$2" >> "$R/chown.log"; return 0; }
     chmod() { printf '%s %s\n' "$1" "$2" >> "$R/chmod.log"; command chmod "$@"; }
     stat() {
@@ -3684,12 +3718,12 @@ check_b_ctl_permissions() (
                         "$X/ctl/cmd") echo 0 ;;
                         "$X/ctl/foreign"|"$X/home/foreign") echo 1234 ;;
                         "$W/verahome.uid") echo 0 ;;
-                        *) id -u ;;
+                        *) echo "$VH_UID" ;;
                     esac
                     return 0 ;;
                 %g)
                     case "$3" in
-                        "$X/ctl/cmd") id -u ;;
+                        "$X/ctl/cmd") echo "$VH_UID" ;;
                         *) command stat -c %g "$3" 2>/dev/null || command stat -f %g "$3" ;;
                     esac
                     return 0 ;;
@@ -3721,8 +3755,8 @@ check_b_ctl_permissions() (
     [ ! -e "$X/home/fg" ] && [ ! -p "$X/home/fg" ] || exit 1
     [ "$(bB_mode "$X/ctl")" = "drwx------" ] || exit 1
     [ "$(bB_mode "$X/home")" = "drwx------" ] || exit 1
-    grep -qF -- "$(id -u):$(id -u) $X/ctl" "$R/chown.log" || exit 1
-    grep -qF -- "0:$(id -u) $X/ctl/cmd" "$R/chown.log" || exit 1
+    grep -qF -- "$VH_UID:$VH_UID $X/ctl" "$R/chown.log" || exit 1
+    grep -qF -- "0:$VH_UID $X/ctl/cmd" "$R/chown.log" || exit 1
     # cached uid on listen: no 1777 reopen, and an already-secured FIFO is not bounced through 0600.
     rm -f "$R/chmod.log"
     verahome_uid() { :; }
@@ -5288,12 +5322,29 @@ check_c_launch_fbink() (
     printf '#!/bin/sh\nprintf "%%s\\n" "$*" > "%s/fbink-args"\n' "$R" > "$VD/bin/fbink" || exit 1
     chmod 755 "$VD/bin/fbink" || exit 1
     printf 'ttf\n' > "$VD/fonts/test.ttf" || exit 1
-    W=$W VD=$VD sh "$LAUNCH" home >/dev/null 2>&1
+    # launch.sh also probes the real device font trees, which exist on a Kobo
+    # and would defeat the no-TTF fallback assertion. Run an isolated copy whose
+    # font search can only see (non-existent) paths under this fixture.
+    R_sed=$(printf '%s' "$R" | sed -e 's/\\/\\\\/g' -e 's/[&#]/\\&/g') || exit 1
+    sed \
+        -e "s#/mnt/onboard/fonts#$R_sed/no-onboard-fonts#g" \
+        -e "s#/usr/local/Kobo/fonts#$R_sed/no-kobo-fonts#g" \
+        -e "s#/usr/local/Trolltech/QtEmbedded-4.6.2-arm/lib/fonts#$R_sed/no-qt-fonts#g" \
+        "$LAUNCH" > "$R/launch.sh" || exit 1
+    grep -qF -- "$R/no-onboard-fonts" "$R/launch.sh" &&
+        grep -qF -- "$R/no-kobo-fonts" "$R/launch.sh" &&
+        grep -qF -- "$R/no-qt-fonts" "$R/launch.sh" || exit 1
+    if grep -qF -- '/mnt/onboard/fonts' "$R/launch.sh" ||
+        grep -qF -- '/usr/local/Kobo/fonts' "$R/launch.sh" ||
+        grep -qF -- '/usr/local/Trolltech/QtEmbedded-4.6.2-arm/lib/fonts' "$R/launch.sh"; then
+        exit 1
+    fi
+    W=$W VD=$VD sh "$R/launch.sh" home >/dev/null 2>&1
     [ $? -eq 1 ] || exit 1
     grep -qF -- "regular=$VD/fonts/test.ttf,px=38" "$R/fbink-args" || exit 1
     grep -q '上次升级中断恢复失败' "$R/fbink-args" || exit 1
     rm -rf "$VD/fonts"
-    W=$W VD=$VD sh "$LAUNCH" home >/dev/null 2>&1
+    W=$W VD=$VD sh "$R/launch.sh" home >/dev/null 2>&1
     [ $? -eq 1 ] || exit 1
     grep -qF -- '-m -M' "$R/fbink-args" && grep -qF 'Reinstall via USB' "$R/fbink-args" || exit 1
     exit 0
@@ -6056,13 +6107,17 @@ int main(void)
 }
 C
     } > "$T/pk-actions.c" || exit 1
-    ${CC:-cc} -std=c99 -Wall -Wextra -Werror "$T/pk-actions.c" -o "$T/pk-actions" &&
+    "$HOST_CC" -std=c99 -Wall -Wextra -Werror "$T/pk-actions.c" -o "$T/pk-actions" &&
         "$T/pk-actions"
 )
-if check_step1_pk_actions; then
-    ok "Step 1 unit: pk_long_safe_on_press() accepts clear only"
+if [ -n "$HOST_CC" ]; then
+    if check_step1_pk_actions; then
+        ok "Step 1 unit: pk_long_safe_on_press() accepts clear only"
+    else
+        fail "Step 1 unit: pk_long_safe_on_press() rejected clear or accepted invert/another action"
+    fi
 else
-    fail "Step 1 unit: pk_long_safe_on_press() rejected clear or accepted invert/another action"
+    skip "Step 1 unit: pk_long_safe_on_press() skipped (host C compiler not available)"
 fi
 
 jit_nice=$(awk '/^static void tune_weread_threads\(void\)/,/^}/' "$MADV1" | awk '
