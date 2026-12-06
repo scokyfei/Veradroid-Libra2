@@ -3067,20 +3067,115 @@ grep -qF 'mver=$(norm_ver "$mver")' "$LU" &&
     fail "R1 localupdate.sh still truncates the manifest pre-release tag"
 
 # build-release must refuse 1.3.0-dev unless ALLOW_DEV=1, then keep the exact VER.
-if ALLOW_DEV=0 sh "$BR" "$T/rel-out" >"$T/br.log" 2>&1; then
+# Use an isolated fixture: the live VERSION is now the 1.3.0 release.
+R1_DEV=$T/r1-dev-repo
+rm -rf "$R1_DEV"; mkdir -p "$R1_DEV/tools/kobo" "$R1_DEV/host/kobo" || fail "R1 build-release fixture setup failed"
+cp "$BR" "$R1_DEV/tools/kobo/build-release.sh" || fail "R1 build-release copy failed"
+printf '1.3.0-dev-kobo-libra2\n' > "$R1_DEV/host/kobo/VERSION"
+if ALLOW_DEV=0 sh "$R1_DEV/tools/kobo/build-release.sh" "$T/rel-out" >"$T/br.log" 2>&1; then
     fail "R1 build-release.sh packaged the dev pre-release without ALLOW_DEV=1"
 elif grep -qF "refusing to package pre-release version '1.3.0-dev'" "$T/br.log"; then
     ok "R1 build-release.sh refuses pre-release 1.3.0-dev unless ALLOW_DEV=1"
 else
     fail "R1 build-release.sh pre-release refusal message missing: $(head -2 "$T/br.log" | tr '\n' ' ')"
 fi
-if ALLOW_DEV=1 sh "$BR" "$T/rel-out" >"$T/br2.log" 2>&1; then
+if ALLOW_DEV=1 sh "$R1_DEV/tools/kobo/build-release.sh" "$T/rel-out" >"$T/br2.log" 2>&1; then
     fail "R1 build-release.sh unexpectedly succeeded without LEGACY_DIR/KMOD_DIR"
 elif grep -q 'set LEGACY_DIR' "$T/br2.log"; then
     ok "R1 build-release.sh ALLOW_DEV=1 keeps VER=1.3.0-dev and proceeds to payload checks"
 else
     fail "R1 build-release.sh ALLOW_DEV=1 did not reach the LEGACY_DIR check: $(head -2 "$T/br2.log" | tr '\n' ' ')"
 fi
+
+# R1 privacy: audit_stage must reject host paths embedded in shipped binaries,
+# including length-prefixed dex/class strings and deflated .jar entries, while
+# allowing the known-safe Kobo/Android /home substrings.
+A_AUD=$T/r1-bin-audit
+rm -rf "$A_AUD"
+mkdir -p "$A_AUD/stage/.adds/Veradroid-Libra2/bin" \
+         "$A_AUD/stage/.adds/Veradroid-Libra2/boot" "$A_AUD/work" ||
+    fail "R1 binary-audit fixture setup failed"
+a_audit_run() {
+    a_ar_rc=0
+    ( eval "$(awk '/^audit_scan_binary\(\)/,/^}/' "$BR")"
+      eval "$(awk '/^audit_stage\(\)/,/^}/' "$BR")"
+      PKG_NAME=Veradroid-Libra2 WORK="$A_AUD/work" ALLOW_UNSIGNED=1 \
+          audit_stage "$A_AUD/stage" "BINAUDIT" ) >"$1" 2>&1 || a_ar_rc=$?
+    return "$a_ar_rc"
+}
+a_jar_with() {
+    python3 - "$2" "$1" <<'PY'
+import sys
+import zipfile
+
+with zipfile.ZipFile(sys.argv[2], "w", zipfile.ZIP_DEFLATED) as z:
+    z.write(sys.argv[1], "payload.txt")
+PY
+}
+printf '\177ELF\001\001\001\000\000\000\000\000\000\000\000\000\000\000\000/Users/alice/secret\n' \
+    > "$A_AUD/stage/.adds/Veradroid-Libra2/bin/leaky-tool"
+chmod 755 "$A_AUD/stage/.adds/Veradroid-Libra2/bin/leaky-tool"
+a_aud_rc=0
+a_audit_run "$A_AUD/audit.log" || a_aud_rc=$?
+if [ "$a_aud_rc" = 11 ] &&
+    grep -qF 'AUDIT FAILED (BINAUDIT): personal path detected in binary' "$A_AUD/audit.log" &&
+    grep -qF 'leaky-tool' "$A_AUD/audit.log"; then
+    ok "R1 audit_stage rejects /Users/alice/secret embedded in a bin/ binary (exit 11)"
+elif [ "$a_aud_rc" = 0 ]; then
+    fail "R1 audit_stage accepted a bin/ binary containing /Users/alice/secret"
+else
+    fail "R1 binary-path audit wrong (rc=$a_aud_rc): $(head -3 "$A_AUD/audit.log" | tr '\n' ' ')"
+fi
+
+if command -v python3 >/dev/null 2>&1; then
+    # Deflated jars are invisible to the raw byte scan; audit_stage must expand them.
+    rm -f "$A_AUD/stage/.adds/Veradroid-Libra2/bin/leaky-tool"
+    printf '/Users/alice/secret-in-jar\n' > "$A_AUD/jar-entry.txt"
+    a_jar_with "$A_AUD/stage/.adds/Veradroid-Libra2/bin/leaky.jar" "$A_AUD/jar-entry.txt"
+    a_aud_jar_rc=0
+    a_audit_run "$A_AUD/audit-jar.log" || a_aud_jar_rc=$?
+    if [ "$a_aud_jar_rc" = 11 ] &&
+        grep -qF 'AUDIT FAILED (BINAUDIT): personal path detected in binary' "$A_AUD/audit-jar.log" &&
+        grep -qF 'leaky.jar' "$A_AUD/audit-jar.log"; then
+        ok "R1 audit_stage expands .jar entries and rejects /Users/alice/secret (exit 11)"
+    elif [ "$a_aud_jar_rc" = 0 ]; then
+        fail "R1 audit_stage accepted a deflated .jar entry containing /Users/alice/secret"
+    else
+        fail "R1 jar binary-path audit wrong (rc=$a_aud_jar_rc): $(head -3 "$A_AUD/audit-jar.log" | tr '\n' ' ')"
+    fi
+
+    # A length-prefixed dex/class string has no separator before /Users or /home.
+    rm -f "$A_AUD/stage/.adds/Veradroid-Libra2/bin/leaky.jar"
+    printf 'F/Users/alice/x\nF/home/alice/x\n' > "$A_AUD/jar-entry.txt"
+    a_jar_with "$A_AUD/stage/.adds/Veradroid-Libra2/bin/leaky-dex.jar" "$A_AUD/jar-entry.txt"
+    a_aud_dex_rc=0
+    a_audit_run "$A_AUD/audit-dex.log" || a_aud_dex_rc=$?
+    if [ "$a_aud_dex_rc" = 11 ] &&
+        grep -qF 'personal path detected in binary' "$A_AUD/audit-dex.log" &&
+        grep -qF 'leaky-dex.jar' "$A_AUD/audit-dex.log"; then
+        ok "R1 audit_stage rejects length-prefixed F/Users and F/home paths in .jar entries (exit 11)"
+    elif [ "$a_aud_dex_rc" = 0 ]; then
+        fail "R1 audit_stage missed length-prefixed F/Users or F/home paths in a .jar"
+    else
+        fail "R1 length-prefixed jar audit wrong (rc=$a_aud_dex_rc): $(head -3 "$A_AUD/audit-dex.log" | tr '\n' ' ')"
+    fi
+
+    # Known-safe /home substrings must not fail the audit.
+    rm -f "$A_AUD/stage/.adds/Veradroid-Libra2/bin/leaky-dex.jar"
+    printf 'Lcom/veradroid/home/AdbWifi\n/dev/kfb/home/fg\n$X/home/foo\n' > "$A_AUD/jar-entry.txt"
+    a_jar_with "$A_AUD/stage/.adds/Veradroid-Libra2/bin/safe-home.jar" "$A_AUD/jar-entry.txt"
+    a_aud_safe_rc=0
+    a_audit_run "$A_AUD/audit-safe.log" || a_aud_safe_rc=$?
+    if [ "$a_aud_safe_rc" = 0 ] &&
+        grep -qF 'PASS  BINAUDIT privacy & hygiene audit clean!' "$A_AUD/audit-safe.log"; then
+        ok "R1 audit_stage allows known-safe /dev/kfb/home, veradroid/home and \$X/home strings"
+    else
+        fail "R1 audit_stage falsely rejected known-safe /home strings (rc=$a_aud_safe_rc): $(head -3 "$A_AUD/audit-safe.log" | tr '\n' ' ')"
+    fi
+else
+    ok "R1 deflated .jar audit skipped (python3 unavailable)"
+fi
+
 # R3 nit: VER must match the updater's parser (no '-' inside a pre-release / '+build').
 A_BR=$T/r3-build-release
 rm -rf "$A_BR"; mkdir -p "$A_BR/tools/kobo" "$A_BR/host/kobo" || fail "R3 build-release fixture setup failed"
@@ -5432,9 +5527,15 @@ grep -qF '$1 == "??" || $1 == "!!"' "$BR" || d_r13=0
 [ "$d_r13" = 1 ] && ok "R13/M19: legacy bin allowlist is only umtprd/e2fsck/mke2fs/resize2fs; untracked/ignored Kobo files abort release builds" \
     || fail "R13/M19: build-release still falls back to arbitrary PW6 binaries or ignores untracked/ignored files"
 
-# -- M23 / R13: quoted cc_arm, clean outputs, REQUIRE_SO guard
+# -- M23 / R13: quoted cc_arm, hardened strip_elf, clean outputs, REQUIRE_SO guard
 d_m23=1
-grep -qF 'cc_arm() { "$ZIG" cc -target arm-linux-musleabihf -mcpu=cortex_a9 -mfpu=neon -static -O2 -Wall "$@"; }' "$D_BUILDBIN" || d_m23=0
+grep -qF 'cc_arm() { "$ZIG" cc -target arm-linux-musleabihf -mcpu=cortex_a9 -mfpu=neon -static -O2 -Wall -ffile-prefix-map="$TOP"=. -ffile-prefix-map="$FBINK_DIR"=third_party/fbink -fdebug-compilation-dir=. "$@"; }' "$D_BUILDBIN" || d_m23=0
+grep -qF 'strip_elf() {' "$D_BUILDBIN" || d_m23=0
+grep -qF '_se_mode=$1' "$D_BUILDBIN" || d_m23=0
+grep -qF '_se_f=$2' "$D_BUILDBIN" || d_m23=0
+grep -qF 'rm -f "$_se_f.strip" "$_se_f"' "$D_BUILDBIN" || d_m23=0
+grep -qF 'strip_elf --strip-all "$OUT/veradroid-epd"' "$D_BUILDBIN" || d_m23=0
+grep -qF 'strip_elf --strip-all "$OUT/libkobo_madvise.so"' "$D_BUILDBIN" || d_m23=0
 grep -qF '__ARM_NEON' "$D_BUILDBIN" || d_m23=0
 grep -qF '#error NEON missing' "$D_BUILDBIN" || d_m23=0
 if grep -qF '$CC' "$D_BUILDBIN"; then d_m23=0; fi
@@ -5442,8 +5543,8 @@ grep -qF 'CLEAN_OUT' "$D_BUILDBIN" || d_m23=0
 grep -qF 'rm -f "$OUT/veradroid-epd"' "$D_BUILDBIN" || d_m23=0
 grep -qF 'REQUIRE_SO' "$D_BUILDBIN" || d_m23=0
 grep -qF 'refusing CLEAN_OUT=1 outside' "$D_BUILDBIN" || d_m23=0
-[ "$d_m23" = 1 ] && ok "M23/R13: build-kobo-bin uses quoted cc_arm(), removes stale outputs/CLEAN_OUT and fails on REQUIRE_SO without BIONIC_LIBC" \
-    || fail "M23/R13: build-kobo-bin still word-splits \$CC or keeps stale outputs"
+[ "$d_m23" = 1 ] && ok "M23/R13: build-kobo-bin uses quoted cc_arm() with source/comp-dir maps and fail-closed strip_elf(), removes stale outputs/CLEAN_OUT and fails on REQUIRE_SO without BIONIC_LIBC" \
+    || fail "M23/R13: build-kobo-bin still word-splits \$CC, keeps stale outputs, or lacks the hardened strip_elf()"
 
 # -- R14: only the optional NickelMenu copy is error-tolerant and paths are quoted
 d_r14=1
@@ -5782,6 +5883,18 @@ if [ -n "${A_ZIG:-}" ] && [ -x "${A_ZIG:-/nonexistent}" ] && [ -x "${A:-/nonexis
         B=$BD/bin; mkdir -p "$B" || exit 1
         req=$(awk '/^REQ_BINS="$/,/^"$/' "$R/tools/kobo/build-release.sh" | sed '1d;$d') || exit 1
         for x in $req; do printf 'stub\n' > "$B/$x" || exit 1; done
+        # audit_stage expands every .apk/.jar and fails closed on a non-zip payload,
+        # so the fake archives must be valid (deflated) zip containers.
+        python3 - "$B" <<'PY' || exit 1
+import os
+import sys
+import zipfile
+
+for name in ("VeraHome.apk", "VeraIME.apk",
+             "kobo-weread-opt.jar", "ethernet-service-wifi.jar"):
+    with zipfile.ZipFile(os.path.join(sys.argv[1], name), "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("stub.txt", "stub\n")
+PY
         cp "$A/vdsign-host" "$B/vdsign" || exit 1
         chmod 755 "$B"/* 2>/dev/null
         L=$BD/legacy; mkdir -p "$L/user0" "$L/fonts" "$L/bin" "$BD/empty" || exit 1
@@ -5824,17 +5937,18 @@ else
     ok "M1 E2E skipped (Zig/vdsign/zip/unzip/sha256sum not available)"
 fi
 
-# 9. Development version bump: only the -kobo-* platform suffix is stripped and the
-#    -dev pre-release tag is preserved everywhere (never truncated to a fake 1.3.0).
+# 9. Release version bump: only the -kobo-* platform suffix is stripped and the
+#    -dev pre-release tag is still preserved by the normalizers.
 A_VER=$(cat "$TOP/host/kobo/VERSION")
-if [ "$A_VER" = "1.3.0-dev-kobo-libra2" ] &&
-    [ "$(printf '%s' "$A_VER" | sed 's/-kobo-.*$//')" = "1.3.0-dev" ] &&
-    [ "$(norm_ver "$A_VER")" = "1.3.0-dev" ] &&
-    grep -Fq 'android:versionCode="121"' "$TOP/android/packages/VeraHome/AndroidManifest.xml" &&
-    grep -Fq 'android:versionName="1.3.0-dev"' "$TOP/android/packages/VeraHome/AndroidManifest.xml"; then
-    ok "development version bumped to 1.3.0-dev (pre-release tag preserved; manifest versionCode 121)"
+if [ "$A_VER" = "1.3.0-kobo-libra2" ] &&
+    [ "$(printf '%s' "$A_VER" | sed 's/-kobo-.*$//')" = "1.3.0" ] &&
+    [ "$(norm_ver "$A_VER")" = "1.3.0" ] &&
+    [ "$(norm_ver 1.3.0-dev-kobo-libra2)" = "1.3.0-dev" ] &&
+    grep -Fq 'android:versionCode="130"' "$TOP/android/packages/VeraHome/AndroidManifest.xml" &&
+    grep -Fq 'android:versionName="1.3.0"' "$TOP/android/packages/VeraHome/AndroidManifest.xml"; then
+    ok "release version bumped to 1.3.0 (manifest versionCode 130; -dev pre-release still normalized)"
 else
-    fail "development version bump missing or pre-release tag truncated (host/kobo/VERSION or VeraHome AndroidManifest.xml)"
+    fail "release version bump missing or pre-release tag truncated (host/kobo/VERSION or VeraHome AndroidManifest.xml)"
 fi
 
 # Step 1 performance optimizations: press-immediate physical page keys + zero-fork

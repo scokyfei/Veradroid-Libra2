@@ -360,6 +360,38 @@ EOF
     sign_sums "$root"
 }
 
+# Scan one file (or expanded-archive stream) for personal host paths. Returns 0 when
+# clean, or 1 after printing AUDIT FAILED for an unsafe hit or a scan error. The
+# caller sets bin_pat/bin_safe/bin_err and owns temp cleanup + exit 11.
+audit_scan_binary() {
+    _as_label=$1
+    _as_display=$2
+    _as_target=$3
+    _as_grc=0
+    _as_hits=$(LC_ALL=C grep -a -o -E "$bin_pat" "$_as_target" 2>"$bin_err") || _as_grc=$?
+    if [ "$_as_grc" = 1 ]; then
+        return 0
+    elif [ "$_as_grc" != 0 ]; then
+        echo "AUDIT FAILED ($_as_label): binary scan error on $_as_display (rc=$_as_grc)" >&2
+        cat "$bin_err" >&2
+        return 1
+    fi
+    # Drop known-safe Kobo/Android /home strings (e.g. /dev/kfb/home, app IDs).
+    # Length-prefixed dex/class paths such as F/Users/... remain unsafe.
+    _as_frc=0
+    _as_unsafe=$(printf '%s\n' "$_as_hits" | LC_ALL=C grep -Ev "$bin_safe" 2>"$bin_err") || _as_frc=$?
+    if [ "$_as_frc" = 0 ]; then
+        echo "AUDIT FAILED ($_as_label): personal path detected in binary $_as_display:" >&2
+        printf '%s\n' "$_as_unsafe" | head -n 3 >&2
+        return 1
+    elif [ "$_as_frc" != 1 ]; then
+        echo "AUDIT FAILED ($_as_label): binary scan error on $_as_display (rc=$_as_frc)" >&2
+        cat "$bin_err" >&2
+        return 1
+    fi
+    return 0
+}
+
 audit_stage() {
     root=$1
     label=$2
@@ -409,6 +441,53 @@ audit_stage() {
         echo "AUDIT FAILED ($label): personal string detected:" >&2
         echo "$personal_hits" >&2
         exit 11
+    fi
+
+    # grep -I above skips binaries, whose DWARF/debug sections can still embed the
+    # builder's absolute workdir. grep -a scans every byte (including .debug_str and
+    # .debug_line_str) and needs no binutils, so the scan cannot silently skip.
+    # The optional 0..16-char ASCII prefix catches length-prefixed dex/class paths
+    # (e.g. F/Users/...); bin_safe drops known-safe Kobo/Android /home substrings.
+    bin_pat='[A-Za-z0-9_./$-]{0,16}(/Users/[^/[:space:]]+|/home/[^/[:space:]]+)'
+    [ -n "${AUDIT_EXTRA_PATTERNS:-}" ] && bin_pat="${bin_pat}|(${AUDIT_EXTRA_PATTERNS})"
+    bin_safe='(/dev/kfb/home/|veradroid/home/|\$X/home/)[^/[:space:]]*$'
+    set --
+    [ -d "$vd/bin" ] && set -- "$@" "$vd/bin"
+    [ -d "$vd/kmod" ] && set -- "$@" "$vd/kmod"
+    if [ "$#" -gt 0 ]; then
+        bin_list="$WORK/bin-audit.list"
+        bin_err="$WORK/bin-audit.err"
+        bin_raw="$WORK/bin-audit.raw"
+        if ! find "$@" -type f > "$bin_list" 2>"$bin_err"; then
+            echo "AUDIT FAILED ($label): binary scan error: cannot enumerate $*" >&2
+            cat "$bin_err" >&2
+            rm -f "$bin_list" "$bin_raw" "$bin_err"
+            exit 11
+        fi
+        while IFS= read -r bf; do
+            if ! audit_scan_binary "$label" "$bf" "$bf"; then
+                rm -f "$bin_list" "$bin_raw" "$bin_err"
+                exit 11
+            fi
+            case "$bf" in
+                *.apk|*.jar)
+                    # Compressed entries are invisible to the raw grep above; expand
+                    # the archive and fail closed if unzip cannot read it.
+                    if ! unzip -p "$bf" </dev/null > "$bin_raw" 2>"$bin_err"; then
+                        echo "AUDIT FAILED ($label): binary scan error on $bf (unzip failed)" >&2
+                        cat "$bin_err" >&2
+                        rm -f "$bin_list" "$bin_raw" "$bin_err"
+                        exit 11
+                    fi
+                    if ! audit_scan_binary "$label" "$bf" "$bin_raw"; then
+                        rm -f "$bin_list" "$bin_raw" "$bin_err"
+                        exit 11
+                    fi
+                    rm -f "$bin_raw"
+                    ;;
+            esac
+        done < "$bin_list"
+        rm -f "$bin_list" "$bin_raw" "$bin_err"
     fi
 
     if [ -d "$vd/seed" ]; then

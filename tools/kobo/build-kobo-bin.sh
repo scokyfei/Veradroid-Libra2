@@ -48,7 +48,23 @@ export ZIG_GLOBAL_CACHE_DIR="$CACHE"
 export ZIG_LOCAL_CACHE_DIR="$CACHE"
 
 TARGET="-target arm-linux-musleabihf -mcpu=cortex_a9 -mfpu=neon -static -O2"
-cc_arm() { "$ZIG" cc -target arm-linux-musleabihf -mcpu=cortex_a9 -mfpu=neon -static -O2 -Wall "$@"; }
+# Never embed absolute host build paths in DWARF; the release audit rejects /Users|/home.
+# -fdebug-compilation-dir=. keeps DW_AT_comp_dir relative even when called outside $TOP.
+cc_arm() { "$ZIG" cc -target arm-linux-musleabihf -mcpu=cortex_a9 -mfpu=neon -static -O2 -Wall -ffile-prefix-map="$TOP"=. -ffile-prefix-map="$FBINK_DIR"=third_party/fbink -fdebug-compilation-dir=. "$@"; }
+# Strip an ELF in place via a sibling temp file; -Wl,-s is avoided because cc_arm
+# must stay usable for the -E NEON probe (it would warn on unused linker args).
+# On any objcopy/mv failure remove both the original and temp so no unstripped
+# binary or stray .strip file can survive in $OUT.
+strip_elf() {
+    _se_mode=$1
+    _se_f=$2
+    rm -f "$_se_f.strip"
+    if "$ZIG" objcopy "$_se_mode" "$_se_f" "$_se_f.strip" && mv -f "$_se_f.strip" "$_se_f"; then
+        return 0
+    fi
+    rm -f "$_se_f.strip" "$_se_f"
+    return 1
+}
 
 # veradroid-epd's fast blit/convert paths are `#ifdef __ARM_NEON`; never let a toolchain
 # change silently produce a NEON-less binary for the Libra 2.
@@ -75,10 +91,13 @@ cc_arm -pthread \
     "$FBINK_DIR/qimagescale/qimagescale.c" \
     "$FBINK_DIR/i2c-tools/lib/smbus.c" \
     -lm -o "$OUT/veradroid-epd"
+strip_elf --strip-all "$OUT/veradroid-epd"
 
 echo "[2/5] veradroid-input & vdbtkeys"
 rm -f "$OUT/veradroid-input"; cc_arm "$TOP/input/legacy/vinput.c" -lm -o "$OUT/veradroid-input"
+strip_elf --strip-all "$OUT/veradroid-input"
 rm -f "$OUT/vdbtkeys"; cc_arm "$TOP/bluetooth/vdbtkeys.c" -o "$OUT/vdbtkeys"
+strip_elf --strip-all "$OUT/vdbtkeys"
 
 echo "[2b/5] vdsign (Ed25519 release signature verifier)"
 rm -f "$OUT/vdsign"
@@ -90,10 +109,14 @@ rm -f "$OUT/vdsign.o"
 echo "[3/5] pivot_init, vdlmk, vdloopdio, vdmkswap, vdsqueeze, vdnocap, vdwdhold, vdwifiscan"
 for p in pivot_init vdlmk vdloopdio vdmkswap vdsqueeze; do
     rm -f "$OUT/$p"; cc_arm "$TOP/tools/src/$p.c" -o "$OUT/$p"
+    strip_elf --strip-all "$OUT/$p"
 done
 rm -f "$OUT/vdnocap"; cc_arm "$TOP/tools/vdnocap/vdnocap.c" -o "$OUT/vdnocap"
+strip_elf --strip-all "$OUT/vdnocap"
 rm -f "$OUT/vdwdhold"; cc_arm "$TOP/tools/kobo/vdwdhold.c" -o "$OUT/vdwdhold"
+strip_elf --strip-all "$OUT/vdwdhold"
 rm -f "$OUT/vdwifiscan"; cc_arm "$TOP/tools/kobo/wifi-scan.c" -o "$OUT/vdwifiscan"
+strip_elf --strip-all "$OUT/vdwifiscan"
 
 if [ -n "${BIONIC_LIBC:-}" ] && [ -f "$BIONIC_LIBC" ]; then
     echo "[3b/5] libkobo_madvise.so (Bionic LD_PRELOAD shim)"
@@ -102,14 +125,17 @@ if [ -n "${BIONIC_LIBC:-}" ] && [ -f "$BIONIC_LIBC" ]; then
     [ -f "$BIONIC_LIBDL" ] && EXTRA_DL=$BIONIC_LIBDL
     rm -f "$OUT/libkobo_madvise.so"
     "$ZIG" cc -target arm-linux-gnueabi -mcpu=cortex_a9 -mfloat-abi=softfp -mfpu=neon -O2 \
+        -ffile-prefix-map="$TOP"=. -ffile-prefix-map="$FBINK_DIR"=third_party/fbink -fdebug-compilation-dir=. \
         -shared -fPIC -nostdlib -fno-stack-protector -fno-unwind-tables \
         -fno-asynchronous-unwind-tables -Wl,-soname,libkobo_madvise.so \
         "$TOP/tools/kobo/libkobo_madvise.c" "$BIONIC_LIBC" $EXTRA_DL \
         -o "$OUT/libkobo_madvise.so"
+    strip_elf --strip-all "$OUT/libkobo_madvise.so"
     if [ -n "${AOSP_HDR:-}" ] && [ -f "$AOSP_HDR/hardware/audio.h" ]; then
         echo "[3c/5] audio.primary.kindle.so (Android 7.1 BlueALSA A2DP HAL)"
         rm -f "$OUT/audio.primary.kindle.so"
         "$ZIG" cc -target arm-linux-gnueabi -mcpu=cortex_a9 -mfloat-abi=softfp -mfpu=neon -O2 \
+            -ffile-prefix-map="$TOP"=. -ffile-prefix-map="$FBINK_DIR"=third_party/fbink -fdebug-compilation-dir=. \
             -fPIC -fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables \
             -I"$AOSP_HDR" -Wno-gnu-designator \
             -c "$TOP/tools/kobo/audio_kobo.c" -o "$OUT/.audio_kobo.o"
@@ -117,6 +143,7 @@ if [ -n "${BIONIC_LIBC:-}" ] && [ -f "$BIONIC_LIBC" ]; then
             -shared -nostdlib -Wl,-soname,audio.primary.kindle.so -Wl,--no-undefined \
             "$OUT/.audio_kobo.o" "$BIONIC_LIBC" \
             -o "$OUT/audio.primary.kindle.so"
+        strip_elf --strip-all "$OUT/audio.primary.kindle.so"
         rm -f "$OUT/.audio_kobo.o"
     fi
     BIONIC_LIBLOG=${BIONIC_LIBLOG:-$(dirname "$BIONIC_LIBC")/liblog.so}
@@ -130,6 +157,7 @@ if [ -n "${BIONIC_LIBC:-}" ] && [ -f "$BIONIC_LIBC" ]; then
         rm -f "$OUT/hwcomposer.kindle.so"
         "$ZIG" cc -target arm-linux-gnueabi -mcpu=cortex_a9 -mfloat-abi=softfp -mfpu=neon -O2 \
             -D__VD_BIONIC_ZIG__ -fPIC -fno-builtin -fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables \
+            -ffile-prefix-map="$TOP"=. -ffile-prefix-map="$FBINK_DIR"=third_party/fbink -fdebug-compilation-dir=. \
             -I"$AOSP_HDR" -I"$HWC_HDR" \
             -c "$TOP/android/hwcomposer/hwc_kindle.c" -o "$OUT/.hwc_kindle.o"
         "$ZIG" cc -target arm-linux-gnueabi -mcpu=cortex_a9 -mfloat-abi=softfp -mfpu=neon \
