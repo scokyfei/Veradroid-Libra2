@@ -1459,8 +1459,8 @@ int fdatasync(int fd)
 }
 
 /* Per-process ART property overrides (matching Koboweread jit-config.c).
-   Main (com.tencent.weread.eink) keeps the verified 96m/10m-20m/0.62 profile with
-   8M JIT; the :seg worker gets a tighter 56m/4m-8m/0.78 profile and 2M JIT so a
+   Main (com.tencent.weread.eink) keeps the reading-verified 96m/10m-12m/0.70 profile
+   with 8M JIT; the :seg worker gets a tighter 56m/4m-8m/0.78 profile and 2M JIT so a
    chapter-segmentation spike cannot push its RSS over the 512 MB device's limit.
    Other app processes keep standard Android CMS defaults and 64m memory class. */
 int __system_property_get(const char *name, char *value)
@@ -1471,8 +1471,8 @@ int __system_property_get(const char *name, char *value)
             int seg = is_weread_seg_proc();
             if (str_eq(name, "dalvik.vm.gctype")) setting = "CMS";
             else if (str_eq(name, "dalvik.vm.heapminfree")) setting = seg ? "4m" : "10m";
-            else if (str_eq(name, "dalvik.vm.heapmaxfree")) setting = seg ? "8m" : "20m";
-            else if (str_eq(name, "dalvik.vm.heaptargetutilization")) setting = seg ? "0.78" : "0.62";
+            else if (str_eq(name, "dalvik.vm.heapmaxfree")) setting = seg ? "8m" : "12m";
+            else if (str_eq(name, "dalvik.vm.heaptargetutilization")) setting = seg ? "0.78" : "0.70";
             else if (str_eq(name, "dalvik.vm.heapgrowthlimit")) setting = seg ? "56m" : "96m";
             else if (str_eq(name, "dalvik.vm.usejit")) setting = "true";
             else if (str_eq(name, "dalvik.vm.usejitprofiles")) setting = "true";
@@ -1514,15 +1514,15 @@ static void configure_weread_art_heap(const char *proc, int (*say)(int, const ch
         (heap[0x5c / 4] == 1u || heap[0x5c / 4] == 2u) &&
         heap[0x2d8 / 4] >= (512u << 10) && heap[0x2d8 / 4] <= (32u << 20)) {
         /* Keep Concurrent Mark-Sweep (CMS) active on Kobo Libra 2 single-core Cortex-A9!
-           Main (~18-32 MB live) gets a 10m-20m / 0.62 free window (hard 96 MB growth cap) so
-           neither initial chapter layout nor continuous reading hits 0%-free sticky GC storms.
+           Main (~18-32 MB live) gets a 10m-12m / 0.70 free window (hard 96 MB growth cap) so
+           initial chapter layout and continuous reading keep a smaller retained heap.
            :seg (~4 MB live, IK dictionary spikes) gets 4m-8m / 0.78, a hard 56 MB growth cap
            and a 2M JIT code cache (was 8M): enough headroom for one chapter, no room for the
            heap to balloon into LMK before SegDictRelease/MemoryTrim can return it. */
         int is_main = proc && str_eq(proc, "main");
         uint32_t minfree = (is_main ? 10u : 4u) << 20;
-        uint32_t maxfree = (is_main ? 20u : 8u) << 20;
-        float util = is_main ? 0.62f : 0.78f;
+        uint32_t maxfree = (is_main ? 12u : 8u) << 20;
+        float util = is_main ? 0.70f : 0.78f;
         heap[0x2d8 / 4] = minfree;
         heap[0x2dc / 4] = maxfree;
         if (set_util) set_util(heap, util);
@@ -1572,7 +1572,7 @@ static void *weread_opt_thread(void *unused)
     int (*say)(int, const char *, const char *, ...) =
         log ? (int (*)(int, const char *, const char *, ...))dlsym(log, "__android_log_print") : NULL;
 
-    /* 0. Apply the main-process WeRead ART heap (10m-20m, 0.62, 96m cap) keeping concurrent CMS GC */
+    /* 0. Apply the main-process WeRead ART heap (10m-12m, 0.70, 96m cap) keeping concurrent CMS GC */
     configure_weread_art_heap("main", say);
 
     /* 1. Install NEON Skia blitters (byte-for-byte self-verified) + 16 MB Skia glyph cache */

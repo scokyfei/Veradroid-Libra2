@@ -1194,7 +1194,7 @@ P0_SET=$TOP/host/kobo/boot/lib/settings.sh
 P0_WD=$TOP/host/kobo/boot/lib/watchdog.sh
 P0_JAVA=$TOP/tools/kobo/weread-opt/KoboWeReadOpt.java
 
-if grep -qx 'VM_SWAPPINESS=30' "$P0_CONF" \
+if grep -qx 'VM_SWAPPINESS=100' "$P0_CONF" \
     && grep -qx 'VM_MIN_FREE_KB=16384' "$P0_CONF" \
     && grep -qx 'VM_VFS_CACHE_PRESSURE=120' "$P0_CONF" \
     && grep -qx 'CACHE_DEDUP_S=30' "$P0_CONF" \
@@ -1210,7 +1210,7 @@ if grep -qx 'VM_SWAPPINESS=30' "$P0_CONF" \
     && grep -q 'CACHE_DEDUP_QUIET_S' "$P0_SET" \
     && grep -q 'VM_VFS_CACHE_PRESSURE' "$P0_SET" \
     && grep -qF 'echo 0 > /proc/sys/vm/page-cluster' "$P0_MEM"; then
-    ok "P0-1 profile: swappiness=30, min_free=16MB, vfs pressure=120, pressure-aware dedup knobs allowlisted, page-cluster=0"
+    ok "P0-1 profile: swappiness=100, min_free=16MB, vfs pressure=120, pressure-aware dedup knobs allowlisted, page-cluster=0"
 else
     fail "P0-1 profile: libra2.conf VM/dedup values, settings allowlist or page-cluster=0 regressed"
 fi
@@ -1354,13 +1354,35 @@ if grep -q 'public static volatile boolean neonBlitReady;' "$P0_JAVA" \
     && grep -qF 'TOUCH_QUIET_MS = 15000' "$P0_JAVA" \
     && grep -qF 'MAIN_RSS_HIGH_KB = 195 * 1024' "$P0_JAVA" \
     && grep -qF 'MAIN_RSS_AVAIL_MAX_KB = 175 * 1024' "$P0_JAVA" \
-    && grep -qF 'MAIN_RSS_AVAIL_MAX_KB && readSelfRssKb() > MAIN_RSS_HIGH_KB' "$P0_JAVA" \
+    && grep -qF 'MAIN_RSS_AVAIL_MAX_KB && rss > MAIN_RSS_HIGH_KB' "$P0_JAVA" \
     && grep -qF 'HEAP_EMERGENCY_KB = 60 * 1024' "$P0_JAVA" \
     && grep -qF 'APP_BELOW_KB = 75 * 1024' "$P0_JAVA"; then
     ok "P0-2 Java: persistent kobo-neon.status marker + 15s quiet window + bounded RSS trigger"
 else
     fail "P0-2 Java: NEON marker, MemoryTrim constants or periodic trigger regressed"
 fi
+# P0-3: speed/stability profile values and the P1 MemoryTrim guards that use them.
+P03_CONF=$TOP/host/kobo/models/libra2.conf
+P03_JAVA=$TOP/tools/kobo/weread-opt/KoboWeReadOpt.java
+if grep -qx 'VM_SWAPPINESS=100' "$P03_CONF" \
+    && grep -qx 'READAHEAD_KB=64' "$P03_CONF" \
+    && grep -qx 'BOOST_MS=2000' "$P03_CONF" \
+    && grep -qx 'WEREAD_HEAP_MAXFREE=12m' "$P03_CONF" \
+    && grep -q 'ACTIVE_TRIM_AVAIL_KB' "$P03_JAVA" \
+    && grep -q 'ACTIVE_TRIM_RSS_KB' "$P03_JAVA" \
+    && grep -q 'REVIEW_RETURN_RSS_KB' "$P03_JAVA" \
+    && grep -q 'landingOverReader' "$P03_JAVA" \
+    && grep -q 'tryClearGlideMemory' "$P03_JAVA" \
+    && grep -q 'pruneWeReadLogs' "$P03_JAVA" \
+    && grep -q 'Os.ftruncate' "$P03_JAVA" \
+    && grep -q 'O_NOFOLLOW' "$P03_JAVA" \
+    && ! grep -q 'pruneImageCache' "$P03_JAVA" \
+    && sed -n '/private static void pruneWeReadLogs(Application app)/,/^        }$/p' "$P03_JAVA" | grep -q 'Os.lstat'; then
+    ok "P0-3 profile: swappiness=100, readahead=64, boost=2000ms, maxfree=12m; MemoryTrim active/review/log-prune guards present"
+else
+    fail "P0-3 profile or MemoryTrim active-reading/review-return/log-prune guards regressed"
+fi
+
 if grep -qF 'applyPoolNice(6, 12, 14)' "$T/p0-openboost.java" \
     && grep -qF 'applyPoolNice(12, 16, 16)' "$T/p0-openboost.java" \
     && grep -qF 'startsWith("glide-")' "$T/p0-openboost.java" \
@@ -1384,8 +1406,8 @@ p11_ok=1
 grep -q '^static int is_weread_seg_proc(void)' "$P11_MADV" || p11_ok=0
 for needle in \
     '"dalvik.vm.heapminfree")) setting = seg ? "4m" : "10m";' \
-    '"dalvik.vm.heapmaxfree")) setting = seg ? "8m" : "20m";' \
-    '"dalvik.vm.heaptargetutilization")) setting = seg ? "0.78" : "0.62";' \
+    '"dalvik.vm.heapmaxfree")) setting = seg ? "8m" : "12m";' \
+    '"dalvik.vm.heaptargetutilization")) setting = seg ? "0.78" : "0.70";' \
     '"dalvik.vm.heapgrowthlimit")) setting = seg ? "56m" : "96m";' \
     '"dalvik.vm.jitinitialsize")) setting = seg ? "128K" : "256K";' \
     '"dalvik.vm.jitmaxsize")) setting = seg ? "2M" : "8M";' \
@@ -1395,8 +1417,8 @@ for needle in \
     'heap[0xf0 / 4] == (128u << 20)' \
     'heap[0xf0 / 4] == (56u << 20)' \
     'uint32_t minfree = (is_main ? 10u : 4u) << 20;' \
-    'uint32_t maxfree = (is_main ? 20u : 8u) << 20;' \
-    'float util = is_main ? 0.62f : 0.78f;' \
+    'uint32_t maxfree = (is_main ? 12u : 8u) << 20;' \
+    'float util = is_main ? 0.70f : 0.78f;' \
     'heap[0x2d8 / 4] = minfree;' \
     'heap[0x2dc / 4] = maxfree;' \
     'if (!is_main && heap[0xf0 / 4] > (56u << 20)) heap[0xf0 / 4] = 56u << 20;' \
@@ -1405,7 +1427,7 @@ for needle in \
     grep -Fq "$needle" "$P11_MADV" || p11_ok=0
 done
 if [ "$p11_ok" -eq 1 ]; then
-    ok "P1-1 native: :seg 56m cap / 4m-8m / 0.78 / 2M JIT, main 96m/10m-20m/0.62 untouched, Binder/GC guard kept"
+    ok "P1-1 native: :seg 56m cap / 4m-8m / 0.78 / 2M JIT, main 96m/10m-12m/0.70, Binder/GC guard kept"
 else
     fail "P1-1 native: :seg ART property/heap override or thread guard regressed"
 fi
@@ -1449,7 +1471,7 @@ fi
 if grep -Fq 'SEG_HEAP_BELOW_KB = 90 * 1024' "$P11_JAVA" \
     && grep -Fq 'SEG_RSS_HIGH_KB = 85 * 1024' "$P11_JAVA" \
     && grep -Fq 'avail < SEG_HEAP_BELOW_KB' "$P11_JAVA" \
-    && grep -Fq 'readSelfRssKb() > SEG_RSS_HIGH_KB && !recentlyTouched(10000)' "$P11_JAVA" \
+    && grep -Fq 'rss > SEG_RSS_HIGH_KB && !recentlyTouched(10000)' "$P11_JAVA" \
     && grep -Fq 'emergency || !SegDictRelease.isBusy()' "$P11_JAVA"; then
     ok "P1-1 Java: :seg MemoryTrim 90 MiB heap / 85 MiB RSS thresholds + dict-busy guard"
 else

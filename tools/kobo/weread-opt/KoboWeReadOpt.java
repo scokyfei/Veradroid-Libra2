@@ -225,7 +225,11 @@ public final class KoboWeReadOpt {
                     decor.getViewTreeObserver().removeOnPreDrawListener(this);
                     if (!full && resumed == activity) {
                         // Run after this traversal has handed off the first frame.
-                        decor.postDelayed(() -> { if (resumed == activity) start(); }, 500);
+                        decor.postDelayed(new Runnable() {
+                            @Override public void run() {
+                                if (resumed == activity) start();
+                            }
+                        }, 500);
                     }
                     return true;
                 }
@@ -245,16 +249,18 @@ public final class KoboWeReadOpt {
             if (started) return;
             started = true;
             deadline = SystemClock.uptimeMillis() + (full ? WINDOW_MS : BG_WINDOW_MS);
-            Thread worker = new Thread(() -> {
-                try {
-                    if (!full) Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
-                    loadFont();
-                } catch (Exception | LinkageError e) {
-                    Log.w(TAG, "FONT_STARTUP skipped " + e);
-                } finally {
-                    finished = true;
-                    done.countDown();
-                    app.unregisterActivityLifecycleCallbacks(this);
+            Thread worker = new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        if (!full) Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+                        loadFont();
+                    } catch (Exception | LinkageError e) {
+                        Log.w(TAG, "FONT_STARTUP skipped " + e);
+                    } finally {
+                        finished = true;
+                        done.countDown();
+                        app.unregisterActivityLifecycleCallbacks(StartupFontLoad.this);
+                    }
                 }
             }, "kobo-startup-font");
             worker.setDaemon(true);
@@ -484,18 +490,20 @@ public final class KoboWeReadOpt {
                     scanning = true;
                     lastScan = now;
                 }
-                Thread worker = new Thread(() -> {
-                    try {
-                        Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
-                        SystemClock.sleep(SCAN_DELAY_MS);
-                        File font = scanActiveFont(app);
-                        if (font != null) {
-                            Log.i(TAG, "FONT_TRACKER active=" + font.getName() + " bytes=" + font.length());
+                Thread worker = new Thread(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+                            SystemClock.sleep(SCAN_DELAY_MS);
+                            File font = scanActiveFont(app);
+                            if (font != null) {
+                                Log.i(TAG, "FONT_TRACKER active=" + font.getName() + " bytes=" + font.length());
+                            }
+                        } catch (Throwable t) {
+                            Log.w(TAG, "FONT_TRACKER scan " + t);
+                        } finally {
+                            synchronized (ActiveFontTracker.this) { scanning = false; }
                         }
-                    } catch (Throwable t) {
-                        Log.w(TAG, "FONT_TRACKER scan " + t);
-                    } finally {
-                        synchronized (ActiveFontTracker.this) { scanning = false; }
                     }
                 }, "kobo-active-font");
                 worker.setDaemon(true);
@@ -2126,15 +2134,32 @@ public final class KoboWeReadOpt {
         private static final long BOOK_CLOSE_DELAY_MS = 5000;
         private static final long BOOK_CLOSE_QUIET_MS = 3000;
         private static final long TOUCH_QUIET_MS = 15000;
+        /* Reading under real pressure: a page turn finishes in ~700-900 ms, so a
+           1200 ms quiet window is enough to avoid fighting the render while still
+           reclaiming between page turns. HEAP_EVERY_MS still caps this at 1/120 s. */
+        private static final int ACTIVE_TRIM_AVAIL_KB = 110 * 1024;
+        private static final int ACTIVE_TRIM_RSS_KB = 180 * 1024;
+        private static final long ACTIVE_TOUCH_QUIET_MS = 1200;
+        /* Returning from a book review/highlight: trim only after the reader has
+           finished its exit draw, and at most once per 45 s. */
+        private static final int REVIEW_RETURN_RSS_KB = 165 * 1024;
+        private static final int REVIEW_RETURN_AVAIL_KB = 140 * 1024;
+        private static final long REVIEW_TRIM_DELAY_MS = 1500;
+        private static final long REVIEW_TRIM_EVERY_MS = 45000;
+        private static final long REVIEW_QUIET_MS = 1200;
         private static final int TRIM_MEMORY_RUNNING_CRITICAL = 15;
 
         private final Application app;
         private final boolean mainProc;
         private final Handler main;
         private int openReaders;
+        /* Main-thread only: true when the landing/review/highlight activity is on
+           top of an already-open reader (not when a book was opened from the shelf). */
+        private boolean landingOverReader;
         private volatile int readerGeneration;
         private Runnable bookClose;
-        private long lastHeap, lastApp;
+        private Runnable reviewTrim;
+        private long lastHeap, lastApp, lastReviewTrim;
         private int failures;
 
         private MemoryTrim(Application app, boolean mainProc) {
@@ -2156,23 +2181,33 @@ public final class KoboWeReadOpt {
             return "com.tencent.weread.ReaderFragmentActivity".equals(a.getClass().getName());
         }
 
+        private static boolean isLanding(Activity a) {
+            return "com.tencent.weread.WeReadFragmentActivity".equals(a.getClass().getName());
+        }
+
         private void cancelBookClose() {
             readerGeneration++;
             if (bookClose != null) {
                 main.removeCallbacks(bookClose);
                 bookClose = null;
             }
+            if (reviewTrim != null) {
+                main.removeCallbacks(reviewTrim);
+                reviewTrim = null;
+            }
         }
 
         @Override public void onActivityCreated(Activity a, Bundle b) {
             if (!isReader(a)) return;
             openReaders++;
+            landingOverReader = false;
             cancelBookClose();
         }
 
         @Override public void onActivityDestroyed(Activity a) {
             if (!isReader(a)) return;
             if (openReaders > 0) openReaders--;
+            if (openReaders == 0) landingOverReader = false;
             cancelBookClose();
             if (openReaders > 0 || readSelfRssKb() <= BOOK_CLOSE_RSS_KB) return;
             final int generation = readerGeneration;
@@ -2182,7 +2217,7 @@ public final class KoboWeReadOpt {
                     Thread t = new Thread(new Runnable() {
                         @Override public void run() {
                             try {
-                                trimHeap(readMemAvailableKb(), generation);
+                                trimHeap(readMemAvailableKb(), generation, false);
                             } catch (Throwable err) {
                                 Log.w(TAG, "MEM_TRIM book_close err=" + err);
                             }
@@ -2197,19 +2232,63 @@ public final class KoboWeReadOpt {
         }
 
         @Override public void onActivityStarted(Activity a) {}
-        @Override public void onActivityResumed(Activity a) {}
+        @Override public void onActivityResumed(Activity a) {
+            if (!mainProc || !isLanding(a)) return;
+            /* Back in the review/highlight list before the delayed trim fires:
+               a stale review trim would only fight the list's own image loading. */
+            if (reviewTrim != null) {
+                main.removeCallbacks(reviewTrim);
+                reviewTrim = null;
+            }
+            /* Only a landing opened on top of an already-open reader can be a
+               review/highlight return; a book opened from the shelf resumes the
+               landing while openReaders is still 0. */
+            landingOverReader = openReaders > 0;
+        }
         @Override public void onActivityPaused(Activity a) {}
-        @Override public void onActivityStopped(Activity a) {}
+        @Override public void onActivityStopped(Activity a) {
+            if (!mainProc || !isLanding(a) || !landingOverReader || openReaders <= 0) return;
+            landingOverReader = false;
+            long now = SystemClock.uptimeMillis();
+            if (now - lastReviewTrim < REVIEW_TRIM_EVERY_MS) return;
+            int rss = readSelfRssKb();
+            int avail = readMemAvailableKb();
+            if (rss <= REVIEW_RETURN_RSS_KB && !(avail > 0 && avail < REVIEW_RETURN_AVAIL_KB)) return;
+            if (reviewTrim != null) return;
+            reviewTrim = new Runnable() {
+                @Override public void run() {
+                    reviewTrim = null;
+                    if (openReaders <= 0 || recentlyTouched(REVIEW_QUIET_MS)) return;
+                    lastReviewTrim = SystemClock.uptimeMillis();
+                    tryClearGlideMemory(app);
+                    Thread t = new Thread(new Runnable() {
+                        @Override public void run() {
+                            try {
+                                trimHeapReview(readMemAvailableKb());
+                            } catch (Throwable err) {
+                                Log.w(TAG, "MEM_TRIM review_return err=" + err);
+                            }
+                        }
+                    }, "kobo-review-trim");
+                    t.setDaemon(true);
+                    t.setPriority(Thread.MIN_PRIORITY);
+                    t.start();
+                }
+            };
+            main.postDelayed(reviewTrim, REVIEW_TRIM_DELAY_MS);
+        }
         @Override public void onActivitySaveInstanceState(Activity a, Bundle b) {}
 
-        private synchronized void trimHeap(int avail, Integer bookGeneration) throws Exception {
+        private synchronized void trimHeap(int avail, Integer bookGeneration, boolean activePressure)
+                throws Exception {
             long now = SystemClock.uptimeMillis();
             if (now - lastHeap < HEAP_EVERY_MS) return;
             boolean afterBook = bookGeneration != null;
             boolean emergency = avail > 0 && avail < HEAP_EMERGENCY_KB;
             if (afterBook) {
                 if (bookGeneration != readerGeneration || recentlyTouched(BOOK_CLOSE_QUIET_MS)) return;
-            } else if (!emergency && recentlyTouched(TOUCH_QUIET_MS)) {
+            } else if (!emergency && recentlyTouched(activePressure
+                    ? ACTIVE_TOUCH_QUIET_MS : TOUCH_QUIET_MS)) {
                 return;
             }
             lastHeap = now;
@@ -2226,6 +2305,80 @@ public final class KoboWeReadOpt {
             }
             Log.i(TAG, "MEM_TRIM " + (afterBook ? "book_close" : "heap") + " proc=" + (mainProc ? "main" : "seg")
                     + " avail_kb=" + avail + " rss_kb=" + before + "->" + readSelfRssKb());
+        }
+
+        /* Review/highlight return path: same CMS trim body as trimHeap(), but on
+           its own 45 s cadence and without the page-turn quiet gate (the delayed
+           main-thread runnable already checked REVIEW_QUIET_MS). */
+        private synchronized void trimHeapReview(int avail) throws Exception {
+            long now = SystemClock.uptimeMillis();
+            if (now - lastHeap < 20000L) return;
+            int before = readSelfRssKb();
+            Class<?> vm = Class.forName("dalvik.system.VMRuntime");
+            Object rt = vm.getMethod("getRuntime").invoke(null);
+            try {
+                Process.setThreadPriority(0);
+                vm.getMethod("concurrentGC").invoke(rt);
+                vm.getMethod("trimHeap").invoke(rt);
+            } finally {
+                try { Process.setThreadPriority(12); } catch (Throwable ignored) {}
+            }
+            lastHeap = SystemClock.uptimeMillis();
+            Log.i(TAG, "MEM_TRIM review_return proc=main avail_kb=" + avail
+                    + " rss_kb=" + before + "->" + readSelfRssKb());
+        }
+
+        /* Glide keeps decoded review/highlight bitmaps in a process-wide memory
+           cache; clearMemory() must run on the main thread, and any missing
+           Glide version is a no-op. */
+        private static void tryClearGlideMemory(Application app) {
+            try {
+                Class<?> glide = Class.forName("com.bumptech.glide.Glide", false, app.getClassLoader());
+                Field f = glide.getDeclaredField("glide");
+                f.setAccessible(true);
+                Object manager = f.get(null);
+                if (manager == null) return;
+                glide.getMethod("clearMemory").invoke(manager);
+            } catch (Throwable ignored) {}
+        }
+
+        private static void pruneWeReadLogs(Application app) {
+            File dir = new File(app.getFilesDir(), "log");
+            try {
+                if (!OsConstants.S_ISDIR(Os.lstat(dir.getPath()).st_mode)) return;
+            } catch (Throwable ignored) {
+                return;
+            }
+            File[] children = dir.listFiles();
+            if (children == null) return;
+            final long maxLog = 8L * 1024 * 1024;
+            int deleted = 0, truncated = 0;
+            for (File child : children) {
+                try {
+                    if (!OsConstants.S_ISREG(Os.lstat(child.getPath()).st_mode)) continue;
+                    String name = child.getName();
+                    if (name.endsWith("_upload_oss")) {
+                        if (child.delete()) deleted++;
+                        continue;
+                    }
+                    if (!("wr.log".equals(name) || "wr.log.perf".equals(name)
+                            || "wr.log.moai".equals(name) || "wr.log.timeline".equals(name))) continue;
+                    if (child.length() <= maxLog) continue;
+                    try {
+                        FileDescriptor fd = Os.open(child.getPath(),
+                                OsConstants.O_WRONLY | OsConstants.O_NOFOLLOW, 0);
+                        try {
+                            Os.ftruncate(fd, 0L);
+                            truncated++;
+                        } finally {
+                            try { Os.close(fd); } catch (Throwable ignored) {}
+                        }
+                    } catch (Throwable ignored) {}
+                } catch (Throwable ignored) {}
+            }
+            if (truncated > 0 || deleted > 0) {
+                Log.i(TAG, "LOG_PRUNE truncated=" + truncated + " deleted=" + deleted);
+            }
         }
 
         private static void pruneBusReport(Application app) {
@@ -2261,21 +2414,25 @@ public final class KoboWeReadOpt {
                     if (mainProc && now >= nextPrune && !recentlyTouched(TOUCH_QUIET_MS)) {
                         nextPrune = now + APP_EVERY_MS;
                         pruneBusReport(app);
+                        pruneWeReadLogs(app);
                     }
                     Thread.sleep(PERIOD_MS);
                     int avail = readMemAvailableKb();
+                    int rss = readSelfRssKb();
                     now = SystemClock.uptimeMillis();
                     boolean emergency = avail > 0 && avail < HEAP_EMERGENCY_KB;
+                    boolean activePressure = mainProc && avail > 0
+                            && avail < ACTIVE_TRIM_AVAIL_KB && rss > ACTIVE_TRIM_RSS_KB;
                     boolean over;
                     if (mainProc) {
                         over = (avail > 0 && avail < HEAP_BELOW_KB) || (avail > 0
-                                && avail < MAIN_RSS_AVAIL_MAX_KB && readSelfRssKb() > MAIN_RSS_HIGH_KB);
+                                && avail < MAIN_RSS_AVAIL_MAX_KB && rss > MAIN_RSS_HIGH_KB);
                     } else {
                         over = (avail > 0 && avail < SEG_HEAP_BELOW_KB) ||
-                               (readSelfRssKb() > SEG_RSS_HIGH_KB && !recentlyTouched(10000));
+                               (rss > SEG_RSS_HIGH_KB && !recentlyTouched(10000));
                     }
                     if (over && (mainProc || emergency || !SegDictRelease.isBusy())) {
-                        trimHeap(avail, null);
+                        trimHeap(avail, null, activePressure);
                     }
                     if (mainProc && avail > 0 && avail < APP_BELOW_KB && now - lastApp >= APP_EVERY_MS
                             && (emergency || !recentlyTouched(TOUCH_QUIET_MS))) {
