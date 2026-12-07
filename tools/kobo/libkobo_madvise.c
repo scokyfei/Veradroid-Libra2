@@ -10,6 +10,7 @@
  */
 #include <stdint.h>
 #include <stddef.h>
+#include <stdarg.h>
 #ifdef __ARM_NEON
 #include <arm_neon.h>
 #endif
@@ -60,6 +61,21 @@ extern int __system_property_read(const struct prop_info *, char *, char *);
 #define O_RDWR          2
 #define O_CLOEXEC       02000000
 
+/* ARM32 Linux open(2) ABI constants (arch/arm + asm-generic fcntl.h). The shim
+   has no <fcntl.h> so it can stay header-free and interpose raw syscalls. */
+#define ARM_NR_OPENAT   322L
+#define AT_FDCWD        (-100)
+#define ARM_O_ACCMODE   3
+#define ARM_O_WRONLY    1
+#define ARM_O_CREAT     0100
+#define ARM_O_TRUNC     01000
+#define ARM_O_APPEND    02000
+#define ARM_O_NONBLOCK  04000
+#define ARM_O_DIRECTORY 040000
+#define ARM_O_LARGEFILE 0400000
+#define ARM_O_CLOEXEC   02000000
+#define ARM_O_TMPFILE   020040000
+
 /* Bionic's PROT_READ/PROT_WRITE; used to open RELRO vtables for patching. */
 #define KOBO_PROT_READ  1
 #define KOBO_PROT_WRITE 2
@@ -86,6 +102,23 @@ struct kobo_madv_req {
 static void maybe_init_weread_opt(void);
 static int is_weread_proc(void);
 static int is_weread_seg_proc(void);
+
+/* Bypass our own open/openat interposers: returning through the PLT here would
+   recurse into this shim before the next_* pointers are resolved. */
+static int raw_openat(int dirfd, const char *path, int flags, unsigned int mode)
+{
+#ifdef __arm__
+    return (int)syscall(ARM_NR_OPENAT, dirfd, path, flags | ARM_O_LARGEFILE, mode);
+#else
+    (void)dirfd;
+    return open(path, flags, mode);
+#endif
+}
+
+static int raw_open(const char *path, int flags, unsigned int mode)
+{
+    return raw_openat(AT_FDCWD, path, flags, mode);
+}
 
 static int madv_nosys;
 static int madv_fd = -1;
@@ -116,7 +149,7 @@ static int kobo_madvise(unsigned long cmd, struct kobo_madv_req *req)
     for (int attempt = 0; attempt < 2; attempt++) {
         int fd = cache ? __atomic_load_n(&madv_fd, __ATOMIC_RELAXED) : -1;
         if (fd < 0) {
-            fd = open("/dev/kobo_madvise", O_RDWR | O_CLOEXEC);
+            fd = raw_open("/dev/kobo_madvise", O_RDWR | O_CLOEXEC, 0);
             if (fd < 0) { err = *__errno(); break; }
             if (cache) __atomic_store_n(&madv_fd, fd, __ATOMIC_RELAXED);
         }
@@ -446,9 +479,298 @@ static int str_starts(const char *s, const char *pfx)
     return 1;
 }
 
+/* ---- WeRead write-only log -> /dev/null redirect policy ----
+ * WeRead's autoflush writer appends to wr.log / BusReport / Bugly sys_log files
+ * forever. Redirecting only their O_WRONLY opens (never SQLite/LevelDB: those use
+ * O_RDWR or extra flags) removes eMMC write amplification on the single-core
+ * Cortex-A9 without touching durability. Both predicates are pure C so the host
+ * regression test can compile them without Bionic. */
+
+static int kobo_span_eq(const char *a, const char *b, int n)
+{
+    int i;
+    for (i = 0; i < n; i++) {
+        if (a[i] != b[i]) return 0;
+    }
+    return 1;
+}
+
+static int kobo_span_len(const char *s)
+{
+    int n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+/* The wildcard <leaf> must be a single path component and must never name a
+   SQLite sidecar/database. */
+static int kobo_log_leaf_ok(const char *leaf, int n)
+{
+    int i;
+    if (n <= 0) return 0;
+    for (i = 0; i < n; i++) {
+        if (leaf[i] == '/') return 0;
+        if (leaf[i] == '.' && i + 1 < n && leaf[i + 1] == '.') return 0;
+    }
+    if (n >= 4 && kobo_span_eq(leaf + n - 4, "-wal", 4)) return 0;
+    if (n >= 4 && kobo_span_eq(leaf + n - 4, "-shm", 4)) return 0;
+    if (n >= 8 && kobo_span_eq(leaf + n - 8, "-journal", 8)) return 0;
+    if (n >= 3 && kobo_span_eq(leaf + n - 3, ".db", 3)) return 0;
+    return 1;
+}
+
+static const char *kobo_after_prefix(const char *s, const char *pfx)
+{
+    while (*pfx) {
+        if (*s++ != *pfx++) return NULL;
+    }
+    return s;
+}
+
+/* Exact allow-list: /data/data/... or /data/user/0/... followed by one of
+   files/log/wr.log[.<leaf>], files/log/wr-<leaf>.log,
+   files/BusReport/wr-BusReport.log[.<leaf>], app_bugly/sys_log_<leaf>.txt. */
+static int is_weread_blocked_log_path(const char *path)
+{
+    static const char *const roots[] = {
+        "/data/data/com.tencent.weread.eink/",
+        "/data/user/0/com.tencent.weread.eink/",
+    };
+    int r;
+    if (!path) return 0;
+    for (r = 0; r < 2; r++) {
+        const char *rel = kobo_after_prefix(path, roots[r]);
+        const char *p;
+        int n;
+        if (!rel) continue;
+        p = kobo_after_prefix(rel, "files/log/wr.log");
+        if (p) {
+            if (*p == 0) return 1;
+            if (*p == '.') return kobo_log_leaf_ok(p + 1, kobo_span_len(p + 1));
+            continue;
+        }
+        p = kobo_after_prefix(rel, "files/log/wr-");
+        if (p) {
+            n = kobo_span_len(p);
+            if (n > 4 && kobo_span_eq(p + n - 4, ".log", 4) &&
+                kobo_log_leaf_ok(p, n - 4))
+                return 1;
+            continue;
+        }
+        p = kobo_after_prefix(rel, "files/BusReport/wr-BusReport.log");
+        if (p) {
+            if (*p == 0) return 1;
+            if (*p == '.') return kobo_log_leaf_ok(p + 1, kobo_span_len(p + 1));
+            continue;
+        }
+        p = kobo_after_prefix(rel, "app_bugly/sys_log_");
+        if (p) {
+            n = kobo_span_len(p);
+            if (n > 4 && kobo_span_eq(p + n - 4, ".txt", 4) &&
+                kobo_log_leaf_ok(p, n - 4))
+                return 1;
+            continue;
+        }
+    }
+    return 0;
+}
+
+/* Only a plain write-only open: O_RDONLY/O_RDWR, O_EXCL, O_NOFOLLOW,
+   O_DIRECTORY, O_TMPFILE, O_SYNC and any unknown flag must fall through. */
+static int is_weread_log_redirect_flags(int flags)
+{
+    const int allowed = ARM_O_ACCMODE | ARM_O_CREAT | ARM_O_TRUNC |
+        ARM_O_APPEND | ARM_O_CLOEXEC | ARM_O_LARGEFILE | ARM_O_NONBLOCK;
+    return (flags & ARM_O_ACCMODE) == ARM_O_WRONLY && (flags & ~allowed) == 0;
+}
+
+#ifdef __arm__
+int open(const char *path, int flags, ...);
+int open64(const char *path, int flags, ...);
+int openat(int dirfd, const char *path, int flags, ...);
+int openat64(int dirfd, const char *path, int flags, ...);
+int __open_2(const char *path, int flags);
+int __openat_2(int dirfd, const char *path, int flags);
+
+typedef int (*kobo_open_fn)(const char *, int, ...);
+typedef int (*kobo_openat_fn)(int, const char *, int, ...);
+typedef int (*kobo_open_2_fn)(const char *, int);
+typedef int (*kobo_openat_2_fn)(int, const char *, int);
+
+static kobo_open_fn next_open;
+static kobo_open_fn next_open64;
+static kobo_openat_fn next_openat;
+static kobo_openat_fn next_openat64;
+static kobo_open_2_fn next___open_2;
+static kobo_openat_2_fn next___openat_2;
+
+/* Resolve every next_* exactly once, before any app code runs. Calling dlsym
+   lazily inside open* would recurse through the dynamic linker (which opens
+   files) and can deadlock on Bionic's loader lock. */
+__attribute__((constructor)) static void kobo_resolve_open_symbols(void)
+{
+    void *fn;
+    fn = dlsym(RTLD_NEXT, "open");
+    if (fn && fn != (void *)open)
+        __atomic_store_n(&next_open, (kobo_open_fn)fn, __ATOMIC_RELEASE);
+    fn = dlsym(RTLD_NEXT, "open64");
+    if (fn && fn != (void *)open64)
+        __atomic_store_n(&next_open64, (kobo_open_fn)fn, __ATOMIC_RELEASE);
+    fn = dlsym(RTLD_NEXT, "openat");
+    if (fn && fn != (void *)openat)
+        __atomic_store_n(&next_openat, (kobo_openat_fn)fn, __ATOMIC_RELEASE);
+    fn = dlsym(RTLD_NEXT, "openat64");
+    if (fn && fn != (void *)openat64)
+        __atomic_store_n(&next_openat64, (kobo_openat_fn)fn, __ATOMIC_RELEASE);
+    fn = dlsym(RTLD_NEXT, "__open_2");
+    if (fn && fn != (void *)__open_2)
+        __atomic_store_n(&next___open_2, (kobo_open_2_fn)fn, __ATOMIC_RELEASE);
+    fn = dlsym(RTLD_NEXT, "__openat_2");
+    if (fn && fn != (void *)__openat_2)
+        __atomic_store_n(&next___openat_2, (kobo_openat_2_fn)fn, __ATOMIC_RELEASE);
+}
+
+/* O_TMPFILE embeds O_DIRECTORY, so test the full mask instead of the bit. */
+static int needs_mode(int flags)
+{
+    return (flags & ARM_O_CREAT) != 0 ||
+           (flags & ARM_O_TMPFILE) == ARM_O_TMPFILE;
+}
+
+static int kobo_redirect_log_open(const char *path, int flags)
+{
+    /* Cheap pure checks first: other processes never pay the is_weread_proc()
+       cmdline read for a path that is not one of WeRead's log files. */
+    return path && path[0] == '/' && is_weread_log_redirect_flags(flags) &&
+           is_weread_blocked_log_path(path) && is_weread_proc();
+}
+
+static int kobo_redirect_log_fd(int flags)
+{
+    return raw_open("/dev/null", ARM_O_WRONLY | (flags & ARM_O_CLOEXEC), 0);
+}
+
+int open(const char *path, int flags, ...)
+{
+    va_list ap;
+    unsigned int mode;
+    kobo_open_fn fn;
+    if (needs_mode(flags)) {
+        va_start(ap, flags);
+        mode = va_arg(ap, unsigned int);
+        va_end(ap);
+    } else {
+        mode = 0;
+    }
+    if (kobo_redirect_log_open(path, flags)) {
+        int r = kobo_redirect_log_fd(flags);
+        if (r >= 0) return r;
+    }
+    fn = __atomic_load_n(&next_open, __ATOMIC_ACQUIRE);
+    if (fn) return fn(path, flags, mode);
+    return raw_openat(AT_FDCWD, path, flags, mode);
+}
+
+int open64(const char *path, int flags, ...)
+{
+    va_list ap;
+    unsigned int mode;
+    kobo_open_fn fn;
+    if (needs_mode(flags)) {
+        va_start(ap, flags);
+        mode = va_arg(ap, unsigned int);
+        va_end(ap);
+    } else {
+        mode = 0;
+    }
+    if (kobo_redirect_log_open(path, flags)) {
+        int r = kobo_redirect_log_fd(flags);
+        if (r >= 0) return r;
+    }
+    fn = __atomic_load_n(&next_open64, __ATOMIC_ACQUIRE);
+    if (fn) return fn(path, flags, mode);
+    return raw_openat(AT_FDCWD, path, flags, mode);
+}
+
+int openat(int dirfd, const char *path, int flags, ...)
+{
+    va_list ap;
+    unsigned int mode;
+    kobo_openat_fn fn;
+    if (needs_mode(flags)) {
+        va_start(ap, flags);
+        mode = va_arg(ap, unsigned int);
+        va_end(ap);
+    } else {
+        mode = 0;
+    }
+    if (kobo_redirect_log_open(path, flags)) {
+        int r = kobo_redirect_log_fd(flags);
+        if (r >= 0) return r;
+    }
+    fn = __atomic_load_n(&next_openat, __ATOMIC_ACQUIRE);
+    if (fn) return fn(dirfd, path, flags, mode);
+    return raw_openat(dirfd, path, flags, mode);
+}
+
+int openat64(int dirfd, const char *path, int flags, ...)
+{
+    va_list ap;
+    unsigned int mode;
+    kobo_openat_fn fn;
+    if (needs_mode(flags)) {
+        va_start(ap, flags);
+        mode = va_arg(ap, unsigned int);
+        va_end(ap);
+    } else {
+        mode = 0;
+    }
+    if (kobo_redirect_log_open(path, flags)) {
+        int r = kobo_redirect_log_fd(flags);
+        if (r >= 0) return r;
+    }
+    fn = __atomic_load_n(&next_openat64, __ATOMIC_ACQUIRE);
+    if (fn) return fn(dirfd, path, flags, mode);
+    return raw_openat(dirfd, path, flags, mode);
+}
+
+/* Fixed-arity FORTIFY entry points: only calls that need a mode (O_CREAT or
+   O_TMPFILE) bypass redirection and forward, so Bionic's FORTIFY abort for a
+   missing mode is preserved exactly. Mode-less calls may be redirected. */
+int __open_2(const char *path, int flags)
+{
+    kobo_open_2_fn fn = __atomic_load_n(&next___open_2, __ATOMIC_ACQUIRE);
+    if (needs_mode(flags)) {
+        if (fn) return fn(path, flags);
+        __builtin_trap();
+    }
+    if (kobo_redirect_log_open(path, flags)) {
+        int r = kobo_redirect_log_fd(flags);
+        if (r >= 0) return r;
+    }
+    if (fn) return fn(path, flags);
+    return raw_openat(AT_FDCWD, path, flags, 0);
+}
+
+int __openat_2(int dirfd, const char *path, int flags)
+{
+    kobo_openat_2_fn fn = __atomic_load_n(&next___openat_2, __ATOMIC_ACQUIRE);
+    if (needs_mode(flags)) {
+        if (fn) return fn(dirfd, path, flags);
+        __builtin_trap();
+    }
+    if (kobo_redirect_log_open(path, flags)) {
+        int r = kobo_redirect_log_fd(flags);
+        if (r >= 0) return r;
+    }
+    if (fn) return fn(dirfd, path, flags);
+    return raw_openat(dirfd, path, flags, 0);
+}
+#endif /* __arm__ */
+
 static int read_small_file(const char *path, char *buf, int sz)
 {
-    int fd = open(path, 0);
+    int fd = raw_open(path, 0, 0);
     if (fd < 0) return -1;
     long n = read(fd, buf, (size_t)(sz - 1));
     close(fd);
@@ -490,7 +812,7 @@ static __attribute__((unused)) int read_mem_available_kb(void)
    `strings libkobo_madvise.so` then documents exactly which threads are demoted
    on the device without needing the matching source tree. */
 static const char kobo_thread_policy[] __attribute__((used)) =
-    "autoflush|Bugly-|BuglyThread|WRTimeReport|Profile Saver|glide-|WRNetworkPool|MPool|"
+    "autoflush|Bugly-|BuglyThread|BUGLY_|WRTimeReport|RMonitor|Beacon|TPNS|Profile Saver|glide-|WRNetworkPool|MPool|"
     "OkHttp|RxIoScheduler|RxComputation|WRLowPriorityPo|Jit thread pool|WRCommonPool|TypeSetting";
 
 static void tune_weread_threads(void)
@@ -514,13 +836,17 @@ static void tune_weread_threads(void)
         unsigned int tid = (unsigned int)parse_uint(ent->d_name);
         if (tid == 0) continue;
         if (str_starts(comm, "autoflush") || str_starts(comm, "Bugly-") ||
-            str_starts(comm, "BuglyThread") || str_starts(comm, "WRTimeReport")) {
+            str_starts(comm, "BuglyThread") || str_starts(comm, "BUGLY_") ||
+            str_starts(comm, "WRTimeReport") || str_starts(comm, "RMonitor") ||
+            str_starts(comm, "Beacon") || str_starts(comm, "TPNS")) {
             /* Write-attribution tracing: autoflush caused 100% of pre-frame I/O
                overlaps during page turns; Bugly-ThreadMon writes bugly_db_ rows and
                WRTimeReport syncs KV report logs. Live Android 7.1 caught
                Bugly-ThreadMon at nice 0 because the old "BuglyThread" prefix never
-               matched its hyphenated comm. Keep all Bugly threads at the lowest
-               priority so they never compete with UI/TypeSetting on the single core. */
+               matched its hyphenated comm. BUGLY_/RMonitor/Beacon/TPNS are the
+               crash/APM/analytics uploaders that wake on the same log batches.
+               Keep all of them at the lowest priority so they never compete with
+               UI/TypeSetting on the single core. */
             setpriority(PRIO_PROCESS, tid, 19);
         } else if (str_starts(comm, "Profile Saver")) {
             /* ART Profile Saver fsyncs primary.prof for up to 1.4s; demote below
@@ -692,7 +1018,7 @@ static const char *load_weread_opt_jar(JNIEnvPtr e, jobj app, const char *proc_n
     void (*call_svoid)(JNIEnvPtr, jobj, jobj, ...) = (void (*)(JNIEnvPtr, jobj, jobj, ...))((*e)[141]);
     jobj (*new_str)(JNIEnvPtr, const char *) = (jobj (*)(JNIEnvPtr, const char *))((*e)[167]);
 
-    int fd = open("/system/framework/kobo-weread-opt.jar", 0);
+    int fd = raw_open("/system/framework/kobo-weread-opt.jar", 0, 0);
     if (fd < 0) return "jar_missing";
     close(fd);
 
@@ -1438,6 +1764,9 @@ static int skip_weread_log_sync(int fd)
     long n = readlink(p, l, sizeof(l) - 1);
     if (n <= 0 || n == sizeof(l) - 1) return 0;
     l[n] = 0;
+    /* Redirected WeRead log FDs point at /dev/null; fsync/fdatasync there return
+       EINVAL, which autoflush surfaces as SyncFailedException. Treat as synced. */
+    if (str_eq(l, "/dev/null")) return 1;
     if (n >= 4 && str_starts(l + n - 4, "-wal")) return 0;
     const char *base = l;
     for (const char *c = l; *c; c++) if (*c == '/') base = c + 1;
@@ -1716,7 +2045,7 @@ static void maybe_init_weread_opt(void)
         if (pthread_create(&tid, NULL, weread_seg_opt_thread, NULL) == 0)
             pthread_detach(tid);
     } else if (cmd[0] != '/' && str_has(cmd, ".") && !str_starts(cmd, "com.tencent.weread.eink")) {
-        int fd = open("/data/local/tmp/kobo-skia-all", 0);
+        int fd = raw_open("/data/local/tmp/kobo-skia-all", 0, 0);
         if (fd >= 0) {
             close(fd);
             /* Keep NEON blitting for all apps, but avoid inflating Skia glyph cache to 8 MB

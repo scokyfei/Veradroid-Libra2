@@ -132,9 +132,12 @@ grep -q 'MSC_RAW_PORTRAIT_DOWN' "$TOP/input/legacy/vinput.c" \
     && grep -q 'KFB_HZ=20' "$TOP/host/kobo/models/libra2.conf" \
     && grep -q 'PROC_LIMIT=2' "$TOP/host/kobo/models/libra2.conf" \
     && ok "libra2.conf model & memory profile present" || fail "libra2.conf invalid"
-grep -q 'libkobo_madvise.so' "$TOP/host/kobo/boot/lib/afterboot.sh" \
-    && grep -q 'libkobo_madvise.so' "$TOP/host/kobo/boot/ashell.sh" \
-    && ok "adb_sh and ashell.sh export libkobo_madvise.so LD_PRELOAD" || fail "missing LD_PRELOAD in adb_sh/ashell.sh"
+grep -qF 'LD_PRELOAD=/system/lib/libkobo_madvise.so:/system/lib/libvdshim.so' "$TOP/host/kobo/boot/lib/afterboot.sh" \
+    && grep -qF 'LD_PRELOAD=/system/lib/libkobo_madvise.so:/system/lib/libvdshim.so' "$TOP/host/kobo/boot/ashell.sh" \
+    && grep -qF 'LD_PRELOAD=/system/lib/libkobo_madvise.so:/system/lib/libvdshim.so' "$TOP/host/kobo/boot/lib/bootwatch.sh" \
+    && ! grep -qF 'LD_PRELOAD=/system/lib/libvdshim.so:/system/lib/libkobo_madvise.so' "$TOP/host/kobo/boot/lib/afterboot.sh" \
+    && ok "adb_sh/ashell.sh/bootwatch.sh put libkobo_madvise.so before libvdshim.so in LD_PRELOAD" \
+    || fail "wrong LD_PRELOAD order in adb_sh/ashell.sh/bootwatch.sh"
 grep -q 'state/kobo-screen.raw' "$TOP/host/kobo/boot/lib/framework.sh" \
     && ok "framework.sh stores kobo-screen.raw on disk" || fail "framework.sh still uses tmpfs for screen backup"
 check_koreader() {
@@ -334,7 +337,7 @@ static long syscall(long nr, int fd)
 #define fsync test_fsync
 #define fdatasync test_fdatasync
 C
-    awk '/^static int (str_has|skip_weread_log_sync)\(/ || /^int (fsync|fdatasync)\(/ { copy = 1 }
+    awk '/^static int (str_eq|str_has|skip_weread_log_sync)\(/ || /^int (fsync|fdatasync)\(/ { copy = 1 }
          copy { print; if ($0 == "}") copy = 0 }' \
         "$TOP/tools/kobo/libkobo_madvise.c" >> "$T/weread-sync.c" || return 1
     cat >> "$T/weread-sync.c" <<'C'
@@ -345,7 +348,9 @@ int main(void)
         { 1, "/data/weread/logs/wr-book.log", 0 },
         { 1, "/data/weread/logs/wr-book.db-wal", -1 },
         { 1, "/data/weread/databases/WRBook", -1 },
+        { 1, "/dev/null", 0 },
         { 0, "/data/other/logs/wr-book.log", -1 },
+        { 0, "/dev/null", -1 },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         weread = cases[i].app;
@@ -367,6 +372,218 @@ if [ -n "$HOST_CC" ]; then
         fail "unexpected WeRead fsync/fdatasync behavior"
 else
     skip "WeRead log sync opt-out skipped (host C compiler not available)"
+fi
+
+# Compile the pure redirect policy: only exact WeRead log paths and plain
+# O_WRONLY opens may be redirected to /dev/null; SQLite/LevelDB never are.
+check_weread_log_redirect() {
+    {
+        printf '%s\n' '#include <stdio.h>' ''
+        sed -n '/^#define ARM_NR_OPENAT/,/^#define ARM_O_TMPFILE/p' \
+            "$TOP/tools/kobo/libkobo_madvise.c" || exit 1
+        echo
+        for fn in kobo_span_eq kobo_span_len kobo_log_leaf_ok kobo_after_prefix \
+                  is_weread_blocked_log_path is_weread_log_redirect_flags; do
+            awk -v fn="$fn" '$0 ~ "^static .*" fn "\\(" { copy = 1 }
+                 copy { print; if (copy && $0 == "}") exit }' \
+                "$TOP/tools/kobo/libkobo_madvise.c" || exit 1
+        done
+        cat <<'C'
+#define TEST_O_EXCL     0200
+#define TEST_O_NOFOLLOW 0100000
+
+int main(void)
+{
+    static const char *const blocked[] = {
+        "/data/data/com.tencent.weread.eink/files/log/wr.log",
+        "/data/data/com.tencent.weread.eink/files/log/wr.log.1",
+        "/data/data/com.tencent.weread.eink/files/log/wr-20260101.log",
+        "/data/user/0/com.tencent.weread.eink/files/log/wr.log",
+        "/data/user/0/com.tencent.weread.eink/files/log/wr-book.log",
+        "/data/data/com.tencent.weread.eink/files/BusReport/wr-BusReport.log",
+        "/data/data/com.tencent.weread.eink/files/BusReport/wr-BusReport.log.2",
+        "/data/data/com.tencent.weread.eink/app_bugly/sys_log_123.txt",
+        "/data/user/0/com.tencent.weread.eink/app_bugly/sys_log_x.txt",
+    };
+    static const char *const allowed[] = {
+        "/data/data/com.tencent.weread.eink/databases/WRBook/000001.log",
+        "/data/data/com.tencent.weread.eink/files/log/wr.log.db-wal",
+        "/data/data/com.tencent.weread.eink/files/log/wr.log.db-shm",
+        "/data/data/com.tencent.weread.eink/files/log/wr.log.db-journal",
+        "/data/data/com.tencent.weread.eink/files/log/wr.log.foo.db",
+        "/data/data/com.tencent.weread.eink/files/log/wr.log...",
+        "/data/data/com.tencent.weread.eink/files/log/wr.log.a/b",
+        "/data/data/com.tencent.weread.eink/files/log/wr.log.",
+        "/data/data/com.tencent.weread.eink/files/log/wr-.log",
+        "/data/data/com.tencent.weread.eink/app_bugly/sys_log_.txt",
+        "/data/data/com.tencent.weread.eink/app_bugly/sys_log_1.db.txt",
+        "/data/data/com.tencent.weread.eink/app_bugly/sys_log_a...txt",
+        "/data/data/com.tencent.weread.eink/app_bugly/sys_log_a.b/c.txt",
+        "/data/data/com.tencent.weread.eink/files/BusReport/wr-BusReport.log.",
+        "/data/data/com.tencent.weread.eink.evil/files/log/wr.log",
+        "/data/user/1/com.tencent.weread.eink/files/log/wr.log",
+        "/data/local/tmp/files/log/wr.log",
+        "/data/data/com.tencent.weread.eink/files/log/WR.LOG",
+        "/data/data/com.tencent.weread.eink/files/log/wr.logx",
+        "",
+    };
+    static const int redirect_yes[] = {
+        ARM_O_WRONLY,
+        ARM_O_WRONLY | ARM_O_CREAT | ARM_O_TRUNC,
+        ARM_O_WRONLY | ARM_O_APPEND | ARM_O_CLOEXEC | ARM_O_LARGEFILE | ARM_O_NONBLOCK,
+        ARM_O_WRONLY | ARM_O_CREAT | ARM_O_TRUNC | ARM_O_APPEND | ARM_O_CLOEXEC,
+    };
+    static const int redirect_no[] = {
+        0,                                          /* O_RDONLY */
+        2,                                          /* O_RDWR */
+        ARM_O_WRONLY | TEST_O_EXCL,
+        ARM_O_WRONLY | TEST_O_NOFOLLOW,
+        ARM_O_WRONLY | ARM_O_DIRECTORY,
+        ARM_O_WRONLY | ARM_O_TMPFILE,
+        2 | ARM_O_CREAT,
+        ARM_O_WRONLY | 04000000,
+        -1,
+    };
+    for (unsigned i = 0; i < sizeof(blocked) / sizeof(*blocked); i++)
+        if (!is_weread_blocked_log_path(blocked[i])) {
+            fprintf(stderr, "expected redirect, rejected: %s\n", blocked[i]);
+            return 1;
+        }
+    for (unsigned i = 0; i < sizeof(allowed) / sizeof(*allowed); i++)
+        if (is_weread_blocked_log_path(allowed[i])) {
+            fprintf(stderr, "expected pass-through, matched: %s\n", allowed[i]);
+            return 2;
+        }
+    for (unsigned i = 0; i < sizeof(redirect_yes) / sizeof(*redirect_yes); i++)
+        if (!is_weread_log_redirect_flags(redirect_yes[i])) {
+            fprintf(stderr, "expected redirect flags: 0%o\n", redirect_yes[i]);
+            return 3;
+        }
+    for (unsigned i = 0; i < sizeof(redirect_no) / sizeof(*redirect_no); i++)
+        if (is_weread_log_redirect_flags(redirect_no[i])) {
+            fprintf(stderr, "expected pass-through flags: 0%o\n", redirect_no[i]);
+            return 4;
+        }
+    return 0;
+}
+C
+    } > "$T/weread-redirect.c" || return 1
+    "$HOST_CC" -std=c99 -Wall -Wextra -Werror "$T/weread-redirect.c" \
+        -o "$T/weread-redirect" && "$T/weread-redirect"
+}
+if [ -n "$HOST_CC" ]; then
+    check_weread_log_redirect && ok "WeRead log redirect policy: exact log paths/O_WRONLY only; SQLite/sidecars/flags pass through" ||
+        fail "WeRead log redirect path or flag policy is wrong"
+else
+    skip "WeRead log redirect policy skipped (host C compiler not available)"
+fi
+
+# init.kindle.rc migration must put libkobo_madvise.so first, be idempotent, and
+# never write through a symlinked /system/lib. Exercise the real container_start
+# block against a fake root instead of copying the sed logic into the test.
+check_libkobo_preload_migration() (
+    set +eu
+    CT=$TOP/host/kobo/boot/lib/container.sh
+    D=$T/preload-migrate; rm -rf "$D"
+    mkdir -p "$D/vd/bin" "$D/r/system/lib" "$D/outside" || exit 1
+    VD=$D/vd; R=$D/r
+    t() { printf '%s\n' "$*" >> "$D/t.log"; }
+    # The real block uses BusyBox `sed -i` (no backup suffix); BSD sed on a
+    # developer Mac requires an extension argument, so emulate the device form.
+    sed() {
+        if [ "$1" = "-i" ]; then
+            _s=$2; shift 2
+            for _f in "$@"; do
+                command sed "$_s" "$_f" > "$_f.tmp.$$" && mv -f "$_f.tmp.$$" "$_f" || return 1
+            done
+            return 0
+        fi
+        command sed "$@"
+    }
+    grep -qF '[ ! -L "$R/system" ]' "$CT" || exit 1
+    grep -qF '[ ! -L "$R/system/lib" ]' "$CT" || exit 1
+    grep -qF 'unsafe libkobo_madvise.so destination' "$CT" || exit 1
+    grep -qF 'libkobo_madvise.so install failed' "$CT" || exit 1
+    grep -qF 'init.kindle.rc LD_PRELOAD line not recognized' "$CT" || exit 1
+    grep -qF 'mktemp "$R/system/lib/.libkobo_madvise.XXXXXX"' "$CT" || exit 1
+    grep -qF 'if [ -f "$R/system/lib/libkobo_madvise.so" ] && [ -w "$R/init.kindle.rc" ]' "$CT" || exit 1
+    grep -qF 'export LD_PRELOAD=/system/lib/libkobo_madvise.so:/system/lib/libvdshim.so' "$CT" || exit 1
+    for _s in ashell.sh lib/afterboot.sh lib/bootwatch.sh; do
+        grep -qF 'LD_PRELOAD=/system/lib/libkobo_madvise.so:/system/lib/libvdshim.so' \
+            "$TOP/host/kobo/boot/$_s" || exit 1
+        ! grep -qF 'LD_PRELOAD=/system/lib/libvdshim.so:/system/lib/libkobo_madvise.so' \
+            "$TOP/host/kobo/boot/$_s" || exit 1
+    done
+    printf 'madvise-shim\n' > "$VD/bin/libkobo_madvise.so" || exit 1
+    block=$(awk '
+        /^    # Install Bionic madvise shim and wire into init.kindle.rc LD_PRELOAD ahead of/ { f = 1 }
+        f && /^    # Install Kobo BlueALSA primary Audio HAL/ { exit }
+        f { print }
+    ' "$CT")
+    [ -n "$block" ] || exit 1
+    # (a) fresh install: single-lib line gains the shim in front, no temp left.
+    printf 'export PATH /system/bin\nexport LD_PRELOAD /system/lib/libvdshim.so\n' > "$R/init.kindle.rc" || exit 1
+    eval "$block" || exit 1
+    grep -qx 'export PATH /system/bin' "$R/init.kindle.rc" || exit 1
+    grep -qx 'export LD_PRELOAD /system/lib/libkobo_madvise.so:/system/lib/libvdshim.so' "$R/init.kindle.rc" || exit 1
+    cmp -s "$VD/bin/libkobo_madvise.so" "$R/system/lib/libkobo_madvise.so" || exit 1
+    for _tmp in "$R/system/lib"/.libkobo_madvise.*; do
+        [ -e "$_tmp" ] && exit 1
+    done
+    # (b) live Kobo form: 4-space indented single-lib line keeps its indentation.
+    printf '    export PATH /system/bin\n    export LD_PRELOAD /system/lib/libvdshim.so\n' > "$R/init.kindle.rc" || exit 1
+    eval "$block" || exit 1
+    grep -qx '    export LD_PRELOAD /system/lib/libkobo_madvise.so:/system/lib/libvdshim.so' "$R/init.kindle.rc" || exit 1
+    # (c) 4-space indented legacy two-lib order is reordered, indentation kept.
+    printf '    export LD_PRELOAD /system/lib/libvdshim.so:/system/lib/libkobo_madvise.so\n' > "$R/init.kindle.rc" || exit 1
+    eval "$block" || exit 1
+    grep -qx '    export LD_PRELOAD /system/lib/libkobo_madvise.so:/system/lib/libvdshim.so' "$R/init.kindle.rc" || exit 1
+    ! grep -q 'libvdshim.so:/system/lib/libkobo_madvise.so' "$R/init.kindle.rc" || exit 1
+    # (d) trailing space + CR and indented legacy form are normalized cleanly.
+    printf '    export LD_PRELOAD /system/lib/libvdshim.so:/system/lib/libkobo_madvise.so \r\n' > "$R/init.kindle.rc" || exit 1
+    eval "$block" || exit 1
+    grep -qx '    export LD_PRELOAD /system/lib/libkobo_madvise.so:/system/lib/libvdshim.so' "$R/init.kindle.rc" || exit 1
+    if grep -q "$(printf '\r')" "$R/init.kindle.rc"; then exit 1; fi
+    # (e) second boot is a no-op (idempotent), including the indented form.
+    _before=$(cat "$R/init.kindle.rc")
+    eval "$block" || exit 1
+    [ "$(cat "$R/init.kindle.rc")" = "$_before" ] || exit 1
+    # (f) unrecognized LD_PRELOAD forms are logged and left untouched.
+    printf 'export LD_PRELOAD /system/lib/libvdshim.so:/system/lib/libother.so\n' > "$R/init.kindle.rc" || exit 1
+    : > "$D/t.log"
+    eval "$block" || exit 1
+    grep -q 'init.kindle.rc LD_PRELOAD line not recognized' "$D/t.log" || exit 1
+    grep -qx 'export LD_PRELOAD /system/lib/libvdshim.so:/system/lib/libother.so' "$R/init.kindle.rc" || exit 1
+    # (g) destination symlink is refused: never follow it, never migrate.
+    rm -f "$R/system/lib/libkobo_madvise.so"
+    printf 'outside\n' > "$D/outside/victim" || exit 1
+    ln -s "$D/outside/victim" "$R/system/lib/libkobo_madvise.so" || exit 1
+    printf 'export LD_PRELOAD /system/lib/libvdshim.so\n' > "$R/init.kindle.rc" || exit 1
+    : > "$D/t.log"
+    eval "$block" || exit 1
+    grep -qx 'outside' "$D/outside/victim" || exit 1
+    grep -qx 'export LD_PRELOAD /system/lib/libvdshim.so' "$R/init.kindle.rc" || exit 1
+    grep -q 'unsafe libkobo_madvise.so destination' "$D/t.log" || exit 1
+    # (h) destination directory is refused too.
+    rm -f "$R/system/lib/libkobo_madvise.so"
+    mkdir "$R/system/lib/libkobo_madvise.so" || exit 1
+    : > "$D/t.log"
+    eval "$block" || exit 1
+    [ -d "$R/system/lib/libkobo_madvise.so" ] || exit 1
+    grep -qx 'export LD_PRELOAD /system/lib/libvdshim.so' "$R/init.kindle.rc" || exit 1
+    grep -q 'unsafe libkobo_madvise.so destination' "$D/t.log" || exit 1
+    # (i) symlinked /system/lib is never followed, even when the shim is missing there.
+    rm -rf "$R/system/lib"
+    ln -s "$D/outside" "$R/system/lib" || exit 1
+    eval "$block" || exit 1
+    [ ! -e "$D/outside/libkobo_madvise.so" ] || exit 1
+    grep -qx 'export LD_PRELOAD /system/lib/libvdshim.so' "$R/init.kindle.rc" || exit 1
+    exit 0
+)
+if check_libkobo_preload_migration; then
+    ok "init.kindle.rc LD_PRELOAD migration: shim first on fresh/legacy, idempotent, symlink-safe"
+else
+    fail "init.kindle.rc LD_PRELOAD migration or boot-script order regressed"
 fi
 grep -q 'kobo-weread-opt.jar' "$TOP/host/kobo/boot/lib/container.sh" \
     && grep -q 'load_weread_opt_jar' "$TOP/tools/kobo/libkobo_madvise.c" \
@@ -511,11 +728,15 @@ fi
 if awk '/^static void tune_weread_threads\(void\)/,/^}/' "$TOP/tools/kobo/libkobo_madvise.c" > "$T/tune-weread-threads.c" \
     && grep -q 'autoflush' "$T/tune-weread-threads.c" \
     && grep -q 'BuglyThread' "$T/tune-weread-threads.c" \
+    && grep -q 'BUGLY_' "$T/tune-weread-threads.c" \
     && grep -q 'WRTimeReport' "$T/tune-weread-threads.c" \
+    && grep -q 'RMonitor' "$T/tune-weread-threads.c" \
+    && grep -q 'Beacon' "$T/tune-weread-threads.c" \
+    && grep -q 'TPNS' "$T/tune-weread-threads.c" \
     && grep -q 'Profile Saver' "$T/tune-weread-threads.c" \
     && grep -q 'setpriority(PRIO_PROCESS, tid, 19)' "$T/tune-weread-threads.c" \
     && grep -q 'setpriority(PRIO_PROCESS, tid, 15)' "$T/tune-weread-threads.c"; then
-    ok "WeRead autoflush/BuglyThread/WRTimeReport (nice 19) + Profile Saver (nice 15) demoted"
+    ok "WeRead autoflush/Bugly/BUGLY_/WRTimeReport/RMonitor/Beacon/TPNS (nice 19) + Profile Saver (nice 15) demoted"
 else
     fail "missing background I/O thread demotion in tune_weread_threads"
 fi
@@ -1343,7 +1564,11 @@ p0_nice_for() {
 }
 if [ "$(p0_nice_for 'str_starts(comm, "autoflush")')" = 19 ] \
     && [ "$(p0_nice_for 'str_starts(comm, "BuglyThread")')" = 19 ] \
+    && [ "$(p0_nice_for 'str_starts(comm, "BUGLY_")')" = 19 ] \
     && [ "$(p0_nice_for 'str_starts(comm, "WRTimeReport")')" = 19 ] \
+    && [ "$(p0_nice_for 'str_starts(comm, "RMonitor")')" = 19 ] \
+    && [ "$(p0_nice_for 'str_starts(comm, "Beacon")')" = 19 ] \
+    && [ "$(p0_nice_for 'str_starts(comm, "TPNS")')" = 19 ] \
     && [ "$(p0_nice_for 'str_starts(comm, "Profile Saver")')" = 15 ] \
     && [ "$(p0_nice_for 'str_starts(comm, "glide-")')" = 14 ] \
     && [ "$(p0_nice_for 'str_starts(comm, "WRNetworkPool")')" = 12 ] \
@@ -1420,8 +1645,16 @@ if grep -qF 'applyPoolNice(6, 12, 14)' "$T/p0-openboost.java" \
     && grep -qF 'startsWith("glide-")' "$T/p0-openboost.java" \
     && grep -qF 'Process.setThreadPriority(tid, glideNice)' "$T/p0-openboost.java" \
     && grep -qF 'startsWith("WRLowPriorityPo")' "$T/p0-openboost.java" \
-    && grep -qF 'startsWith("RxComputation") || comm.startsWith("RxIoScheduler")' "$T/p0-openboost.java"; then
-    ok "P0-2 OpenBoost: restore/boost match native policy (glide 14/16, pools 12/16, WRCommonPool 6/12)"
+    && grep -qF 'startsWith("RxComputation") || comm.startsWith("RxIoScheduler")' "$T/p0-openboost.java" \
+    && grep -qF 'comm.startsWith("autoflush")' "$T/p0-openboost.java" \
+    && grep -qF 'comm.startsWith("Bugly-")' "$T/p0-openboost.java" \
+    && grep -qF 'comm.startsWith("BuglyThread")' "$T/p0-openboost.java" \
+    && grep -qF 'comm.startsWith("BUGLY_")' "$T/p0-openboost.java" \
+    && grep -qF 'comm.startsWith("WRTimeReport")' "$T/p0-openboost.java" \
+    && grep -qF 'comm.startsWith("RMonitor")' "$T/p0-openboost.java" \
+    && grep -qF 'comm.startsWith("Beacon")' "$T/p0-openboost.java" \
+    && grep -qF 'comm.startsWith("TPNS")' "$T/p0-openboost.java"; then
+    ok "P0-2 OpenBoost: restore/boost match native policy (glide 14/16, pools 12/16, WRCommonPool 6/12, telemetry 19)"
 else
     fail "P0-2 OpenBoost pool priorities not aligned with native tune_weread_threads"
 fi
@@ -6219,8 +6452,12 @@ bugly_nice=$(awk '/^static void tune_weread_threads\(void\)/,/^}/' "$MADV1" | aw
 if [ "$bugly_nice" = 19 ] \
     && grep -qF 'str_starts(comm, "Bugly-")' "$MADV1" \
     && grep -qF 'str_starts(comm, "BuglyThread")' "$MADV1" \
-    && grep -qF '"autoflush|Bugly-|BuglyThread|' "$MADV1"; then
-    ok "Step 1: Bugly-ThreadMon/BuglyThread demoted to nice 19"
+    && grep -qF '"autoflush|Bugly-|BuglyThread|' "$MADV1" \
+    && grep -qF '|BUGLY_|' "$MADV1" \
+    && grep -qF '|RMonitor|' "$MADV1" \
+    && grep -qF '|Beacon|' "$MADV1" \
+    && grep -qF '|TPNS|' "$MADV1"; then
+    ok "Step 1: Bugly-/BuglyThread/BUGLY_/RMonitor/Beacon/TPNS demoted to nice 19"
 else
     fail "Step 1: Bugly- (live comm) / BuglyThread nice 19 demotion missing"
 fi

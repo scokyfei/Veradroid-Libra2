@@ -49,7 +49,7 @@ boot_watch() {
     while kill -0 "$P" 2>/dev/null; do
         # Single chroot call per poll with LD_PRELOAD so Bionic jemalloc avoids madvise ENOSYS.
         # During PMS scan (PCT 57..85), fetch DexOptimizer progress in the same chroot instead of a second fork.
-        _bw_cmd='export PATH=/system/bin LD_PRELOAD=/system/lib/libvdshim.so:/system/lib/libkobo_madvise.so; logcat -b events -d 2>/dev/null | grep boot_progress; echo "BC=$(getprop sys.boot_completed)"'
+        _bw_cmd='export PATH=/system/bin LD_PRELOAD=/system/lib/libkobo_madvise.so:/system/lib/libvdshim.so; logcat -b events -d 2>/dev/null | grep boot_progress; echo "BC=$(getprop sys.boot_completed)"'
         if [ "${PCT:-0}" -ge 57 ] && [ "${PCT:-0}" -lt 86 ]; then
             _bw_cmd="$_bw_cmd; logcat -d -s PackageManager.DexOptimizer 2>/dev/null | grep 'Running dexopt' | sed 's/^/DX=/'"
         fi

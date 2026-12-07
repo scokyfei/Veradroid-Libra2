@@ -84,7 +84,7 @@ adb_sh() {
     # am / pm / settings 是 ART 进程：栈限制按正在跑的镜像定（vd_art_stack，在子 shell 里改，不影响调用者），
     # 并且 Kobo 4.1.15 缺少 CONFIG_ADVISE_SYSCALLS，必须带上 libkobo_madvise.so 否则 app_process 直接段错误。
     ( vd_art_stack
-      $pref /system/bin/sh -c "export PATH=/system/bin:/system/xbin ANDROID_DATA=/data ANDROID_ROOT=/system LD_PRELOAD=/system/lib/libvdshim.so:/system/lib/libkobo_madvise.so; $*" )
+      $pref /system/bin/sh -c "export PATH=/system/bin:/system/xbin ANDROID_DATA=/data ANDROID_ROOT=/system LD_PRELOAD=/system/lib/libkobo_madvise.so:/system/lib/libvdshim.so; $*" )
 }
 
 # 包是否已安装：读 PackageManager 自己维护的 packages.list（宿主上直接读文件，不用为一次查询起一个 JVM）

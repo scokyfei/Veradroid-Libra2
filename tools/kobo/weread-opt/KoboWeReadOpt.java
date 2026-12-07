@@ -663,8 +663,10 @@ public final class KoboWeReadOpt {
                     br = new BufferedReader(new FileReader("/proc/self/task/" + s + "/comm"));
                     String comm = br.readLine();
                     if (comm == null) continue;
-                    if (comm.startsWith("autoflush") || comm.startsWith("BuglyThread") ||
-                        comm.startsWith("WRTimeReport")) {
+                    if (comm.startsWith("autoflush") || comm.startsWith("Bugly-") ||
+                        comm.startsWith("BuglyThread") || comm.startsWith("BUGLY_") ||
+                        comm.startsWith("WRTimeReport") || comm.startsWith("RMonitor") ||
+                        comm.startsWith("Beacon") || comm.startsWith("TPNS")) {
                         // Noisy background log/telemetry writers stay pinned at nice 19
                         // on both the boost and restore passes; never raise them back.
                         Process.setThreadPriority(tid, 19);

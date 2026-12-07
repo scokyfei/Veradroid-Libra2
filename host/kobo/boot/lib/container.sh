@@ -1055,17 +1055,35 @@ container_start() {
         sed -i 's|^\([[:space:]]*chmod \)0777 /dev/kfb$|\11777 /dev/kfb|' "$R/init.kindle.rc" \
             && t "container: preserved sticky bit on /dev/kfb in init.kindle.rc"
     fi
-    # Install Bionic madvise shim and wire into init.kindle.rc LD_PRELOAD alongside libvdshim.so
-    if [ -f "$VD/bin/libkobo_madvise.so" ] && [ -d "$R/system/lib" ]; then
-        if ! cmp -s "$VD/bin/libkobo_madvise.so" "$R/system/lib/libkobo_madvise.so"; then
-            cp "$VD/bin/libkobo_madvise.so" "$R/system/lib/libkobo_madvise.so.new" \
-                && chmod 644 "$R/system/lib/libkobo_madvise.so.new" \
-                && mv -f "$R/system/lib/libkobo_madvise.so.new" "$R/system/lib/libkobo_madvise.so" \
-                && t "container: installed libkobo_madvise.so"
-        fi
-        if [ -w "$R/init.kindle.rc" ] && ! grep -q 'libkobo_madvise.so' "$R/init.kindle.rc" 2>/dev/null; then
-            sed -i 's|export LD_PRELOAD /system/lib/libvdshim.so|export LD_PRELOAD /system/lib/libvdshim.so:/system/lib/libkobo_madvise.so|' "$R/init.kindle.rc" \
-                && t "container: enabled libkobo_madvise.so in init.kindle.rc LD_PRELOAD"
+    # Install Bionic madvise shim and wire into init.kindle.rc LD_PRELOAD ahead of
+    # libvdshim.so so this shim's open() interposer sees every WeRead log open.
+    if [ -f "$VD/bin/libkobo_madvise.so" ] && [ -d "$R/system/lib" ] \
+        && [ ! -L "$R/system" ] && [ ! -L "$R/system/lib" ]; then
+        if [ -L "$R/system/lib/libkobo_madvise.so" ] || [ -d "$R/system/lib/libkobo_madvise.so" ]; then
+            t "container: unsafe libkobo_madvise.so destination"
+        else
+            if ! cmp -s "$VD/bin/libkobo_madvise.so" "$R/system/lib/libkobo_madvise.so"; then
+                _lm_new=$(mktemp "$R/system/lib/.libkobo_madvise.XXXXXX") || _lm_new=
+                if [ -n "$_lm_new" ] && cp "$VD/bin/libkobo_madvise.so" "$_lm_new" \
+                    && chmod 644 "$_lm_new" \
+                    && mv -f "$_lm_new" "$R/system/lib/libkobo_madvise.so"; then
+                    t "container: installed libkobo_madvise.so"
+                else
+                    if [ -n "$_lm_new" ]; then rm -f "$_lm_new"; fi
+                    t "container: libkobo_madvise.so install failed"
+                fi
+            fi
+            if [ -f "$R/system/lib/libkobo_madvise.so" ] && [ -w "$R/init.kindle.rc" ]; then
+                if grep -q '^\([[:blank:]]*export LD_PRELOAD \)/system/lib/libvdshim\.so[[:space:]]*$' "$R/init.kindle.rc" 2>/dev/null; then
+                    sed -i 's|^\([[:blank:]]*export LD_PRELOAD \)/system/lib/libvdshim\.so[[:space:]]*$|\1/system/lib/libkobo_madvise.so:/system/lib/libvdshim.so|' "$R/init.kindle.rc" \
+                        && t "container: enabled libkobo_madvise.so in init.kindle.rc LD_PRELOAD"
+                elif grep -q '^\([[:blank:]]*export LD_PRELOAD \)/system/lib/libvdshim\.so:/system/lib/libkobo_madvise\.so[[:space:]]*$' "$R/init.kindle.rc" 2>/dev/null; then
+                    sed -i 's|^\([[:blank:]]*export LD_PRELOAD \)/system/lib/libvdshim\.so:/system/lib/libkobo_madvise\.so[[:space:]]*$|\1/system/lib/libkobo_madvise.so:/system/lib/libvdshim.so|' "$R/init.kindle.rc" \
+                        && t "container: reordered libkobo_madvise.so before libvdshim.so in init.kindle.rc"
+                elif ! grep -q '^[[:blank:]]*export LD_PRELOAD /system/lib/libkobo_madvise\.so:/system/lib/libvdshim\.so[[:space:]]*$' "$R/init.kindle.rc" 2>/dev/null; then
+                    t "container: init.kindle.rc LD_PRELOAD line not recognized"
+                fi
+            fi
         fi
     fi
     # Install Kobo BlueALSA primary Audio HAL so AudioFlinger can stream 44.1kHz PCM to /dev/kfb/audio.fifo
@@ -1233,7 +1251,7 @@ weread_sqlite() (
     ulimit -s 8192 2>/dev/null
     chroot "$R" /system/bin/sh -c '
         export PATH=/system/bin:/system/xbin ANDROID_DATA=/data ANDROID_ROOT=/system
-        export LD_PRELOAD=/system/lib/libvdshim.so:/system/lib/libkobo_madvise.so
+        export LD_PRELOAD=/system/lib/libkobo_madvise.so:/system/lib/libvdshim.so
         exec /system/xbin/sqlite3 -batch -bail -cmd ".timeout 5000" "$1" "$2"
     ' sh "$1" "$2"
 ) 2>/dev/null
