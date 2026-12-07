@@ -1495,7 +1495,6 @@ if grep -qx 'VM_SWAPPINESS=100' "$P0_CONF" \
     && grep -qx 'CACHE_DEDUP_S=30' "$P0_CONF" \
     && grep -qx 'CACHE_DEDUP_PRESSURE_S=15' "$P0_CONF" \
     && grep -qx 'CACHE_DEDUP_FREE_KB=28672' "$P0_CONF" \
-    && grep -qx 'CACHE_DEDUP_AVAIL_KB=98304' "$P0_CONF" \
     && grep -qx 'CACHE_DEDUP_QUIET_S=5' "$P0_CONF" \
     && grep -qx 'ZRAM_MB=256' "$P0_CONF" \
     && grep -qx 'SQUEEZE_MB=0' "$P0_CONF" \
@@ -1503,7 +1502,6 @@ if grep -qx 'VM_SWAPPINESS=100' "$P0_CONF" \
     && grep -qx 'VM_DIRTY_RATIO=8' "$P0_CONF" \
     && grep -q 'CACHE_DEDUP_PRESSURE_S' "$P0_SET" \
     && grep -q 'CACHE_DEDUP_FREE_KB' "$P0_SET" \
-    && grep -q 'CACHE_DEDUP_AVAIL_KB' "$P0_SET" \
     && grep -q 'CACHE_DEDUP_QUIET_S' "$P0_SET" \
     && grep -q 'VM_VFS_CACHE_PRESSURE' "$P0_SET" \
     && grep -qF 'echo 0 > /proc/sys/vm/page-cluster' "$P0_MEM"; then
@@ -1513,8 +1511,8 @@ else
 fi
 
 # Behavioural dedup_tick: fresh page turns defer, pressure shortens the interval,
-# ample MemAvailable skips the drop, and the 16 MB emergency floor bypasses the
-# quiet window. DEDUP_UPTIME/DEDUP_MEMINFO keep this runnable on the macOS host.
+# and the 16 MB emergency floor bypasses the quiet window. DEDUP_UPTIME/
+# DEDUP_MEMINFO keep this runnable on the macOS host.
 check_dedup_tick() (
     set +eu
     D=$T/dedup; W=$D/w; X=$D/x; VD=$D/vd
@@ -1535,10 +1533,9 @@ check_dedup_tick() (
     DEDUP_MEMINFO=$D/meminfo
     DEDUP_UPTIME=$D/uptime
     . "$P0_MEM" || exit 1
-    meminfo_set() {
-        printf 'MemTotal: 495000 kB\nMemFree: %s kB\nMemAvailable: %s kB\n' "$1" "$2" > "$DEDUP_MEMINFO"
+    memfree() {
+        printf 'MemTotal: 495000 kB\nMemFree: %s kB\n' "$1" > "$DEDUP_MEMINFO"
     }
-    memfree() { meminfo_set "$1" 0; }
     uptime_set() { printf '%s.00 1.00\n' "$1" > "$DEDUP_UPTIME"; }
     runs() { if [ -f "$D/runs" ]; then wc -c < "$D/runs" | tr -d ' '; else echo 0; fi; }
 
@@ -1575,73 +1572,29 @@ check_dedup_tick() (
     dedup_tick
     [ "$(runs)" = 2 ] || exit 1
 
-    # 6. Ample MemAvailable (>= 98304) and MemFree above the free floor: skip the
-    #    sys.img cache drop even with a stale touch and a long-expired interval.
-    touch -t 200001010000 "$X/lasttouch"
-    meminfo_set 40000 200000; uptime_set 1500; DEDUP_LAST_T=1400
-    dedup_tick
-    [ "$(runs)" = 2 ] || exit 1
-
-    # 7. Exactly at the 98304 kB availability floor still skips.
-    meminfo_set 30000 98304; uptime_set 1530; DEDUP_LAST_T=1430
-    dedup_tick
-    [ "$(runs)" = 2 ] || exit 1
-
-    # 8. One kB below the floor is not healthy: the normal interval expires.
-    meminfo_set 30000 98303; uptime_set 1560; DEDUP_LAST_T=1460
-    dedup_tick
-    [ "$(runs)" = 3 ] || exit 1
-
-    # 9. High MemAvailable with MemFree below CACHE_DEDUP_FREE_KB is not healthy:
-    #    MemFree 20000 is above the emergency floor, so the stale touch still drops.
-    meminfo_set 20000 200000; uptime_set 1590; DEDUP_LAST_T=1490
-    dedup_tick
-    [ "$(runs)" = 4 ] || exit 1
-
-    # 10. MemFree=0 (unreadable) must not take the healthy-RAM skip even when
-    #     MemAvailable is huge: free 0 falls through to the normal path.
-    meminfo_set 0 200000; uptime_set 1620; DEDUP_LAST_T=1520
-    dedup_tick
-    [ "$(runs)" = 5 ] || exit 1
-
-    # 11. Emergency floor is 16384: 16000 bypasses a fresh touch ...
+    # 6. Emergency floor is 16384: 16000 bypasses a fresh touch ...
     touch "$X/lasttouch"
     memfree 16000; uptime_set 1650; DEDUP_LAST_T=1550
     dedup_tick
-    [ "$(runs)" = 6 ] || exit 1
+    [ "$(runs)" = 3 ] || exit 1
 
-    # 12. ... while 18000 waits for the quiet window.
+    # 7. ... while 18000 waits for the quiet window.
     touch "$X/lasttouch"
     memfree 18000; uptime_set 1680; DEDUP_LAST_T=1580
     dedup_tick
-    [ "$(runs)" = 6 ] || exit 1
-
-    # 13. CACHE_DEDUP_AVAIL_KB=0 disables the availability skip (drops normally).
-    touch -t 200001010000 "$X/lasttouch"
-    meminfo_set 40000 200000; uptime_set 1710; DEDUP_LAST_T=1610
-    CACHE_DEDUP_AVAIL_KB=0 dedup_tick
-    [ "$(runs)" = 7 ] || exit 1
-
-    # 14. A non-numeric availability limit also disables the skip.
-    meminfo_set 40000 200000; uptime_set 1740; DEDUP_LAST_T=1640
-    CACHE_DEDUP_AVAIL_KB=abc dedup_tick
-    [ "$(runs)" = 8 ] || exit 1
-
-    # 15. Restoring a valid limit re-enables the skip.
-    meminfo_set 40000 200000; uptime_set 1770; DEDUP_LAST_T=1670
-    CACHE_DEDUP_AVAIL_KB=98304 dedup_tick
-    [ "$(runs)" = 8 ] || exit 1
+    [ "$(runs)" = 3 ] || exit 1
     exit 0
 )
 if check_dedup_tick; then
-    ok "P0-1 dedup_tick: fresh-touch defer, 15s pressure interval, 16MB emergency bypass, 96MB MemAvailable skip (0/invalid disables)"
+    ok "P0-1 dedup_tick: fresh-touch defer, 15s pressure interval, 16MB emergency bypass, lastinput fallback"
 else
-    fail "P0-1 dedup_tick quiet guard / pressure interval / availability skip / emergency bypass behavior wrong"
+    fail "P0-1 dedup_tick quiet guard / pressure interval / emergency bypass / lastinput fallback behavior wrong"
 fi
 
-# Behavioural deadline iosched tune/restore. memory.sh is copied with its eMMC
-# sysfs prefix redirected into $T so the real scheduler is never touched.
-check_deadline_iosched() (
+# Behavioural deadline scheduler switch: tune_apply goes cfq -> deadline and
+# leaves the stock iosched/* knobs untouched; tune_restore puts cfq back. The
+# eMMC sysfs prefix is redirected into $T so the real scheduler is never touched.
+check_deadline_sched() (
     set +eu
     D=$T/iosched; rm -rf "$D"
     mkdir -p "$D/sys/block/mmcblk0/queue/iosched" "$D/w" "$D/root" || return 1
@@ -1660,71 +1613,29 @@ check_deadline_iosched() (
         printf '%s\n' "$4" > "$id/fifo_batch"
     }
 
-    # 1. cfq -> deadline: save originals once, switch, tune all four knobs.
+    # 1. cfq -> deadline: save the old scheduler once and leave stock knobs alone.
     printf '[cfq] deadline noop\n' > "$sf"
     set_iosched 6 1000 2 16
     tune_apply 2>/dev/null || return 1
     [ "$(cat "$sf")" = deadline ] || return 1
-    [ "$(cat "$id/read_expire")" = 100 ] || return 1
-    [ "$(cat "$id/write_expire")" = 5000 ] || return 1
-    [ "$(cat "$id/writes_starved")" = 4 ] || return 1
-    [ "$(cat "$id/fifo_batch")" = 8 ] || return 1
     [ "$(cat "$W/iosched.state")" = cfq ] || return 1
-    grep -qx 'read_expire 6' "$W/iosched.deadline.state" || return 1
-    grep -qx 'fifo_batch 16' "$W/iosched.deadline.state" || return 1
-
-    # 2. tune_restore puts deadline's knobs back before the scheduler itself, then
-    #    drops both state files.
-    tune_restore || return 1
-    [ "$(cat "$sf")" = cfq ] || return 1
+    [ ! -e "$W/iosched.deadline.state" ] || return 1
     [ "$(cat "$id/read_expire")" = 6 ] || return 1
     [ "$(cat "$id/write_expire")" = 1000 ] || return 1
     [ "$(cat "$id/writes_starved")" = 2 ] || return 1
     [ "$(cat "$id/fifo_batch")" = 16 ] || return 1
-    [ ! -e "$W/iosched.state" ] && [ ! -e "$W/iosched.deadline.state" ] || return 1
 
-    # 3. Already deadline: no scheduler switch/state, but the knobs are still saved
-    #    and tuned; restore leaves the scheduler alone.
-    rm -f "$W/iosched.state" "$W/iosched.deadline.state"
-    printf 'noop [deadline] cfq\n' > "$sf"
-    set_iosched 7 2000 3 17
-    tune_apply 2>/dev/null || return 1
+    # 2. tune_restore restores cfq and drops the saved scheduler state.
+    tune_restore || return 1
+    [ "$(cat "$sf")" = cfq ] || return 1
     [ ! -e "$W/iosched.state" ] || return 1
-    grep -qx 'read_expire 7' "$W/iosched.deadline.state" || return 1
-    [ "$(cat "$sf")" = 'noop [deadline] cfq' ] || return 1
-    [ "$(cat "$id/read_expire")" = 100 ] || return 1
-    tune_restore || return 1
-    [ "$(cat "$id/read_expire")" = 7 ] || return 1
-    [ "$(cat "$id/fifo_batch")" = 17 ] || return 1
-    [ "$(cat "$sf")" = 'noop [deadline] cfq' ] || return 1
-
-    # 4. A tampered state file cannot write unknown keys or non-numeric values.
-    rm -f "$W/iosched.state" "$W/iosched.deadline.state"
-    set_iosched 9 3000 5 19
-    printf 'read_expire abc\n../../evil 123\nbogus 7\nfifo_batch 4x\n' > "$W/iosched.deadline.state"
-    tune_restore || return 1
-    [ "$(cat "$id/read_expire")" = 9 ] || return 1
-    [ "$(cat "$id/fifo_batch")" = 19 ] || return 1
     [ ! -e "$W/iosched.deadline.state" ] || return 1
-
-    # 5. The restore source must restore iosched knobs while the scheduler still
-    #    exposes them, i.e. before writing the old scheduler name, and must
-    #    whitelist keys/values. tune_apply must log only after a successful write.
-    awk '/^tune_restore\(\) \{/,/^\}/' "$D/memory.sh" > "$D/restore.sh"
-    _io_knobs=$(grep -n 'iosched.deadline.state' "$D/restore.sh" | head -1 | cut -d: -f1)
-    _io_sched=$(grep -n 'cat "$W/iosched.state"' "$D/restore.sh" | head -1 | cut -d: -f1)
-    [ -n "$_io_knobs" ] && [ -n "$_io_sched" ] && [ "$_io_knobs" -lt "$_io_sched" ] || return 1
-    grep -qF 'case "$k" in read_expire|write_expire|writes_starved|fifo_batch) ;; *) continue ;; esac' \
-        "$D/restore.sh" || return 1
-    grep -qF "case \"\$v\" in ''|*[!0-9]*) continue ;; esac" "$D/restore.sh" || return 1
-    grep -qF '_ta_ok=1' "$P0_MEM" || return 1
-    grep -qF '[ "$_ta_ok" = 1 ] && t "io: deadline iosched' "$P0_MEM" || return 1
     exit 0
 )
-if check_deadline_iosched; then
-    ok "P0-1 io: deadline scheduler saves/tunes read_expire=100 write_expire=5000 writes_starved=4 fifo_batch=8 and restores before scheduler"
+if check_deadline_sched; then
+    ok "P0-1 io: tune_apply switches cfq -> deadline with stock iosched knobs; tune_restore restores cfq"
 else
-    fail "P0-1 io: deadline iosched tune/restore or already-deadline state handling wrong"
+    fail "P0-1 io: cfq -> deadline switch/restore or stock iosched knob isolation wrong"
 fi
 
 if awk '

@@ -207,32 +207,7 @@ tune_apply() {
         cur_s=$(sed -n 's/.*\[\([^]]*\)\].*/\1/p' "$sf" 2>/dev/null)
         if [ -n "$cur_s" ] && [ "$cur_s" != deadline ]; then
             [ -f "$W/iosched.state" ] || echo "$cur_s" > "$W/iosched.state"
-            _ta_was=$cur_s
-            if echo deadline > "$sf" 2>/dev/null; then
-                cur_s=deadline
-                t "io: mmcblk0 scheduler=deadline (was $_ta_was)"
-            else
-                cur_s=
-            fi
-        fi
-        # A reader workload is latency-bound, not throughput-bound: expire reads
-        # after 100 ms, batch 8 requests, and prefer reads over writes (4:1).
-        # Save originals once so tune_restore() can put the stock cfq knobs back.
-        if [ "$cur_s" = deadline ]; then
-            _ta_isd=/sys/block/mmcblk0/queue/iosched
-            if [ -d "$_ta_isd" ]; then
-                [ -f "$W/iosched.deadline.state" ] || {
-                    for k in read_expire write_expire writes_starved fifo_batch; do
-                        [ -r "$_ta_isd/$k" ] && echo "$k $(cat "$_ta_isd/$k")"
-                    done > "$W/iosched.deadline.state"
-                }
-                _ta_ok=0
-                [ -w "$_ta_isd/read_expire" ] && echo 100 > "$_ta_isd/read_expire" 2>/dev/null && _ta_ok=1 || true
-                [ -w "$_ta_isd/write_expire" ] && echo 5000 > "$_ta_isd/write_expire" 2>/dev/null && _ta_ok=1 || true
-                [ -w "$_ta_isd/writes_starved" ] && echo 4 > "$_ta_isd/writes_starved" 2>/dev/null && _ta_ok=1 || true
-                [ -w "$_ta_isd/fifo_batch" ] && echo 8 > "$_ta_isd/fifo_batch" 2>/dev/null && _ta_ok=1 || true
-                [ "$_ta_ok" = 1 ] && t "io: deadline iosched read_expire=100 write_expire=5000 writes_starved=4 fifo_batch=8"
-            fi
+            echo deadline > "$sf" 2>/dev/null && t "io: mmcblk0 scheduler=deadline (was $cur_s)"
         fi
     fi
     return 0
@@ -267,17 +242,6 @@ tune_restore() {
             [ -w "$ig/$k" ] && echo "$v" > "$ig/$k" 2>/dev/null || true
         done < "$W/cpufreq.interactive.state"
         rm -f "$W/cpufreq.interactive.state"
-    fi
-    # Restore deadline's own knobs before switching the scheduler back: once the
-    # scheduler is cfq, /sys/block/mmcblk0/queue/iosched/ no longer exposes them.
-    if [ -f "$W/iosched.deadline.state" ]; then
-        isd=/sys/block/mmcblk0/queue/iosched
-        while read -r k v; do
-            case "$k" in read_expire|write_expire|writes_starved|fifo_batch) ;; *) continue ;; esac
-            case "$v" in ''|*[!0-9]*) continue ;; esac
-            [ -w "$isd/$k" ] && echo "$v" > "$isd/$k" 2>/dev/null || true
-        done < "$W/iosched.deadline.state"
-        rm -f "$W/iosched.deadline.state"
     fi
     if [ -f "$W/iosched.state" ] && [ -w /sys/block/mmcblk0/queue/scheduler ]; then
         cat "$W/iosched.state" > /sys/block/mmcblk0/queue/scheduler 2>/dev/null || true
@@ -332,10 +296,8 @@ weread_fg_protect() {
 # Drop duplicate vfat backing page cache for veradroid-sys.img on 4.1 kernel.
 # Runs inline inside watchdog() on every awake 30s tick. The interval tightens to
 # CACHE_DEDUP_PRESSURE_S under low MemFree, and drops defer during an active page
-# turn unless memory is already at the emergency floor. A comfortable MemAvailable
-# skips the drop entirely (the sys.img cache is not what is pressuring RAM).
-# Uptime/MemFree/MemAvailable reads use zero forks; DEDUP_UPTIME/DEDUP_MEMINFO
-# keep the path testable on the host.
+# turn unless memory is already at the emergency floor. Uptime/MemFree reads use
+# zero forks; DEDUP_UPTIME/DEDUP_MEMINFO keep the path testable on the host.
 dedup_tick() {
     [ -f "$W/dedup.off" ] && return 0
     [ "${CACHE_DEDUP:-1}" = 1 ] && [ -x "$VD/bin/vdloopdio" ] && [ -f "$SYSTEM_IMG" ] || return 0
@@ -343,30 +305,13 @@ dedup_tick() {
     _dt_now=${_dt_now%%.*}
     case "$_dt_now" in ''|*[!0-9]*) _dt_now=0 ;; esac
     _dt_free=0
-    _dt_avail=0
     _dt_mi=${DEDUP_MEMINFO:-/proc/meminfo}
     if [ -r "$_dt_mi" ]; then
         while read -r _mk _mv _; do
-            case "$_mk" in
-                MemFree:) _dt_free=$_mv ;;
-                MemAvailable:) _dt_avail=$_mv; break ;;
-            esac
+            case "$_mk" in MemFree:) _dt_free=$_mv; break ;; esac
         done < "$_dt_mi"
     fi
     case "$_dt_free" in ''|*[!0-9]*) _dt_free=0 ;; esac
-    case "$_dt_avail" in ''|*[!0-9]*) _dt_avail=0 ;; esac
-    # Plenty of available RAM: do not evict veradroid-sys.img backing pages, which
-    # would throw away hot .oat/framework pages for no reclaim gain. An unreadable
-    # MemFree (0) falls through to the normal quiet-guarded path, and 0/invalid
-    # CACHE_DEDUP_AVAIL_KB disables the skip entirely.
-    _dt_avail_lim=${CACHE_DEDUP_AVAIL_KB:-98304}
-    case "$_dt_avail_lim" in ''|0|*[!0-9]*) _dt_avail_lim=0 ;; esac
-    if [ "$_dt_avail_lim" -gt 0 ] &&
-        [ "$_dt_avail" -ge "$_dt_avail_lim" ] &&
-        [ "$_dt_free" -gt 0 ] &&
-        [ "$_dt_free" -ge "${CACHE_DEDUP_FREE_KB:-28672}" ]; then
-        return 0
-    fi
     _dt_int=${CACHE_DEDUP_S:-30}
     if [ "$_dt_free" -gt 0 ] && [ "$_dt_free" -lt "${CACHE_DEDUP_FREE_KB:-28672}" ]; then
         _dt_int=${CACHE_DEDUP_PRESSURE_S:-15}
