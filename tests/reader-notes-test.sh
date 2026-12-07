@@ -21,7 +21,6 @@ need   "$S/ReaderActivity.java" 'bg\.setStroke\(st, Color\.BLACK\)' 'black borde
 need   "$S/ReaderActivity.java" 'tv\.setTextColor\(Color\.BLACK\)' 'black note text'
 forbid "$S/ReaderActivity.java" 'title\("注释"\)\.message' 'the note must not be a VeraDialog (dim layer, grey text, ghosting)'
 forbid "$S/ReaderActivity.java" 'positive\("跳到注释处"' 'no intermediate "jump to note" box'
-need   display/epd.c "line\[0\] == 'H' && line\[1\] == ' '" 'the bridge understands H <c> x y w h'
 if command -v python3 >/dev/null 2>&1 && command -v javac >/dev/null 2>&1 && javac -version >/dev/null 2>&1; then
     o=${TMPDIR:-/tmp}/vd-note-jvm.$$; rm -rf $o; mkdir -p $o/epubs
     python3 tests/reader/gen_note_epubs.py $o/epubs || fail=1

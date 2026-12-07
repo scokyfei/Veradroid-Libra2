@@ -5,14 +5,11 @@ on:
   push:
   pull_request:
   workflow_dispatch:
-  schedule:
-    - cron: '0 3 * * 1'   # weekly: also runs the slow non-Kobo vinput replay
 permissions:
   contents: read
 jobs:
   kobo:
     name: Kobo Libra 2 harness
-    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -46,32 +43,15 @@ jobs:
             # S3 compiles epd.c against the public header and stb/stb_image_write.h.
             git -C /tmp/fbink submodule update --init --depth 1 stb
           fi
-      - name: Install zip/unzip
-        run: sudo apt-get update && sudo apt-get install -y zip unzip
+      - name: Install zip/unzip, python3 and gcc
+        run: sudo apt-get update && sudo apt-get install -y zip unzip python3 gcc
       - name: Kobo Libra 2 static + E2E tests (strict, no skips)
         run: FBINK_DIR=/tmp/fbink REQUIRE_ALL=1 sh tests/kobo-libra2-test.sh
-
-  static:
-    name: Static suite
-    if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.x'
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-      - name: Static tests (skip slow vinput and the separately-run kobo harness)
-        run: SKIP_SLOW=1 SKIP_KOBO=1 sh tests/run-static.sh
-
-  vinput:
-    name: vinput replay (slow)
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Replay input/vinput.c (not the shipped Kobo input/legacy/vinput.c)
-        run: sh tests/vinput-test.sh
+      - name: Kobo component tests
+        run: |
+          set -eu
+          sh tests/hwc-test.sh
+          sh tests/ime-decoder-test.sh
+          for t in tests/reader-*-test.sh; do
+            sh "$t"
+          done

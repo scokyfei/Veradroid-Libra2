@@ -1,112 +1,109 @@
 # 第三方组件
 
-本文列出 VeraDroid 的安装包和本仓库里带有、链接或分发的第三方组件，以及它们的许可和源码获取方式。
+本文列出 VeraDroid 的 Kobo Libra 2 安装包和本仓库里带有、链接或分发的第三方组件，以及它们的许可和源码获取方式。
 VeraDroid 自己的代码是 GPL-3.0-or-later（见 `LICENSE`）。
-本仓库只含源码：预编译二进制、APK、字体和系统镜像不入库，下表“在哪里”一栏指安装包里的位置（安装包版本：PW6 0.92 / k49 1.00 / legacy 0.8.5）。
+本仓库只含源码：预编译二进制、APK、字体和系统镜像不入库，下表“在哪里”一栏指 Kobo Libra 2 安装包里的位置。
 
-标注“未确认”的条目是维护者还没核实的信息，不要当作结论。发现错误请提 issue。
+发现错误请提 issue。
 
 ## 一览
 
 | 组件 | 版本 | 许可 | 在哪里 | 形式 |
 |---|---|---|---|---|
-| FBInk | v1.25.0-543-g886f25f + 本地补丁 | GPL-3.0-or-later | `bin/fbink`；静态链接进 `veradroid-epd` | 静态二进制 |
-| slirp4netns | v1.3.7 | GPL-2.0-or-later | `bin/slirp4netns`（来源见 `third_party/README.md`） | 官方静态二进制，未修改 |
-| GNU C 库（glibc） | 2.23（Ubuntu 16.04）/ 2.19（Ubuntu 14.04） | LGPL-2.1-or-later | 静态链接进全部自编宿主程序 | 静态链接 |
-| GCC 运行库（libgcc） | GCC 5.4 / 4.8 | GPL-3.0-or-later + GCC 运行库例外 | 同上 | 静态链接 |
+| FBInk | v1.25.0（未修改上游） | GPL-3.0-or-later | `bin/fbink`、`bin/fbdepth`、`bin/fbink-img`；静态编入 `veradroid-epd` | `veradroid-epd` 由 `tools/kobo/build-kobo-bin.sh` 编入；CLI 工具由上游 Kobo 构建经 `EXTRA_BIN_DIR` 打入安装包 |
+| e2fsprogs（e2fsck、mke2fs、resize2fs） | 1.47.1 | GPL-2.0-only（库部分 LGPL-2.1 / BSD / MIT） | `bin/e2fsck`、`bin/mke2fs`、`bin/resize2fs`（系统镜像创建与扩容） | 官方源码 tarball 静态编译，未修改；可用 `tools/kobo/build-kobo-bin.sh`（`E2FSPROGS_TAR`）重编，未设时回退 `LEGACY_DIR/bin/` 预编译版 |
+| uMTP-Responder（umtprd） | v1.10.2 | GPL-3.0-or-later | `bin/umtprd`（USB MTP 传书模式） | 未修改上游预编译静态二进制，由 `LEGACY_DIR/bin/` 打入安装包 |
 | AOSP | android-7.1.1_r61 | 主要是 Apache-2.0，另有多种许可 | `rootfs.tar.gz`、`libandroid_runtime.so` | 编译产物（带本项目补丁） |
-| Mozilla 根证书 | 构建时的版本 | MPL-2.0 | 补进 rootfs 的 `/system/etc/security/cacerts` | 数据文件 |
-| 霞鹜文楷 LXGW WenKai | 1.510 | SIL OFL 1.1 | `fonts/LXGWWenKai-Regular.ttf`（构建时从上游下载） | 字体文件，未修改 |
-| pinyin-data、phrase-pinyin-data、jieba 词频 | 构建时的版本 | MIT | `android/packages/VeraIME/assets/pinyin.tsv` | 提取后的数据 |
-| Dropbear SSH | 2026.92（KOReader 构建） | MIT 式（含少量其他宽松许可） | 单独发布的 SSH 调试包 | 预编译二进制 |
-| e2fsprogs（e2fsck、resize2fs） | 1.47.1 | GPL-2.0-only（库部分 LGPL-2.1 / BSD / MIT） | `bin/e2fsck`、`bin/resize2fs`（调整系统镜像大小） | 官方源码 tarball 的静态编译，未修改；构建脚本 `tools/cross/build-e2fs.sh` |
-| Linux binder 驱动及其头文件 | AOSP `kernel/common` `deprecated/android-3.0`；NXP `rel_imx_3.0.35_4.1.0_ga_caf` | GPL-2.0-only | 老机型的外挂内核模块（由 `tools/kmod/` 构建，未入库） | 内核模块 |
+| Linux 内核模块 | 4.1.15（Kobo Libra 2 GPL 内核源码） | GPL-2.0-only | 安装包的 `kmod/`（`.ko` 不入库） | binder、ashmem、fuse、zram、tun、uinput 等内置或树外模块 |
+| musl libc | Zig 0.13.0 构建时版本 | MIT | 静态链接进自编 Kobo 宿主程序 | `arm-linux-musleabihf` 静态链接 |
+| glibc / GCC 运行库（libgcc） | 基础二进制构建时版本 | LGPL-2.1-or-later / GPL-3.0-or-later + GCC 运行库例外 | 预编译基础二进制 | 动态或静态链接 |
+| Mozilla 根证书 | 构建时版本 | MPL-2.0 | 补进 rootfs 的 `/system/etc/security/cacerts` | 数据文件 |
+| 霞鹜文楷 LXGW WenKai | 1.510 | SIL OFL 1.1 | `fonts/LXGWWenKai-Regular.ttf`（安装包；许可文本 `fonts/OFL.txt`） | 字体文件，未修改 |
+| pinyin-data、phrase-pinyin-data、jieba 词频 | 上游数据；当前字典由 libime / fcitx5 数据生成 | MIT（上游）/ LGPL-2.1-or-later（当前字典，见 `android/packages/VeraIME/assets/NOTICE-pinyin.txt`） | VeraIME 的 `assets/pinyin.dat` | 提取后的数据 |
+| BusyBox | Kobo 固件自带 | GPL-2.0-only | Kobo 系统的 `ash` | 系统工具 |
 
-不随安装包分发、只在开发时使用的：eink-emulator（QEMU，测试用）、Docker 构建镜像里的 Ubuntu 软件包（以各自的许可为准）。
-
-**busybox**：本项目不带 busybox。宿主脚本使用 Kindle 固件自带的 busybox / 系统工具；Android 一侧是 AOSP 自带的 toybox 和 mksh。
+不随安装包分发、只在开发时使用的：eink-emulator（QEMU，测试用）、CI 里的 Zig / JDK / FBInk 检出（以各自的许可为准）。
 
 ## 详细说明
 
 ### FBInk（GPL-3.0-or-later）
 
-- 上游：https://github.com/NiLuJe/FBInk ，提交 `886f25f`（`v1.25.0-543-g886f25f`）。
-- 本地补丁：`patches/fbink-state-dump-args.patch`。上游 `fbink_state_dump()` 在非 Kobo 构建上少传一个参数，`fbink -e` 在 Kindle 上会段错误；补丁补上这个参数。
-- 用法：独立的 `fbink` 静态二进制（开机画面、状态文字），以及 `display/epd.c` 静态链接 `libfbink.a`（编译时 `MINIMAL=1 IMAGE=1 DRAW=1`）。
-  因此 `veradroid-epd` 整体按 GPL-3.0-or-later 分发。
-- FBInk 源码里自带了一些第三方代码（图像解码、字体等），许可见 FBInk 仓库里的说明文件；本项目没有逐个核对，属于**未确认**。
-- 对应源码：上游提交 + 本仓库的补丁 + `display/epd.c`。
+- 上游：https://github.com/NiLuJe/FBInk ，基准版本 `v1.25.0`；本项目不修改上游源码。
+- 构建与来源：
+  - `veradroid-epd`：由 `tools/kobo/build-kobo-bin.sh` 用 Zig `arm-linux-musleabihf` 将 `display/legacy/epd.c` 与上游 `fbink.c`（`-DFBINK_FOR_KOBO`）一起静态编译。
+  - `bin/fbink`、`bin/fbdepth`、`bin/fbink-img`：未修改的上游 Kobo 构建 CLI 工具，打包时由 `tools/kobo/build-release.sh` 从 `EXTRA_BIN_DIR` 复制进安装包。
+- 因此 `veradroid-epd` 与上述 CLI 工具均按 GPL-3.0-or-later 分发；FBInk 自带的图像解码/字体等第三方代码许可见上游仓库说明。
+- 对应源码：上游 `NiLuJe/FBInk` `v1.25.0` + 本仓库的 `display/legacy/epd.c` 与构建脚本。
 
-### slirp4netns（GPL-2.0-or-later）
+### e2fsprogs（GPL-2.0-only）
 
-- 来源：https://github.com/rootless-containers/slirp4netns/releases/tag/v1.3.7 官方发布的 armv7l 静态二进制，未修改。
-  SHA-256 `91b54c16e093208b40e93f8e13bcbaf932016b800895f245c1f62bd711c753f5`（见 `third_party/README.md`）。
-- 对应源码：https://github.com/rootless-containers/slirp4netns/archive/refs/tags/v1.3.7.tar.gz
-- 这个静态二进制还包含 libslirp（BSD-3-Clause）以及上游构建时静态链接的其他库（据上游的构建脚本应包括 glib、libcap、libseccomp 等，
-  多为 LGPL-2.1-or-later）。具体清单以上游的发布构建脚本为准，本项目**未逐个确认**。
+- 上游：https://e2fsprogs.sourceforge.net/ ，版本 1.47.1，未打补丁。
+- 构建与回退：`tools/kobo/build-kobo-bin.sh` 在设置 `E2FSPROGS_TAR` 时解压官方 tarball，用 Zig 交叉编译出静态的 `mke2fs`、`e2fsck`、`resize2fs`；未设置时 `tools/kobo/build-release.sh` 回退使用 `LEGACY_DIR/bin/` 中同版本未修改的静态预编译二进制。
+- 对应源码 = 官方 1.47.1 tarball + 本仓库的构建脚本。
 
-### glibc 和 GCC 运行库
+### uMTP-Responder / umtprd（GPL-3.0-or-later）
 
-宿主程序（`veradroid-epd`、`veradroid-input`、`pivot_init`、`slirpctl`、`vdlmk`、`vdshutwatch`、`vdxattr`、蓝牙相关小程序）用 Ubuntu 的交叉工具链
-静态编译：新机型是 Ubuntu 16.04 的 GCC 5.4 + glibc 2.23，老机型是 `tools/cross/Dockerfile.legacy`（GCC 5 + Ubuntu 14.04 的 glibc 2.19）；
-部分程序由 GCC 4.8 编译（二进制里的编译器标记）。glibc 是 LGPL-2.1-or-later：因为本项目全部源码公开，用户可以用自己修改过的 glibc 重新链接。
-glibc 源码可从 Ubuntu 的源码包获取（`apt-get source glibc`，对应发行版本）或 https://www.gnu.org/software/libc/ 。
+- 上游：https://github.com/viveris/uMTP-Responder ，版本 `v1.10.2`，未修改。
+- 用途：安装包 `bin/umtprd`（由 `tools/kobo/build-release.sh` 从 `LEGACY_DIR/bin/` 打入），用于 Android 运行时的 USB MTP 文件传输。
+- 对应源码：上游 `v1.10.2` 源码发布包。
 
 ### AOSP 7.1.1（Apache-2.0 等）
 
 - 基础：`android-7.1.1_r61`，https://android.googlesource.com/ （`repo init -b android-7.1.1_r61`）。
 - 本项目的改动全部在 `android/`：设备配置 `android/device/veradroid/`、整文件覆盖 `android/overlay/`（沿用被覆盖文件原来的许可，例如
-  `gralloc/framebuffer.cpp` 是 Apache-2.0）、精确字符串替换的小补丁 `android/small-patches.py`。
+  `android/overlay/hardware/libhardware/modules/gralloc/framebuffer.cpp` 是 Apache-2.0）、精确字符串替换的小补丁 `android/small-patches.py`。
 - 系统镜像（安装包里的 `rootfs.tar.gz`）和 `libandroid_runtime.so` 是由上述源码编译出的。AOSP 由许多项目组成，许可各不相同，
-  其中有 GPL / LGPL 的组件（例如 iptables 等用户态工具，以构建产物里的 `NOTICE` 文件为准，**未逐个确认**）。
+  其中有 GPL / LGPL 的组件（例如 iptables 等用户态工具，以构建产物里的 `NOTICE` 文件为准）。
   分发系统镜像时，源码提供方式是：AOSP 上游标签 + 本仓库 `android/` 下的全部补丁。
 - 镜像使用 AOSP 自带的测试签名密钥（`build/target/product/security/`），见 `SECURITY.md`。
-- rootfs 里额外加入了当前的 Mozilla 根证书（MPL-2.0），因为 2016 年的根证书已过期或缺失。来源和时间点由构建者决定（`android/mk-rootfs.sh` 读取 `cacerts-extra/`）。
+- `android/mk-rootfs.sh` 会把 Mozilla 根证书补进 rootfs 的 `/system/etc/security/cacerts`（MPL-2.0）。
+
+### Kobo Libra 2 内核模块（GPL-2.0-only）
+
+- Kobo Libra 2 的 stock 内核是 4.1.15，带 `CONFIG_MODVERSIONS=y`。binder、ashmem、fuse、zram、tun、uinput 等按内核配置内置，
+  或由树外模块提供；树外模块以 Kobo 发布的 4.1.15 GPL 内核源码为基准编译。
+- 模块加载与设备节点处理见 `host/kobo/boot/lib/kmod.sh`；编出的 `.ko` 未入库，也不包含任何 Kobo 或 Amazon 的专有二进制。
+- 内核模块受 GPL-2.0-only 约束；对应源码是 Kobo 发布的 4.1.15 GPL 内核源码加本仓库的模块源码/配置。
+
+### musl libc、glibc 与 GCC 运行库
+
+- Kobo 宿主程序（`veradroid-epd`、`veradroid-input`、`pivot_init`、`vdlmk`、`vdloopdio`、`vdmkswap`、`vdsqueeze`、`vdnocap`、
+  `vdwdhold`、`vdwifiscan`、`vdbtkeys` 等）由 Zig 0.13.0 以 `arm-linux-musleabihf` 静态链接 musl libc；musl 是 MIT 许可，
+  源码：https://musl.libc.org/ 。
+- 预编译的基础二进制可能动态或静态链接 glibc / libgcc：glibc 是 LGPL-2.1-or-later，libgcc 是 GPL-3.0-or-later 加 GCC 运行库例外。
+  对应源码可从所用工具链的发行版源码包获取，或见 https://www.gnu.org/software/libc/ 与 https://gcc.gnu.org/ 。
 
 ### 霞鹜文楷（SIL OFL 1.1）
 
 - 上游：https://github.com/lxgw/LxgwWenKai ，字体内名称表写明版本 1.510（2025-01-16）。它基于 Klee One（同为 OFL 1.1）。
 - 许可文本：`fonts/OFL.txt`（安装包里在 `fonts/OFL.txt`）。字体未修改，按 OFL 要求和许可文本一起分发；本仓库不带字体文件本身，构建时从上游下载。
 
-### VeraIME 拼音数据（MIT）
+### VeraIME 拼音数据
 
-`android/packages/VeraIME/assets/pinyin.tsv` 由 `tools/gen_dict.py` 从以下 MIT 项目提取字、词、拼音和词频生成，说明见 `assets/NOTICE-pinyin.txt`：
+- `tools/ime/gen_pinyin_dict.py` 生成 VeraIME 的 `assets/pinyin.dat`；当前数据来自 libime / fcitx5 的 dict 与语言模型，
+  完整来源、版本、SHA-256 和 LGPL-2.1-or-later 许可写在 `android/packages/VeraIME/assets/NOTICE-pinyin.txt`。
+- 早期的 pinyin-data、phrase-pinyin-data、jieba 词频来源（MIT）保留为上游出处说明。
+- 发布 APK 时应按 `android/packages/VeraIME/assets/NOTICE-pinyin.txt` 保留完整许可文本。
 
-- https://github.com/mozillazg/pinyin-data
-- https://github.com/mozillazg/phrase-pinyin-data
-- https://github.com/fxsjy/jieba
+### Kobo BusyBox（GPL-2.0-only）
 
-MIT 许可要求保留版权声明：发布 APK 时应把这三个项目的 LICENSE 文本放进 `NOTICE-pinyin.txt` 或单独的文件（目前只列了项目地址，待补全）。
+- 宿主脚本运行在 Kobo 固件自带的 BusyBox `ash` 上；本项目不打包 busybox，也不修改 Kobo 系统分区里的 busybox。
+- Android 一侧使用 AOSP 自带的 toybox 和 mksh。
 
-### Dropbear（MIT 式）
+### Mozilla 根证书（MPL-2.0）
 
-- SSH 调试包里的 `dropbear` 是 KOReader 为 Kindle 构建的版本（二进制标识 `dropbear_2026.92 (KOReader)`），动态链接。
-- 上游：https://github.com/mkj/dropbear （许可见其 `LICENSE`：主体 MIT 式，部分文件来自 libtomcrypt / libtommath 等，属公有领域或宽松许可）；
-  KOReader 的构建方式见 https://github.com/koreader/koreader-base 。
-- 只在调试用的 SSH 包里，不在主安装包里；本仓库不带这个二进制。
-
-### 老机型的内核模块（GPL-2.0-only）
-
-`tools/kmod/build-binder.sh`、`build.sh` 用 AOSP `kernel/common` 的 binder 驱动、NXP i.MX 内核头文件和 kernel.org 源码，为没有 binder / tun / uinput
-的 Kindle 内核编外挂模块。这些模块和 `tools/kmod/vd_compat.h`、`vd_uaccess.h`（编进模块的胶水代码）都受内核的 GPL-2.0-only 约束；
-因此这两个头文件没有加本项目的 GPL-3.0 标识，按 GPL-2.0-only 提供。编出的 `.ko` 未入库。
-
-### e2fsprogs（GPL-2.0-only）
-
-- 上游：https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.1/e2fsprogs-1.47.1.tar.gz ，未打补丁。
-- 构建：`tools/cross/build-e2fs.sh`（Docker 交叉编译镜像 `vdcross-legacy:gcc5-glibc219`，静态链接，`-Os`）。脚本会打印 tarball 的 SHA-256。
-- 对应源码 = 上面的 tarball + 这个构建脚本。
+- 来源：https://curl.se/docs/caextract.html （构建时版本）。
+- 用途：补进 Android 系统镜像的 `/system/etc/security/cacerts`，因为 2016 年的根证书已过期或缺失。许可文本按 MPL-2.0 随镜像分发。
 
 ### 自编的 hwcomposer 和系统库
 
 - 安装包里的 `bin/hwcomposer.kindle.so` 由 `android/hwcomposer/hwc_kindle.c` 编出（本项目自己的代码）；
   `libandroid_runtime.so` 是 AOSP 7.1.1 的 `libandroid_runtime` 加本项目补丁（`android/overlay/`、`android/small-patches.py`）。
-- 不包含亚马逊的任何文件：仓库里没有亚马逊固件、内核镜像、内核模块（`.ko`）或从固件里提取的库。
-  需要亚马逊内核 GPL 源码的步骤（`tools/kmod/build-*.sh`）要求使用者自己下载 `Kindle_src_*.tar.gz`。
+- 不包含 Kobo 或 Amazon 的任何专有文件：仓库里没有其固件、内核镜像、内核模块（`.ko`）或从固件里提取的库。
 
 ## GPL 组件的源码提供方式
 
-本项目分发的 GPL 二进制有 FBInk、显示桥 `veradroid-epd`、slirp4netns、e2fsprogs，以及（老机型的）内核模块；系统镜像里另有 AOSP 自带的 GPL 用户态组件。
+本项目分发的 GPL 二进制有 FBInk、显示桥 `veradroid-epd`、e2fsprogs、`umtprd`，以及 Kobo Libra 2 的内核模块；系统镜像里另有 AOSP 自带的 GPL 用户态组件。
 做法：
 
 1. 每个发布的安装包都对应一个公开的 git 标签，本仓库包含全部自有源码、构建脚本和补丁。
@@ -115,5 +112,5 @@ MIT 许可要求保留版权声明：发布 APK 时应把这三个项目的 LICE
 
 ## 其他资源
 
-- `host/*/boot/poems.txt`：开机画面显示的古诗文名句，作者均为古代人物，属公有领域。
+- `host/kobo/boot/poems.txt`：开机画面显示的古诗文名句，作者均为古代人物，属公有领域。
 - 界面图标由 `VeraHome` 的 `Icons.java` 用代码绘制，不含第三方图标。

@@ -22,8 +22,8 @@ for mode in ok nofb2; do
     "$T/run" "$T/kfb" $mode || rc=1
     [ $mode = nofb2 ] && [ -e "$T/kfb/fb2" ] && { echo "FAIL nofb2: the module created page 2"; rc=1; }
 done
-# the bridges must announce page 2 (display/epd.c creates fb2.ok next to its shared buffer)
-grep -q '"/fb2.ok"' "$R/display/epd.c" || { echo "FAIL display/epd.c does not create fb2.ok"; rc=1; }
+# the bridges must announce page 2 (display/legacy/epd.c creates fb2.ok next to its shared buffer)
+grep -q '"/fb2.ok"' "$R/display/legacy/epd.c" || { echo "FAIL display/legacy/epd.c does not create fb2.ok"; rc=1; }
 # every host ships the module built from this source: same version string as the source's dump line
 for so in "$R"/host/*/bin/hwcomposer.kindle.so; do
     [ -e "$so" ] || continue    # built modules are not in the source tree

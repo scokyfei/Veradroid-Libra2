@@ -1,4 +1,0 @@
-LXGW WenKai (霞鹜文楷)
-Copyright (c) 2021-2025 LXGW and contributors.
-Licensed under the SIL Open Font License, Version 1.1.
-https://github.com/lxgw/LxgwWenKai

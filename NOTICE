@@ -9,32 +9,41 @@ licence decision, see THIRD_PARTY.md. This repository contains source code
 only; prebuilt binaries, APKs, fonts and system images are not included.
 
 VeraDroid is an independent project. It is not affiliated with, endorsed by or
-sponsored by Amazon. "Kindle" is a trademark of Amazon.com, Inc. or its
-affiliates. This repository contains no Amazon firmware, kernel image, kernel
-module or other file extracted from Amazon software.
+sponsored by Rakuten Kobo Inc. or Amazon. "Kobo" is a trademark of Rakuten
+Kobo Inc. "Kindle" is a trademark of Amazon.com, Inc. or its affiliates. This
+repository contains no proprietary Kobo or Amazon firmware, kernel image,
+kernel module or other file extracted from Kobo or Amazon software.
 
 Third-party components that are bundled, linked or built from, with their
 licences, versions and the place to get the corresponding source:
 
-  FBInk (v1.25.0-543-g886f25f + patches/fbink-state-dump-args.patch)
+  FBInk v1.25.0 (unmodified upstream; compiled into veradroid-epd via
+  tools/kobo/build-kobo-bin.sh, standalone Kobo CLI tools fbink/fbdepth/fbink-img
+  provided via EXTRA_BIN_DIR during release packaging)
       GPL-3.0-or-later   https://github.com/NiLuJe/FBInk
-  slirp4netns v1.3.7 (unmodified static binary; contains libslirp, BSD-3-Clause)
-      GPL-2.0-or-later   https://github.com/rootless-containers/slirp4netns
-  e2fsprogs 1.47.1 (e2fsck, resize2fs; unmodified)
+  e2fsprogs 1.47.1 (e2fsck, mke2fs, resize2fs; unmodified, built via
+  tools/kobo/build-kobo-bin.sh E2FSPROGS_TAR or prebuilt in LEGACY_DIR/bin)
       GPL-2.0-only       https://e2fsprogs.sourceforge.net/
-  Dropbear SSH (KOReader build, debugging package only)
-      MIT-style          https://github.com/mkj/dropbear
-  Android Open Source Project, android-7.1.1_r61 (system image, libandroid_runtime.so)
+  uMTP-Responder (umtprd) v1.10.2 (unmodified USB MTP responder in LEGACY_DIR/bin)
+      GPL-3.0-or-later   https://github.com/viveris/uMTP-Responder
+  Android Open Source Project, android-7.1.1_r61 (rootfs.tar.gz,
+  libandroid_runtime.so)
       Apache-2.0 and others   https://source.android.com/
-  Linux binder driver (external module for old kernels, built on demand, not shipped)
-      GPL-2.0-only       https://android.googlesource.com/kernel/common
-  glibc / libgcc (statically linked into the host programs)
+  Linux kernel modules (binder, ashmem, fuse, zram, tun, uinput; built
+  out-of-tree against the Kobo Libra 2 4.1.15 GPL kernel source)
+      GPL-2.0-only       https://www.kernel.org/
+  musl libc (statically linked via Zig arm-linux-musleabihf into Kobo host
+  binaries)
+      MIT                https://musl.libc.org/
+  glibc / libgcc (where linked in prebuilt base binaries)
       LGPL-2.1-or-later / GPL-3.0-or-later with the GCC runtime library exception
-  LXGW WenKai 1.510 (fonts/LXGWWenKai-Regular.ttf in the packages, see fonts/OFL.txt)
+  LXGW WenKai 1.510 (fonts/LXGWWenKai-Regular.ttf in the packages, see
+  fonts/OFL.txt)
       SIL OFL 1.1        https://github.com/lxgw/LxgwWenKai
-  pinyin-data, phrase-pinyin-data, jieba (data extracted into VeraIME's pinyin.tsv)
-      MIT                see android/packages/VeraIME/assets/NOTICE-pinyin.txt
-  Mozilla CA certificate bundle (added to the Android image)
+  pinyin-data, phrase-pinyin-data, jieba (see
+  android/packages/VeraIME/assets/NOTICE-pinyin.txt)
+      MIT
+  Mozilla CA certificate bundle
       MPL-2.0            https://curl.se/docs/caextract.html
 
 Full details, build recipes and source offers: THIRD_PARTY.md.
