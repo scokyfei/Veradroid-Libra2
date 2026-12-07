@@ -391,12 +391,144 @@ appdata_owner_fix() {
     return 0
 }
 
+# Free KiB on the filesystem holding $1; 0 when df is unavailable (fail safe).
+vd_free_kb() {
+    df -Pk "$1" 2>/dev/null | awk 'END { print $4 + 0 }'
+}
+
+# /data/media/0/Fonts must stay on the shared ext4 /data tree: Kobo mounts the
+# VFAT /mnt/onboard with dmask=0022 and ignores chmod, so a bind-mounted
+# $VD/fonts would stay 0755 root:root and VeraHome (u0_a4) could never create or
+# delete fonts there. Seed the store from $VD/fonts once, then let Android own
+# it. $VD/fonts is import-once per boot: seeded names live in
+# $SYS/data/.vd-fonts-seeded (outside the 0777 dir) and a recorded name is never
+# re-copied, so user deletions and edits are respected.
+fonts_dir_prepare() {
+    mkdir -p "$SYS/data" || return 0
+    safe_path_no_symlink "$SYS/data" media/0/Fonts || { t "fonts: unsafe symlink in $SYS/data/media/0/Fonts"; return 0; }
+    # Android's init owns /data/media and /data/media/0: create the whole path
+    # with mkdir -p and only chmod Fonts itself. 0777 (not 1777) lets u0_a4
+    # delete root-seeded fonts, matching /data/media/0/Download.
+    mkdir -p "$SYS/data/media/0/Fonts" 2>/dev/null || true
+    [ -d "$SYS/data/media/0/Fonts" ] && [ ! -L "$SYS/data/media/0/Fonts" ] || return 0
+    chmod 777 "$SYS/data/media/0/Fonts" 2>/dev/null || true
+    [ -d "$VD/fonts" ] && [ ! -L "$VD/fonts" ] || return 0
+    fd_dst="$SYS/data/media/0/Fonts"
+    fd_log="$SYS/data/.vd-fonts-seeded"
+    [ -L "$fd_log" ] && return 0
+    # Stage temp files in a root-only 0700 dir on the same ext4 filesystem:
+    # never create .seed.*.tmp inside the app-writable 0777 Fonts dir, where a
+    # pre-planted symlink could hijack cp/chmod and overwrite a foreign file.
+    fd_stage="$SYS/data/.vd-fonts-stage"
+    if [ -L "$fd_stage" ] || ! mkdir -p "$fd_stage" 2>/dev/null || ! chmod 0700 "$fd_stage" 2>/dev/null; then
+        [ -L "$fd_stage" ] || rm -rf "$fd_stage" 2>/dev/null || true
+        return 0
+    fi
+    rm -f "$fd_stage"/.seed.* "$fd_stage"/.seed-meta.* 2>/dev/null || true
+    fd_floor=${FONTS_SEED_MIN_FREE_KB:-131072}
+    case "$fd_floor" in ''|*[!0-9]*) fd_floor=131072 ;; esac
+    for fd_src in "$VD/fonts"/*; do
+        [ -f "$fd_src" ] && [ ! -L "$fd_src" ] || continue
+        fd_n=${fd_src##*/}
+        case "$fd_n" in
+            *.ttf|*.otf|*.ttc|*.TTF|*.OTF|*.TTC) ;;
+            *) continue ;;
+        esac
+        # A real ext4 file is import-once: record it and never overwrite it
+        # (also preserves user edits). A symlink/dir is a blocked entry: leave it
+        # alone and do not record it, so removing it allows seeding later.
+        if [ -f "$fd_dst/$fd_n" ] && [ ! -L "$fd_dst/$fd_n" ]; then
+            grep -Fxq -e "$fd_n" "$fd_log" 2>/dev/null || printf '%s\n' "$fd_n" >> "$fd_log" 2>/dev/null || true
+            continue
+        fi
+        if [ -e "$fd_dst/$fd_n" ] || [ -L "$fd_dst/$fd_n" ]; then
+            continue
+        fi
+        grep -Fxq -e "$fd_n" "$fd_log" 2>/dev/null && continue
+        # Keep 128 MiB headroom on the shared ext4 image; a skipped font is not
+        # recorded so it can seed on a later boot once space is freed.
+        fd_kb=$(( ($(wc -c < "$fd_src" 2>/dev/null || echo 0) + 1023) / 1024 ))
+        fd_avail_kb=$(vd_free_kb "$SYS/data")
+        if [ "$fd_avail_kb" -lt $((fd_kb + fd_floor)) ] 2>/dev/null; then
+            t "fonts: skip seeding $fd_n (low ext4 space: ${fd_avail_kb}KB avail, need $((fd_kb + fd_floor))KB)"
+            continue
+        fi
+        rm -f "$fd_stage/.seed.$$.tmp" 2>/dev/null || true
+        if cp "$fd_src" "$fd_stage/.seed.$$.tmp" 2>/dev/null &&
+            chmod 644 "$fd_stage/.seed.$$.tmp" 2>/dev/null &&
+            [ ! -e "$fd_dst/$fd_n" ] && [ ! -L "$fd_dst/$fd_n" ] &&
+            mv -f "$fd_stage/.seed.$$.tmp" "$fd_dst/$fd_n" 2>/dev/null; then
+            if [ -f "$fd_dst/$fd_n" ] && [ ! -L "$fd_dst/$fd_n" ]; then
+                printf '%s\n' "$fd_n" >> "$fd_log" 2>/dev/null || true
+            fi
+        else
+            rm -f "$fd_stage/.seed.$$.tmp" 2>/dev/null || true
+        fi
+    done
+    # .store.json is import-once too. A real ext4 file is recorded; a
+    # symlink/dir is left alone without recording so it can be replaced later.
+    if [ -f "$fd_dst/.store.json" ] && [ ! -L "$fd_dst/.store.json" ]; then
+        grep -Fxq -e '.store.json' "$fd_log" 2>/dev/null || printf '%s\n' '.store.json' >> "$fd_log" 2>/dev/null || true
+    elif [ ! -e "$fd_dst/.store.json" ] && [ ! -L "$fd_dst/.store.json" ]; then
+        fd_src="$VD/fonts/.store.json"
+        if [ -f "$fd_src" ] && [ ! -L "$fd_src" ] &&
+            ! grep -Fxq -e '.store.json' "$fd_log" 2>/dev/null; then
+            rm -f "$fd_stage/.seed-meta.$$.tmp" 2>/dev/null || true
+            if cp "$fd_src" "$fd_stage/.seed-meta.$$.tmp" 2>/dev/null &&
+                chmod 666 "$fd_stage/.seed-meta.$$.tmp" 2>/dev/null &&
+                [ ! -e "$fd_dst/.store.json" ] && [ ! -L "$fd_dst/.store.json" ] &&
+                mv -f "$fd_stage/.seed-meta.$$.tmp" "$fd_dst/.store.json" 2>/dev/null; then
+                if [ -f "$fd_dst/.store.json" ] && [ ! -L "$fd_dst/.store.json" ]; then
+                    printf '%s\n' '.store.json' >> "$fd_log" 2>/dev/null || true
+                fi
+            else
+                rm -f "$fd_stage/.seed-meta.$$.tmp" 2>/dev/null || true
+            fi
+        fi
+    fi
+    rm -rf "$fd_stage" 2>/dev/null || true
+    return 0
+}
+
 SYSFONT_REF=../../dev/vdfont/system.ttf
 sysfont_host() {
     sf_n=${1##*/}
     case "$sf_n" in ''|.*|*..*) return 1 ;; esac
     case "${1%/*}" in
-        /data/media/0/Fonts|/sdcard/Fonts|/storage/emulated/0/Fonts) echo "$VD/fonts/$sf_n" ;;
+        /data/media/0/Fonts|/sdcard/Fonts|/storage/emulated/0/Fonts)
+            # Never follow a symlinked path component, and never silently fall
+            # back to $VD/fonts when the ext4 store is unsafe.
+            if [ -n "${SYS:-}" ]; then
+                for sf_p in "$SYS/data" "$SYS/data/media" "$SYS/data/media/0" \
+                            "$SYS/data/media/0/Fonts" "$SYS/data/media/0/Fonts/$sf_n"; do
+                    [ ! -L "$sf_p" ] || return 1
+                done
+                # Already imported: the ext4 copy is authoritative.
+                if [ -f "$SYS/data/media/0/Fonts/$sf_n" ]; then
+                    echo "$SYS/data/media/0/Fonts/$sf_n"
+                    return 0
+                fi
+                # Recorded as seeded means the user deleted it: never resurrect
+                # the VFAT seed copy. sysfont_ok later rejects the missing file.
+                if grep -Fxq -e "$sf_n" "$SYS/data/.vd-fonts-seeded" 2>/dev/null; then
+                    echo "$SYS/data/media/0/Fonts/$sf_n"
+                    return 0
+                fi
+                # Not imported yet (e.g. skipped for low ext4 space): keep using
+                # the VFAT source until a later boot has room to seed it.
+                if [ -f "$VD/fonts/$sf_n" ] && [ ! -L "$VD/fonts/$sf_n" ]; then
+                    echo "$VD/fonts/$sf_n"
+                    return 0
+                fi
+                # Store exists but this name never came from $VD/fonts: report
+                # the ext4 path so sysfont_ok rejects it cleanly.
+                if [ -d "$SYS/data/media/0/Fonts" ]; then
+                    echo "$SYS/data/media/0/Fonts/$sf_n"
+                    return 0
+                fi
+            fi
+            echo "$VD/fonts/$sf_n"
+            ;;
         /data/media/0/KoboFonts|/sdcard/KoboFonts|/storage/emulated/0/KoboFonts) echo "/mnt/onboard/fonts/$sf_n" ;;
         /data/media/0/KindleFonts|/sdcard/KindleFonts|/storage/emulated/0/KindleFonts) echo "/usr/local/Trolltech/QtEmbedded-4.6.2-arm/lib/fonts/$sf_n" ;;
         /system/fonts) echo "$R/system/fonts/$sf_n" ;;
@@ -415,15 +547,22 @@ sysfont_ok() {
     case " $sf_sp " in *" 66 76 61 72 "*|*" 43 46 46 32 "*) return 1 ;; esac
     return 0
 }
+# Drop the pinned ext4 system-font copy (created by sysfont_mount) whenever no
+# font is in use, so a stale 10-20 MB copy never lingers on the shared image.
+sysfont_pin_clear() {
+    [ -n "${SYS:-}" ] || return 0
+    [ -L "$SYS/data/.vd-sysfont" ] || rm -rf "$SYS/data/.vd-sysfont" 2>/dev/null || true
+}
 sysfont_prepare() {
     rm -rf "$W/sysfont"
-    case "${SYSTEM_FONT:-}" in ''|default|none) rm -f "$SYS/sysfont.try"; return 0 ;; esac
-    sf_src=$(sysfont_host "$SYSTEM_FONT") || { t "sysfont: ignored (not in a font folder): $SYSTEM_FONT"; return 0; }
+    case "${SYSTEM_FONT:-}" in ''|default|none) rm -f "$SYS/sysfont.try"; sysfont_pin_clear; return 0 ;; esac
+    sf_src=$(sysfont_host "$SYSTEM_FONT") || { t "sysfont: ignored (not in a font folder): $SYSTEM_FONT"; sysfont_pin_clear; return 0; }
     # 2 次开机保护：带着这个字体连续两次没等到 boot_completed（afterboot.sh 启动成功后删 sysfont.try），
     # 就记进 sysfont.bad，不再拿它赌白屏；用户重新选一次字体时 settings_apply 会清掉。
     if [ -f "$SYS/sysfont.bad" ] && [ ! -L "$SYS/sysfont.bad" ] &&
         [ "$(cat "$SYS/sysfont.bad" 2>/dev/null)" = "$SYSTEM_FONT" ]; then
         t "sysfont: $SYSTEM_FONT failed to boot twice before, using stock fonts (pick it again to retry)"
+        sysfont_pin_clear
         return 0
     fi
     sf_try=0
@@ -437,11 +576,12 @@ sysfont_prepare() {
             mv -f "$SYS/sysfont.bad.tmp.$$" "$SYS/sysfont.bad"
         rm -f "$SYS/sysfont.try"
         t "sysfont: Android did not finish booting twice with $SYSTEM_FONT, using stock fonts"
+        sysfont_pin_clear
         return 0
     fi
-    sysfont_ok "$sf_src" || { t "sysfont: $sf_src missing, unreadable, variable/CFF2 or not a font: stock fonts"; return 0; }
+    sysfont_ok "$sf_src" || { t "sysfont: $sf_src missing, unreadable, variable/CFF2 or not a font: stock fonts"; sysfont_pin_clear; return 0; }
     sf_xml=$R/system/etc/fonts.xml
-    [ -f "$sf_xml" ] || return 0
+    [ -f "$sf_xml" ] || { sysfont_pin_clear; return 0; }
     case "${sf_src##*.}" in
         ttc|TTC) sf_ext=ttc ;;
         otf|OTF) sf_ext=otf ;;
@@ -453,7 +593,7 @@ sysfont_prepare() {
     esac
     sf_name="system.$sf_ext"
     SYSFONT_REF="../../dev/vdfont/$sf_name"
-    mkdir -p "$W/sysfont" || return 0
+    mkdir -p "$W/sysfont" || { sysfont_pin_clear; return 0; }
     awk -v ref="$SYSFONT_REF" -v idx="$sf_idx" '
         function fam(attr) { return "    <family" attr ">\n        <font weight=\"400\" style=\"normal\"" idx ">" ref "</font>\n    </family>" }
         st == 0 && /<family[^>]*name="sans-serif"[ >\/]/ && !/<\/family>/ {
@@ -466,10 +606,10 @@ sysfont_prepare() {
         st == 1 { print; if (/<\/family>/) { st = 2; print fam(" lang=\"zh-Hans\""); print fam(" lang=\"zh-Hant\""); print fam(" lang=\"ja\"") } next }
         { print }
         END { if (st != 2) exit 1 }' "$sf_xml" > "$W/sysfont/fonts.xml" 2>/dev/null || {
-        rm -rf "$W/sysfont"; t "sysfont: could not rewrite fonts.xml, using stock fonts"; return 0
+        rm -rf "$W/sysfont"; t "sysfont: could not rewrite fonts.xml, using stock fonts"; sysfont_pin_clear; return 0
     }
     grep -q '</familyset>' "$W/sysfont/fonts.xml" || {
-        rm -rf "$W/sysfont"; t "sysfont: could not rewrite fonts.xml, using stock fonts"; return 0
+        rm -rf "$W/sysfont"; t "sysfont: could not rewrite fonts.xml, using stock fonts"; sysfont_pin_clear; return 0
     }
     chmod 644 "$W/sysfont/fonts.xml"
     printf '%s\n' "$sf_src" > "$W/sysfont/src"
@@ -494,14 +634,68 @@ sysfont_mount() {
     sf_dst="$R/dev/vdfont/$sf_name"
     mkdir -p "$R/dev/vdfont" && chmod 755 "$R/dev/vdfont" || return 0
     [ -f "$sf_src" ] && [ ! -L "$sf_src" ] || return 0
-    # Allowlist: only the writable Fonts dir is chmod'ed. Never invoke on the
-    # read-only Kobo onboard vfat or the stock firmware font tree.
+    # The font bind source. Ext4 /data/media/0/Fonts is writable by VeraHome
+    # (u0_a4) and umtprd, so it is never bind-mounted directly: an in-place
+    # rewrite of an mmap'ed font would SIGBUS zygote/apps. Pin a root-owned copy
+    # outside /data/media/0 first; a failed pin falls through to the tmpfs copy.
+    sf_bind_src=$sf_src
+    case "$sf_src" in
+        "$SYS/data/media/0/Fonts/"*)
+            [ ! -L "$SYS/data" ] && [ ! -L "$SYS/data/media" ] &&
+                [ ! -L "$SYS/data/media/0" ] && [ ! -L "$SYS/data/media/0/Fonts" ] &&
+                [ ! -L "$sf_src" ] || return 0
+            sf_bind_src=
+            sf_pin_dir="$SYS/data/.vd-sysfont"
+            if [ ! -L "$sf_pin_dir" ] && mkdir -p "$sf_pin_dir" 2>/dev/null &&
+                chmod 755 "$sf_pin_dir" 2>/dev/null; then
+                rm -f "$sf_pin_dir"/.pin.* 2>/dev/null || true
+                for sf_old in "$sf_pin_dir"/system.*; do
+                    [ -e "$sf_old" ] || [ -L "$sf_old" ] || continue
+                    [ "${sf_old##*/}" = "$sf_name" ] || rm -f "$sf_old" 2>/dev/null || true
+                done
+                sf_pin="$sf_pin_dir/$sf_name"
+                if [ -f "$sf_pin" ] && [ ! -L "$sf_pin" ] &&
+                    cmp -s "$sf_src" "$sf_pin" 2>/dev/null; then
+                    chmod 644 "$sf_pin" 2>/dev/null || true
+                    sf_bind_src=$sf_pin
+                else
+                    # Never follow a planted symlink/dir at the pin path.
+                    if [ -L "$sf_pin" ] || { [ -e "$sf_pin" ] && [ ! -f "$sf_pin" ]; }; then
+                        rm -rf "$sf_pin" 2>/dev/null || true
+                    fi
+                    sf_kb=$(( ($(wc -c < "$sf_src" 2>/dev/null || echo 0) + 1023) / 1024 ))
+                    sf_pin_floor=${SYSFONT_PIN_MIN_FREE_KB:-65536}
+                    case "$sf_pin_floor" in ''|*[!0-9]*) sf_pin_floor=65536 ;; esac
+                    sf_avail_kb=$(vd_free_kb "$SYS/data")
+                    if [ "$sf_avail_kb" -ge $((sf_kb + sf_pin_floor)) ] 2>/dev/null; then
+                        if cp "$sf_src" "$sf_pin_dir/.pin.$$.tmp" 2>/dev/null &&
+                            chmod 644 "$sf_pin_dir/.pin.$$.tmp" 2>/dev/null &&
+                            [ ! -L "$sf_src" ] &&
+                            [ "$(wc -c < "$sf_pin_dir/.pin.$$.tmp" 2>/dev/null)" = "$(wc -c < "$sf_src" 2>/dev/null)" ] &&
+                            mv -f "$sf_pin_dir/.pin.$$.tmp" "$sf_pin" 2>/dev/null; then
+                            sf_bind_src=$sf_pin
+                        else
+                            rm -f "$sf_pin_dir/.pin.$$.tmp" 2>/dev/null || true
+                        fi
+                    else
+                        echo "veradroid: sysfont pin skipped for $sf_src (low ext4 space: ${sf_avail_kb}KB avail, need $((sf_kb + sf_pin_floor))KB), using tmpfs copy" >&2
+                    fi
+                fi
+            fi
+            ;;
+        *) sysfont_pin_clear ;;
+    esac
+    # Allowlist: only the writable $VD/fonts dir is chmod'ed. Never invoke on
+    # the ext4 app-writable Fonts dir, the read-only Kobo onboard vfat or the
+    # stock firmware font tree (root reads $sf_src directly for the pin/copy).
     case "$sf_src" in "$VD/fonts/"*) chmod a+r "$sf_src" 2>/dev/null || true ;; esac
     sf_wr=0
-    case "$(ls -l "$sf_src" 2>/dev/null)" in ???????r*) sf_wr=1 ;; esac
+    if [ -n "$sf_bind_src" ]; then
+        case "$(ls -l "$sf_bind_src" 2>/dev/null)" in ???????r*) sf_wr=1 ;; esac
+    fi
     sf_mounted=0
     if [ "$sf_wr" = 1 ]; then
-        if touch "$sf_dst" 2>/dev/null && mount --bind "$sf_src" "$sf_dst" 2>/dev/null &&
+        if touch "$sf_dst" 2>/dev/null && mount --bind "$sf_bind_src" "$sf_dst" 2>/dev/null &&
             [ ! -L "$sf_src" ] &&
             [ "$(wc -c < "$sf_dst" 2>/dev/null)" = "$(wc -c < "$sf_src" 2>/dev/null)" ]; then
             sf_mounted=1
@@ -940,6 +1134,7 @@ container_start() {
     onepage_prepare
     rgb565_prepare
     noaudio_prepare
+    fonts_dir_prepare
     sysfont_prepare
     hosts_prepare
     type skia_opt_sync >/dev/null 2>&1 && skia_opt_sync
@@ -1154,11 +1349,13 @@ run_in_ns() {
         [ -d /usr/local/Trolltech/QtEmbedded-4.6.2-arm/lib/fonts ]; then
         mount --bind /usr/local/Trolltech/QtEmbedded-4.6.2-arm/lib/fonts "$R/data/media/0/KindleFonts" 2>/dev/null || true
     fi
-    # $VD/fonts is VeraDroid's writable font folder (font store + web uploads).
-    # Create it on old installs so it never falls back to the Kobo vfat folder.
-    if safe_path_no_symlink "$R/data" media/0/Fonts && mkdir -p "$VD/fonts" &&
-        mkdir -p "$R/data/media/0/Fonts"; then
-        mount --bind "$VD/fonts" "$R/data/media/0/Fonts" 2>/dev/null || true
+    # /data/media/0/Fonts stays on the shared ext4 /data tree (bind-mounted from
+    # $SYS/data) instead of bind-mounting the VFAT $VD/fonts: Kobo mounts
+    # /mnt/onboard with dmask=0022 and ignores chmod, so a VFAT-backed Fonts
+    # would stay 0755 root:root and VeraHome (u0_a4) would keep getting EACCES.
+    # fonts_dir_prepare() already seeded $VD/fonts into $SYS/data before the
+    # container started, so host umtprd (USB MTP) serves the very same files.
+    if safe_path_no_symlink "$R/data" media/0/Fonts && mkdir -p "$R/data/media/0/Fonts"; then
         chmod 777 "$R/data/media/0/Fonts" 2>/dev/null || true
     fi
     # Kobo custom fonts (/mnt/onboard/fonts) get their own bind mount.

@@ -2126,8 +2126,15 @@ check_kobofonts() (
     WA=$TOP/android/packages/VeraHome/src/com/veradroid/home/WebAdmin.java
     WR=$TOP/tools/kobo/weread-opt/KoboWeReadOpt.java
     grep -Fq '/data/media/0/KoboFonts|/sdcard/KoboFonts|/storage/emulated/0/KoboFonts) echo "/mnt/onboard/fonts/$sf_n" ;;' "$C" || exit 1
-    grep -Fq 'mkdir -p "$VD/fonts"' "$C" || exit 1
-    grep -Fq 'mount --bind "$VD/fonts" "$R/data/media/0/Fonts"' "$C" || exit 1
+    # /data/media/0/Fonts must be a real ext4 dir seeded by fonts_dir_prepare(),
+    # never a bind mount of the VFAT $VD/fonts (dmask=0022 ignores chmod).
+    if grep -Fq 'mount --bind "$VD/fonts" "$R/data/media/0/Fonts"' "$C"; then exit 1; fi
+    grep -Fq 'fonts_dir_prepare() {' "$C" || exit 1
+    kb_fdp=$(grep -n '^    fonts_dir_prepare$' "$C" | head -1 | cut -d: -f1)
+    kb_sfp=$(grep -n '^    sysfont_prepare$' "$C" | head -1 | cut -d: -f1)
+    [ -n "$kb_fdp" ] && [ -n "$kb_sfp" ] && [ "$kb_fdp" -lt "$kb_sfp" ] || exit 1
+    kb_rin=$(awk '/^run_in_ns\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$C")
+    printf '%s\n' "$kb_rin" | grep -Fq 'chmod 777 "$R/data/media/0/Fonts"' || exit 1
     grep -Fq '[ -d /mnt/onboard/fonts ] && safe_path_no_symlink "$R/data" media/0/KoboFonts' "$C" || exit 1
     grep -Fq 'mount --bind /mnt/onboard/fonts "$R/data/media/0/KoboFonts"' "$C" || exit 1
     # The old fallback exposed /mnt/onboard/fonts as the writable Fonts folder.
@@ -6854,7 +6861,7 @@ if grep -qF '[ ! -L "$1" ] && [ -r "$1" ]' "$CT" \
     && [ -n "$SFM_BODY" ] && [ -n "$sfm_bind" ] && [ -n "$sfm_marker" ] && [ "$sfm_bind" -lt "$sfm_marker" ] \
     && ! printf '%s\n' "$SFM_BODY" | grep -q 'remount,ro' \
     && ! printf '%s\n' "$SFM_BODY" | grep -q 'KoboFonts'; then
-    ok "P0-1 container.sh static: 16 KB/magic/fvar-CFF2 guard, TTC/Roboto fallbacks, 2-boot files, chmod only \$VD/fonts, 20 MiB copy cap, post-bind symlink recheck, mounted marker after fonts.xml bind, no ro-remount"
+    ok "P0-1 container.sh static: 16 KB/magic/fvar-CFF2 guard, TTC/Roboto fallbacks, 2-boot files, chmod only ext4 Fonts + \$VD/fonts, 20 MiB copy cap, post-bind symlink recheck, mounted marker after fonts.xml bind, no ro-remount"
 else
     fail "P0-1 container.sh static guard/fallback wiring missing or ro-remount/chmod/copy-cap regressed"
 fi
@@ -7265,6 +7272,231 @@ if check_sysfont_mount_copy; then
     ok "P0-1 sysfont_mount fixture: >20 MiB tmpfs copy refused with stderr + no marker; small copy succeeds and only then creates sysfont/mounted"
 else
     fail "P0-1 sysfont_mount fixture: copy cap fallback or mounted marker wrong"
+fi
+
+# Ext4 /data/media/0/Fonts: seed from $VD/fonts once, respect user deletions,
+# never follow symlinks, and keep sysfont_host/sysfont_mount on the ext4 store.
+check_fonts_dir_prepare() (
+    set +eu
+    umask 022
+    D=$T/p01-fontsdir; rm -rf "$D"
+    mkdir -p "$D/vd/fonts" "$D/sys" "$D/w/sysfont" "$D/r/system/etc" || exit 1
+    # safe_path_no_symlink walks from /: macOS /var and $TMPDIR are symlinked.
+    D=$(CDPATH= cd -- "$D" && pwd -P) || exit 1
+    . "$CT" || exit 1
+    sed -n '/^safe_path_no_symlink() {$/,/^}$/p' "$TOP/host/kobo/boot/lib/common.sh" > "$D/fn.sh"
+    . "$D/fn.sh" || exit 1
+    t() { printf '%s\n' "$*" >> "$D/log"; }
+    VD=$D/vd; SYS=$D/sys; W=$D/w; R=$D/r
+    export VD SYS W R
+    fd_fonts=$SYS/data/media/0/Fonts
+    fd_log=$SYS/data/.vd-fonts-seeded
+    fd_stage=$SYS/data/.vd-fonts-stage
+    fd_mk() { printf 'font-%s\n' "$2" > "$1" || exit 1; }
+    fd_mk "$VD/fonts/Alpha.ttf" alpha
+    fd_mk "$VD/fonts/Beta.otf" beta
+    fd_mk "$VD/fonts/Gamma.ttc" gamma
+    fd_mk "$VD/fonts/-Dash.ttf" dash
+    printf 'not a font\n' > "$VD/fonts/OFL.txt" || exit 1
+    printf '{"v":1}\n' > "$VD/fonts/.store.json" || exit 1
+    ln -s "$VD/fonts/Alpha.ttf" "$VD/fonts/Linked.ttf" || exit 1
+    # 1. First boot seeds ttf/otf/ttc + .store.json (0666), skips OFL/symlinks.
+    #    Only Fonts is 0777; the media parents keep the umask default 0755.
+    fonts_dir_prepare || exit 1
+    [ -d "$fd_fonts" ] && [ ! -L "$fd_fonts" ] || exit 1
+    [ "$(stat -c '%a' "$fd_fonts")" = 777 ] || exit 1
+    [ "$(stat -c '%a' "$SYS/data/media")" = 755 ] || exit 1
+    [ "$(stat -c '%a' "$SYS/data/media/0")" = 755 ] || exit 1
+    [ ! -e "$fd_stage" ] && [ ! -L "$fd_stage" ] || exit 1
+    for fd_n in Alpha.ttf Beta.otf Gamma.ttc -Dash.ttf; do
+        [ -f "$fd_fonts/$fd_n" ] && [ ! -L "$fd_fonts/$fd_n" ] || exit 1
+        [ "$(stat -c '%a' "$fd_fonts/$fd_n")" = 644 ] || exit 1
+        grep -Fxq -e "$fd_n" "$fd_log" || exit 1
+    done
+    # A leading-dash name must be recorded exactly once via grep -e, never
+    # parsed as grep options.
+    [ "$(grep -Fxc -e '-Dash.ttf' "$fd_log")" = 1 ] || exit 1
+    cmp "$VD/fonts/Alpha.ttf" "$fd_fonts/Alpha.ttf" || exit 1
+    [ ! -e "$fd_fonts/OFL.txt" ] || exit 1
+    [ ! -e "$fd_fonts/Linked.ttf" ] && [ ! -L "$fd_fonts/Linked.ttf" ] || exit 1
+    [ -f "$fd_fonts/.store.json" ] && [ ! -L "$fd_fonts/.store.json" ] || exit 1
+    [ "$(stat -c '%a' "$fd_fonts/.store.json")" = 666 ] || exit 1
+    cmp "$VD/fonts/.store.json" "$fd_fonts/.store.json" || exit 1
+    grep -Fxq '.store.json' "$fd_log" || exit 1
+    grep -Fxq OFL.txt "$fd_log" && exit 1
+    grep -Fxq Linked.ttf "$fd_log" && exit 1
+    # 2. User deletion is respected (also for .store.json and leading-dash
+    #    names); only new fonts seed.
+    rm -f "$fd_fonts/Alpha.ttf" "$fd_fonts/.store.json" "$fd_fonts/-Dash.ttf" || exit 1
+    fd_mk "$VD/fonts/Delta.otf" delta
+    fonts_dir_prepare || exit 1
+    [ ! -e "$fd_fonts/Alpha.ttf" ] || exit 1
+    [ ! -e "$fd_fonts/.store.json" ] || exit 1
+    [ ! -e "$fd_fonts/-Dash.ttf" ] || exit 1
+    grep -Fxq -e '-Dash.ttf' "$fd_log" || exit 1
+    [ -f "$fd_fonts/Delta.otf" ] && [ ! -L "$fd_fonts/Delta.otf" ] || exit 1
+    [ "$(stat -c '%a' "$fd_fonts/Delta.otf")" = 644 ] || exit 1
+    grep -Fxq Delta.otf "$fd_log" || exit 1
+    # 2b. Temp files are staged in root-only $SYS/data/.vd-fonts-stage, never in
+    #     the 0777 Fonts dir: pre-planted .seed.*.tmp symlinks are not followed
+    #     and a stale stage temp is discarded.
+    printf 'seed victim\n' > "$D/seed-victim" || exit 1
+    printf 'meta victim\n' > "$D/meta-victim" || exit 1
+    printf 'stage victim\n' > "$D/stage-victim" || exit 1
+    ln -s "$D/seed-victim" "$fd_fonts/.seed.$$.tmp" || exit 1
+    ln -s "$D/meta-victim" "$fd_fonts/.seed-meta.$$.tmp" || exit 1
+    mkdir -p "$fd_stage" && chmod 0777 "$fd_stage" || exit 1
+    ln -s "$D/stage-victim" "$fd_stage/.seed.$$.tmp" || exit 1
+    fd_mk "$VD/fonts/Epsilon.ttf" epsilon
+    grep -Fxv '.store.json' "$fd_log" > "$fd_log.tmp" && mv -f "$fd_log.tmp" "$fd_log" || exit 1
+    fonts_dir_prepare || exit 1
+    [ "$(cat "$D/seed-victim")" = 'seed victim' ] || exit 1
+    [ "$(cat "$D/meta-victim")" = 'meta victim' ] || exit 1
+    [ "$(cat "$D/stage-victim")" = 'stage victim' ] || exit 1
+    [ -L "$fd_fonts/.seed.$$.tmp" ] || exit 1
+    [ -L "$fd_fonts/.seed-meta.$$.tmp" ] || exit 1
+    [ ! -e "$fd_stage" ] && [ ! -L "$fd_stage" ] || exit 1
+    [ -f "$fd_fonts/Epsilon.ttf" ] && [ ! -L "$fd_fonts/Epsilon.ttf" ] || exit 1
+    [ -f "$fd_fonts/.store.json" ] && [ ! -L "$fd_fonts/.store.json" ] || exit 1
+    [ "$(stat -c '%a' "$fd_fonts/.store.json")" = 666 ] || exit 1
+    grep -Fxq Epsilon.ttf "$fd_log" || exit 1
+    grep -Fxq '.store.json' "$fd_log" || exit 1
+    rm -f "$fd_fonts/.seed.$$.tmp" "$fd_fonts/.seed-meta.$$.tmp" || exit 1
+    # 3. Low-space guard: the skipped font is not recorded, so it seeds later.
+    fd_mk "$VD/fonts/Low.otf" low
+    FONTS_SEED_MIN_FREE_KB=999999999999
+    : > "$D/log"
+    fonts_dir_prepare || exit 1
+    [ ! -e "$fd_fonts/Low.otf" ] || exit 1
+    grep -Fxq Low.otf "$fd_log" && exit 1
+    grep -q 'low ext4 space' "$D/log" || exit 1
+    # An unseeded (low-space skipped) font still resolves to the VFAT source;
+    # only a recorded (deleted) font stays pinned to the ext4 path.
+    [ "$(sysfont_host /data/media/0/Fonts/Low.otf)" = "$VD/fonts/Low.otf" ] || exit 1
+    FONTS_SEED_MIN_FREE_KB=0
+    fonts_dir_prepare || exit 1
+    unset FONTS_SEED_MIN_FREE_KB
+    [ -f "$fd_fonts/Low.otf" ] || exit 1
+    grep -Fxq Low.otf "$fd_log" || exit 1
+    # 4. A symlink planted inside Fonts is not followed or recorded. sysfont_host
+    #    refuses; after the link is removed the font seeds on the next call.
+    printf 'evil victim\n' > "$D/evil-victim" || exit 1
+    ln -s "$D/evil-victim" "$fd_fonts/evil.ttf" || exit 1
+    fd_mk "$VD/fonts/evil.ttf" evil
+    if sysfont_host /data/media/0/Fonts/evil.ttf > "$D/out" 2>/dev/null; then exit 1; fi
+    [ ! -s "$D/out" ] || exit 1
+    fonts_dir_prepare || exit 1
+    [ "$(cat "$D/evil-victim")" = 'evil victim' ] || exit 1
+    [ -L "$fd_fonts/evil.ttf" ] || exit 1
+    grep -Fxq evil.ttf "$fd_log" && exit 1
+    rm -f "$fd_fonts/evil.ttf" || exit 1
+    fonts_dir_prepare || exit 1
+    [ -f "$fd_fonts/evil.ttf" ] && [ ! -L "$fd_fonts/evil.ttf" ] || exit 1
+    cmp "$VD/fonts/evil.ttf" "$fd_fonts/evil.ttf" || exit 1
+    grep -Fxq evil.ttf "$fd_log" || exit 1
+    # 5. Fonts itself swapped to a symlink: refuse to follow it, and never fall
+    #    back to $VD/fonts from sysfont_host.
+    mkdir -p "$D/outside" || exit 1
+    mv "$fd_fonts" "$D/fonts-real" || exit 1
+    ln -s "$D/outside" "$fd_fonts" || exit 1
+    : > "$D/log"
+    fonts_dir_prepare || exit 1
+    [ -z "$(ls -A "$D/outside")" ] || exit 1
+    grep -q 'unsafe symlink' "$D/log" || exit 1
+    if sysfont_host /data/media/0/Fonts/Beta.otf > "$D/out" 2>/dev/null; then exit 1; fi
+    [ ! -s "$D/out" ] || exit 1
+    rm -f "$fd_fonts" && mv "$D/fonts-real" "$fd_fonts" || exit 1
+    # 6. The ext4 store is authoritative once it exists: the deleted Alpha.ttf
+    #    resolves to the (missing) ext4 path, so sysfont_ok fails instead of
+    #    resurrecting $VD/fonts/Alpha.ttf. A missing store keeps the legacy path.
+    [ "$(sysfont_host /data/media/0/Fonts/Beta.otf)" = "$fd_fonts/Beta.otf" ] || exit 1
+    [ "$(sysfont_host /sdcard/Fonts/Gamma.ttc)" = "$fd_fonts/Gamma.ttc" ] || exit 1
+    [ "$(sysfont_host /data/media/0/Fonts/Alpha.ttf)" = "$fd_fonts/Alpha.ttf" ] || exit 1
+    [ ! -e "$fd_fonts/Alpha.ttf" ] || exit 1
+    sysfont_host /data/media/0/Fonts/Alpha.ttf >/dev/null 2>&1 || exit 1
+    sysfont_ok "$fd_fonts/Alpha.ttf" && exit 1
+    ( SYS=$D/legacy; export SYS
+      [ "$(sysfont_host /data/media/0/Fonts/Missing.ttf)" = "$VD/fonts/Missing.ttf" ] ) || exit 1
+    # 7. sysfont_mount pins an ext4 source to root-only .vd-sysfont (0644) and
+    #    bind-mounts THAT path, never the app-writable Fonts inode.
+    printf '<familyset></familyset>\n' > "$W/sysfont/fonts.xml" || exit 1
+    printf '<familyset></familyset>\n' > "$R/system/etc/fonts.xml" || exit 1
+    mkdir -p "$SYS/data/.vd-sysfont" || exit 1
+    fd_mk "$SYS/data/.vd-sysfont/system.ttf" stale
+    : > "$D/mounts"
+    mount() {
+        printf '%s\n' "$*" >> "$D/mounts"
+        case "$*" in
+            *fonts.xml*) return 0 ;;
+            --bind\ *) cp "$2" "$3" 2>/dev/null; return $? ;;
+            *) return 1 ;;
+        esac
+    }
+    umount() { return 1; }
+    printf '%s\n' "$fd_fonts/Beta.otf" > "$W/sysfont/src" || exit 1
+    printf 'system.otf\n' > "$W/sysfont/name" || exit 1
+    sysfont_mount || exit 1
+    fd_pin=$SYS/data/.vd-sysfont/system.otf
+    [ -f "$fd_pin" ] && [ ! -L "$fd_pin" ] || exit 1
+    [ "$(stat -c '%a' "$fd_pin")" = 644 ] || exit 1
+    [ "$(stat -c '%a' "$SYS/data/.vd-sysfont")" = 755 ] || exit 1
+    [ ! -e "$SYS/data/.vd-sysfont/system.ttf" ] && [ ! -L "$SYS/data/.vd-sysfont/system.ttf" ] || exit 1
+    cmp "$fd_fonts/Beta.otf" "$fd_pin" || exit 1
+    grep -Fq -e "--bind $fd_pin $R/dev/vdfont/system.otf" "$D/mounts" || exit 1
+    grep -Fq -e "--bind $fd_fonts/Beta.otf" "$D/mounts" && exit 1
+    [ -f "$R/dev/vdfont/system.otf" ] || exit 1
+    cmp "$fd_fonts/Beta.otf" "$R/dev/vdfont/system.otf" || exit 1
+    [ -f "$W/sysfont/mounted" ] || exit 1
+    fd_ino=$(stat -c '%i' "$fd_pin") || exit 1
+    sysfont_mount || exit 1
+    [ "$(stat -c '%i' "$fd_pin")" = "$fd_ino" ] || exit 1
+    # 7b. Pin failure (low ext4 space) must not bind the app-writable source; it
+    #     falls back to the existing tmpfs copy path.
+    printf '%s\n' "$fd_fonts/Gamma.ttc" > "$W/sysfont/src" || exit 1
+    printf 'system.ttc\n' > "$W/sysfont/name" || exit 1
+    SYSFONT_PIN_MIN_FREE_KB=999999999999
+    sysfont_mount 2>"$D/err" || exit 1
+    unset SYSFONT_PIN_MIN_FREE_KB
+    grep -q 'pin skipped' "$D/err" || exit 1
+    [ ! -e "$SYS/data/.vd-sysfont/system.ttc" ] && [ ! -L "$SYS/data/.vd-sysfont/system.ttc" ] || exit 1
+    grep -Fq -e "--bind $fd_fonts/Gamma.ttc" "$D/mounts" && exit 1
+    [ -f "$R/dev/vdfont/system.ttc" ] || exit 1
+    cmp "$fd_fonts/Gamma.ttc" "$R/dev/vdfont/system.ttc" || exit 1
+    [ -f "$W/sysfont/mounted" ] || exit 1
+    # 7c. A symlinked Fonts path is still refused before pinning/copying.
+    mkdir -p "$D/outside2" || exit 1
+    fd_mk "$D/outside2/Swap.otf" swap
+    mv "$fd_fonts" "$D/fonts-real2" || exit 1
+    ln -s "$D/outside2" "$fd_fonts" || exit 1
+    printf '%s\n' "$fd_fonts/Swap.otf" > "$W/sysfont/src" || exit 1
+    printf 'system2.otf\n' > "$W/sysfont/name" || exit 1
+    : > "$D/mounts"
+    sysfont_mount || exit 1
+    [ ! -e "$R/dev/vdfont/system2.otf" ] || exit 1
+    [ ! -e "$W/sysfont/mounted" ] || exit 1
+    [ ! -s "$D/mounts" ] || exit 1
+    rm -f "$fd_fonts" && mv "$D/fonts-real2" "$fd_fonts" || exit 1
+    # 7d. Switching to a non-ext4 source ($VD/fonts) clears any stale pin.
+    printf '%s\n' "$VD/fonts/Alpha.ttf" > "$W/sysfont/src" || exit 1
+    printf 'system.ttf\n' > "$W/sysfont/name" || exit 1
+    sysfont_mount || exit 1
+    [ ! -e "$SYS/data/.vd-sysfont" ] && [ ! -L "$SYS/data/.vd-sysfont" ] || exit 1
+    [ -f "$R/dev/vdfont/system.ttf" ] || exit 1
+    # 8. No pinned font in use -> sysfont_prepare with SYSTEM_FONT=default drops
+    #    the root-only .vd-sysfont copy so no 10-20 MB file lingers on ext4.
+    printf '%s\n' "$fd_fonts/Beta.otf" > "$W/sysfont/src" || exit 1
+    printf 'system.otf\n' > "$W/sysfont/name" || exit 1
+    sysfont_mount || exit 1
+    [ -f "$SYS/data/.vd-sysfont/system.otf" ] || exit 1
+    SYSTEM_FONT=default
+    sysfont_prepare || exit 1
+    [ ! -e "$SYS/data/.vd-sysfont" ] && [ ! -L "$SYS/data/.vd-sysfont" ] || exit 1
+    exit 0
+)
+if check_fonts_dir_prepare; then
+    ok "fonts_dir_prepare fixture: Fonts-only 0777, staged 0700 seeds (leading-dash name safe, no seed-symlink follow), 128 MiB floor skip/reseed with VFAT fallback for unseeded fonts while deleted ones stay ext4-missing, deletion + blocked-symlink rules, sysfont_mount pins to root-only .vd-sysfont (0644), low-space tmpfs fallback, non-ext4 switch clears the pin, and default clears it"
+else
+    fail "fonts_dir_prepare fixture: staging/free-space/permission/symlink/pin wiring wrong"
 fi
 
 J=$TOP/android/packages/VeraHome/src/com/veradroid/home
