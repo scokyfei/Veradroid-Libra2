@@ -540,6 +540,27 @@ sysfont_mount() {
     fi
     return 0
 }
+hosts_prepare() {     # 屏蔽容器内腾讯 RDelivery/RConfig 远程配置与热更域名（容器级 /system/etc/hosts，不动 weread.qq.com / i.weread.qq.com）
+    _hs=$R/system/etc/hosts
+    rm -f "$W/hosts" 2>/dev/null
+    [ -f "$_hs" ] && [ ! -L "$_hs" ] || return 0
+    _ht="$W/hosts.tmp.$$"
+    cp "$_hs" "$_ht" 2>/dev/null || { rm -f "$_ht" 2>/dev/null; return 0; }
+    # Ensure trailing newline before appending so the last existing line (e.g. localhost) is never corrupted
+    if [ -s "$_ht" ] && [ -n "$(tail -c 1 "$_ht" 2>/dev/null)" ]; then
+        printf '\n' >> "$_ht" || { rm -f "$_ht" 2>/dev/null; return 0; }
+    fi
+    for _hd in rdelivery.qq.com p.rdelivery.qq.com t.rdelivery.qq.com content.rconfig.qq.com t.rconfig.qq.com; do
+        awk -v h="$_hd" '{ gsub(/\r$/, ""); sub(/#.*/, ""); for (i = 2; i <= NF; i++) if (tolower($i) == h) found = 1 } END { exit !found }' "$_ht" 2>/dev/null \
+            || printf '0.0.0.0 %s\n' "$_hd" >> "$_ht" || { rm -f "$_ht" 2>/dev/null; return 0; }
+    done
+    chmod 644 "$_ht" 2>/dev/null || { rm -f "$_ht" 2>/dev/null; return 0; }
+    mv -f "$_ht" "$W/hosts" || { rm -f "$_ht" 2>/dev/null; return 0; }
+}
+hosts_mount() {
+    [ -s "$W/hosts" ] && [ -f "$R/system/etc/hosts" ] && [ ! -L "$R/system/etc/hosts" ] || return 0
+    mount --bind "$W/hosts" "$R/system/etc/hosts" 2>/dev/null || true
+}
 
 # AlarmManager timerfd patch (without CAP_WAKE_ALARM, Android 7.1 falls back to uptime Handler
 # causing TIME_TICK drift; EPOLLWAKEUP also holds kernel wakeup sources while frozen).
@@ -920,6 +941,7 @@ container_start() {
     rgb565_prepare
     noaudio_prepare
     sysfont_prepare
+    hosts_prepare
     type skia_opt_sync >/dev/null 2>&1 && skia_opt_sync
     fstrim_defuse
     appdata_owner_fix      # VeraHome / VeraIME 的数据目录属主要和 packages.list 一致，否则 installd 不让它有数据目录
@@ -1149,6 +1171,7 @@ run_in_ns() {
     fi
 
     sysfont_mount
+    hosts_mount
     alarmfix_mount
     onepage_mount
     rgb565_mount

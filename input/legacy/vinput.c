@@ -657,6 +657,14 @@ static int first_active_slot(void)
     return cur_slot;
 }
 
+static int edge_hold_for(enum mode m, int dy)
+{
+    if (m != EDGE_T) return EDGE_HOLD_MS;
+    int top_hold = EDGE_HOLD_MS < 250 ? 250 : EDGE_HOLD_MS;
+    if (dy > 12) return top_hold > 500 ? top_hold : 500;
+    return top_hold;
+}
+
 static void two_begin(void)
 {
     int n = 0;
@@ -739,12 +747,13 @@ static void flush_held(void)
         else if (e->type == EV_SYN || e->type == EV_MSC) { }
         else ok = 0;
     }
-    /* A quick flick that already ended and moved more than slop stays raw replayed. */
+    /* Any held contact that moved more than slop while held (still down or already lifted) stays raw replayed:
+       keep its real (x0, y0) touch-down + moves instead of collapsing the drag to one touch-down at the latest position. */
     if (ok) {
         int slop = PASS_PX * (PW ? PW : W) / 1272; if (slop < 8) slop = 8;
         for (int i = 0; i < MAXSLOT && ok; i++) {
-            if (!used[i] || !lifted[i]) continue;
-            int x0 = -1, y0 = -1, cs = s, seen = 0;
+            if (!used[i]) continue;
+            int x0 = -1, y0 = -1, cs = hw_slot >= 0 && hw_slot < MAXSLOT ? hw_slot : 0, seen = 0;
             for (int k = 0; k < nheld; k++) {
                 const struct input_event *e = &held[k];
                 if (e->type == EV_ABS && e->code == ABS_MT_SLOT) cs = e->value;
@@ -1503,12 +1512,25 @@ static void handle_frame(struct input_event *fr, int n, int physical)
     }
     case EDGE_B:
     case EDGE_T: {
-        /* a touch that starts in the top/bottom edge strip is held for WINDOW_MS: if it turns into the edge swipe (back / panel)
+        /* a touch that starts in the top/bottom edge strip is held for EDGE_HOLD_MS: if it turns into the edge swipe (back / panel)
            it is swallowed, otherwise Android gets it -- a plain tap there must still work */
-        int sx = sl[cur_slot].sx >= 0 ? sl[cur_slot].sx : sl[cur_slot].x;
-        int sy = sl[cur_slot].sy >= 0 ? sl[cur_slot].sy : sl[cur_slot].y;
-        int dx = sl[cur_slot].x - sx;
-        int dy = sl[cur_slot].y - sy;
+        if (active >= 2 && !corner_fired) {
+            if (gest && two_any()) {
+                nheld = 0;
+                md = TWO; two_t0 = now_ms();
+                two_begin();
+            } else {
+                for (int i = 0; i < n && nheld < MAXEV; i++) held[nheld++] = fr[i];
+                flush_held();
+                md = PASS;
+            }
+            break;
+        }
+        int as = active == 1 ? first_active_slot() : cur_slot;
+        int sx = sl[as].sx >= 0 ? sl[as].sx : sl[as].x;
+        int sy = sl[as].sy >= 0 ? sl[as].sy : sl[as].y;
+        int dx = sl[as].x - sx;
+        int dy = sl[as].y - sy;
         int swipe = !corner_fired && ((md == EDGE_B && dy < -EDGE_SWIPE) || (md == EDGE_T && dy > EDGE_SWIPE)) && abs(dy) > abs(dx);
         if (active == 0) {
             if (swipe) {                    /* a fast flick that ended before the swipe was seen while held */
@@ -1523,10 +1545,14 @@ static void handle_frame(struct input_event *fr, int n, int physical)
             corner_fired = 1;               /* fire as soon as the swipe is long enough; the held press never reaches Android */
             nheld = 0;
             if (md == EDGE_B) eb_swipe(0);  /* thirds with a hold action: armed (EDGE_ARM) until lift / hold */
-            else action("panel", NULL);
+            else { action("panel", NULL); md = SWALLOW; }
         } else if (!corner_fired) {
             for (int i = 0; i < n && nheld < MAXEV; i++) held[nheld++] = fr[i];
-            if (now_ms() - t_down >= EDGE_HOLD_MS || nheld >= MAXEV - 8) {
+            if (md == EDGE_T && ((abs(dx) > 12 && abs(dx) > abs(dy)) || dy < -12)) {
+                /* horizontal or upward drag in top toolbar: bail out immediately to Android */
+                flush_held();
+                md = PASS;
+            } else if (now_ms() - t_down >= edge_hold_for(md, dy) || nheld >= MAXEV - 8) {
                 flush_held();              /* not a gesture (yet): Android gets the press, the rest of the touch is forwarded */
                 edge_kind = md;
                 md = EDGE_FWD;
@@ -1581,32 +1607,32 @@ static void handle_frame(struct input_event *fr, int n, int physical)
         break;
     }
     case EDGE_FWD: {
-        int sx = sl[cur_slot].sx >= 0 ? sl[cur_slot].sx : sl[cur_slot].x;
-        int sy = sl[cur_slot].sy >= 0 ? sl[cur_slot].sy : sl[cur_slot].y;
-        int dx = sl[cur_slot].x - sx;
-        int dy = sl[cur_slot].y - sy;
-        dz_forward(fr, n);
-        if (active == 0) { md = IDLE; break; }
-        if (!corner_fired && ((edge_kind == EDGE_B && dy < -EDGE_SWIPE) || (edge_kind == EDGE_T && dy > EDGE_SWIPE)) && abs(dy) > abs(dx)) {
+        int as = active == 1 ? first_active_slot() : cur_slot;
+        int sx = sl[as].sx >= 0 ? sl[as].sx : sl[as].x;
+        int sy = sl[as].sy >= 0 ? sl[as].sy : sl[as].y;
+        int dx = sl[as].x - sx;
+        int dy = sl[as].y - sy;
+        int swipe = !corner_fired && ((edge_kind == EDGE_B && dy < -EDGE_SWIPE) || (edge_kind == EDGE_T && dy > EDGE_SWIPE)) && abs(dy) > abs(dx);
+        if (swipe) {
             corner_fired = 1;               /* the swipe turned out to be a gesture after all: take the touch back from Android */
             cancel_to_android();
-            md = SWALLOW;
-            if (edge_kind == EDGE_B) eb_swipe(0);   /* may arm (md = EDGE_ARM) */
+            md = active == 0 ? IDLE : SWALLOW;
+            if (edge_kind == EDGE_B) eb_swipe(active == 0);   /* may arm (md = EDGE_ARM) when still down */
             else action("panel", NULL);
-        } else {
+            break;
+        }
+        dz_forward(fr, n);
+        if (active == 0) { md = IDLE; break; }
+        {
             /* corner long press also for touches that started inside the top/bottom edge strip (they are in EDGE_FWD,
                not PASS): same rule as below -- one finger, held >= CORNER_MS, moved < 40 px */
             const char *ecn;
-            if (!corner_fired && CORNER_MS > 0 && active == 1 && now_ms() - t_down >= CORNER_MS) {
-                int as = first_active_slot();
+            if (!corner_fired && CORNER_MS > 0 && active == 1 && sl[as].active && now_ms() - t_down >= CORNER_MS
+                && in_corner(sl[as].x, sl[as].y, &ecn) && abs(dx) < 40 && abs(dy) < 40) {
                 corner_fired = 1;
-                int asx = sl[as].sx >= 0 ? sl[as].sx : sl[as].x, asy = sl[as].sy >= 0 ? sl[as].sy : sl[as].y;
-                if (sl[as].active && in_corner(sl[as].x, sl[as].y, &ecn)
-                    && abs(sl[as].x - asx) < 40 && abs(sl[as].y - asy) < 40) {
-                    cancel_to_android();
-                    action(ecn, NULL);
-                    md = SWALLOW;
-                }
+                cancel_to_android();
+                action(ecn, NULL);
+                md = SWALLOW;
             }
         }
         break;
@@ -2587,7 +2613,12 @@ int main(int argc, char **argv)
         int pto = -1;
         long long dl = -1;
         if (md == PENDING) dl = t_down + WINDOW_MS;
-        else if ((md == EDGE_B || md == EDGE_T) && !corner_fired && count_active() == 1) dl = t_down + EDGE_HOLD_MS;
+        else if ((md == EDGE_B || md == EDGE_T) && !corner_fired && count_active() == 1) {
+            int as = first_active_slot();
+            int sy = sl[as].sy >= 0 ? sl[as].sy : sl[as].y;
+            int dy = sl[as].y - sy;
+            dl = t_down + edge_hold_for(md, dy);
+        }
         else if (md == EDGE_L && !el_active && count_active() == 1) dl = el_t0 + EL_HOLD_MS;
         else if (md == EDGE_ARM) dl = now_t + 10;
         else if (md == TWO && !two_done && G_TWO_LONG) dl = two_t0 + 2000;
@@ -2655,10 +2686,15 @@ int main(int argc, char **argv)
                     two_begin();
                 } else { flush_held(); md = PASS; }
             }
-            if ((md == EDGE_B || md == EDGE_T) && !corner_fired && count_active() == 1 && now_ms() - t_down >= EDGE_HOLD_MS) {
-                flush_held();                    /* held still in the edge strip (long press there): let Android have it now */
-                edge_kind = md;
-                md = EDGE_FWD;
+            if ((md == EDGE_B || md == EDGE_T) && !corner_fired && count_active() == 1) {
+                int as = first_active_slot();
+                int sy = sl[as].sy >= 0 ? sl[as].sy : sl[as].y;
+                int dy = sl[as].y - sy;
+                if (now_ms() - t_down >= edge_hold_for(md, dy)) {
+                    flush_held();                    /* held still in the edge strip (long press there): let Android have it now */
+                    edge_kind = md;
+                    md = EDGE_FWD;
+                }
             }
             if (md == EDGE_L && !el_active && count_active() == 1 && now_ms() - el_t0 >= EL_HOLD_MS) {
                 flush_held();                    /* held still on left/right edge: pass through to Android */

@@ -768,10 +768,13 @@ else
     fail "epd.c: clean delay/threshold ordering wrong"
 fi
 
+AS_WR_COMPS=$(awk '/^[ \t]*(#|$)/ {next} $1 == "com.tencent.weread.eink" && $3 !~ /^@default=/ {c++} END {print c+0}' "$AS_CONF" 2>/dev/null) || AS_WR_COMPS=0
 if [ -f "$AS_CONF" ] && [ -f "$AS" ] \
-    && ! awk '/^[ \t]*(#|$)/ {next} {print $1}' "$AS_CONF" | grep -qx 'com.tencent.weread.eink' \
-    && [ "$(awk '/^[ \t]*(#|$)/ {next} {print $1}' "$AS_CONF" | sort -u | wc -l | tr -d ' ')" = 12 ] \
-    && [ "$(awk '/^[ \t]*(#|$)/ {next} {print $3}' "$AS_CONF" | grep -v '^@default=' | grep -c .)" -ge 287 ] \
+    && awk '/^[ \t]*(#|$)/ {next} {print $1}' "$AS_CONF" | grep -qx 'com.tencent.weread.eink' \
+    && [ "$AS_WR_COMPS" = 11 ] \
+    && [ "$(awk '/^[ \t]*(#|$)/ {next} {print $1}' "$AS_CONF" | sort -u | wc -l | tr -d ' ')" = 13 ] \
+    && [ "$(awk '/^[ \t]*(#|$)/ {next} {print $3}' "$AS_CONF" | grep -v '^@default=' | grep -c .)" -ge 298 ] \
+    && ! awk '/^[ \t]*(#|$)/ {next} $1 == "com.tencent.weread.eink" { line=$0; sub(/[ \t]*#.*/, "", line); if (line ~ /[Ss]egment/) found=1 } END { exit !found }' "$AS_CONF" \
     && ! grep -q 'appslim_bloat_plugins' "$AS" \
     && ! grep -q 'chmod 000' "$AS" \
     && grep -q '^APPSLIM_GET=87' "$AS" \
@@ -784,9 +787,9 @@ if [ -f "$AS_CONF" ] && [ -f "$AS" ] \
     && awk '/^appslim_lowprio\(\)/,/^}/' "$AS" | grep -qF 'renice -n 19 -p' \
     && ! grep -rqE 'nice .*appslim_' "$TOP/host/kobo/boot" \
     && awk '/^appslim_tick\(\)/,/^}/' "$AS" | grep -qF 'appslim_lowprio; appslim_all update 0'; then
-    ok "appslim: Kobo-safe conf (12 pkgs, no WeRead) + reversible PM-only slimming, knobs refreshed by appslim_all"
+    ok "appslim: Kobo-safe conf (13 pkgs, WeRead 11 push/telemetry/Tinker components, no :seg/SegmentService) + reversible PM-only slimming, knobs refreshed by appslim_all"
 else
-    fail "appslim: conf/shape unsafe or WeRead/bloat-removal present"
+    fail "appslim: conf/shape unsafe, WeRead :seg component present, or bloat-removal present"
 fi
 if grep -q 'appslim slim' "$VERADR" \
     && grep -q '^    APP_SLIM=auto' "$SET" \
@@ -846,6 +849,10 @@ XML
     [ "$(appslim_default com.test.lowmem 1)" = off ] || exit 1
     lowmem_ram() { return 0; }
     APPSLIM_CONF=$VD/boot/appslim.conf
+    # WeRead: 11 push/telemetry/Tinker components, default on, :seg/SegmentService strictly excluded
+    [ "$(appslim_rows com.tencent.weread.eink 1090700 | grep -v '^@' | wc -l | tr -d ' ')" = 11 ] || exit 1
+    [ "$(appslim_default com.tencent.weread.eink 1090700)" = on ] || exit 1
+    appslim_rows com.tencent.weread.eink 1090700 | grep -q 'SegmentService' && exit 1
     # want: APP_SLIM=0 / per-app SLIM=0 and SLIM=1
     [ "$(appslim_want com.dragon.read 74532)" = on ] || exit 1
     printf 'com.dragon.read b SLIM=0;KFB_FLASH=6\ncom.jjwxc.reader b SLIM=1\n' > "$X/appprof" || exit 1
@@ -875,6 +882,31 @@ KFB_SCROLLDU=300" ] || exit 1
 )
 check_appslim_behaviour && ok "appslim fake-root: rows/default(lowmem)/want(APP_SLIM+SLIM)/knobs + appprof_fg strips SLIM" ||
     fail "appslim fake-root behaviour wrong"
+
+# 15b. Batch 2 P0-3: top-edge hold / EDGE_T horizontal-upward bailout static guards.
+VIN=$TOP/input/legacy/vinput.c
+VIN_HF=$(sed -n '/^static void handle_frame(struct input_event \*fr, int n, int physical)$/,/^}$/p' "$VIN")
+VIN_POLL=$(sed -n '/Exact deadline poll timeout/,/int pr = poll/p' "$VIN")
+VIN_IDLE=$(sed -n '/if (pr == 0) {/,/stuck_watchdog();/p' "$VIN")
+VIN_FLUSH=$(sed -n '/^static void flush_held(void)$/,/^}$/p' "$VIN")
+if grep -q '^static int edge_hold_for(enum mode m, int dy)$' "$VIN" \
+    && grep -qF 'int top_hold = EDGE_HOLD_MS < 250 ? 250 : EDGE_HOLD_MS;' "$VIN" \
+    && grep -qF 'if (dy > 12) return top_hold > 500 ? top_hold : 500;' "$VIN" \
+    && printf '%s\n' "$VIN_HF" | grep -qF 'if (active >= 2 && !corner_fired) {' \
+    && printf '%s\n' "$VIN_HF" | grep -qF 'if (md == EDGE_T && ((abs(dx) > 12 && abs(dx) > abs(dy)) || dy < -12)) {' \
+    && printf '%s\n' "$VIN_HF" | grep -qF 'else { action("panel", NULL); md = SWALLOW; }' \
+    && printf '%s\n' "$VIN_HF" | grep -qF 'edge_hold_for(md, dy)' \
+    && printf '%s\n' "$VIN_HF" | grep -qF 'md = active == 0 ? IDLE : SWALLOW;' \
+    && printf '%s\n' "$VIN_POLL" | grep -qF 'edge_hold_for(md, dy)' \
+    && printf '%s\n' "$VIN_IDLE" | grep -qF 'edge_hold_for(md, dy)' \
+    && printf '%s\n' "$VIN_FLUSH" | grep -qF 'if (!used[i]) continue;' \
+    && printf '%s\n' "$VIN_FLUSH" | grep -qF 'int x0 = -1, y0 = -1, cs = hw_slot >= 0 && hw_slot < MAXSLOT ? hw_slot : 0, seen = 0;' \
+    && ! printf '%s\n' "$VIN_FLUSH" | grep -qF '!used[i] || !lifted[i]' \
+    && [ "$(grep -c 'edge_hold_for(md, dy)' "$VIN")" -ge 3 ]; then
+    ok "P0-3 vinput static: top-edge edge_hold_for(md,dy) 250/500 ms floor, EDGE_T horizontal/upward bailout, panel swipe SWALLOW, EDGE_FWD pre-forward swipe, hold deadline + idle tick, flush_held slop check covers still-down contacts with hw_slot start"
+else
+    fail "P0-3 vinput static: top-edge hold / EDGE_T bailout / EDGE_FWD / poll deadline / idle tick / flush_held slop regression"
+fi
 
 if [ -f "$PROFILES" ] \
     && [ "$(awk '/^[ \t]*(#|$)/ {next} {print $1}' "$PROFILES" | wc -l | tr -d ' ')" -ge 175 ] \
@@ -2701,8 +2733,8 @@ for b4_c in com.a.d.DpProvider com.bytedance.common.wschannel.server.WsChannelSe
 done
 b4_fixed "$AS_CONF4" '# 保留：避免影响字节登录/会话初始化' 'Tomato DpProvider reason comment lost'
 b4_fixed "$AS_CONF4" '# 保留：避免影响字节登录/长连接会话' 'Tomato WsChannel reason comment lost'
-if awk '/^[ \t]*(#|$)/ {next} {print $1}' "$AS_CONF4" | grep -qx 'com.tencent.weread.eink'; then
-    fail "Batch 4: WeRead must never be added to appslim.conf"
+if awk '/^[ \t]*(#|$)/ {next} $1 == "com.tencent.weread.eink" { line=$0; sub(/[ \t]*#.*/, "", line); if (line ~ /[Ss]egment/) found=1 } END { exit !found }' "$AS_CONF4"; then
+    fail "Batch 4: WeRead SegmentService/:seg must never be added to appslim.conf"
 fi
 
 # -- 4B-5 Dl.java: capped adaptive segments, retry, 30 s read timeout, fallbacks kept
@@ -6925,6 +6957,113 @@ if check_sysfont_prepare; then
     ok "P0-1 sysfont_prepare fixture: .ttc index + Roboto/lang fallbacks, try 1->2, third boot writes sysfont.bad and stock fonts, quarantined font stays off"
 else
     fail "P0-1 sysfont_prepare fixture: 2-boot fallback or fonts.xml rewrite wrong"
+fi
+
+# ===========================================================================
+# Batch 2 P0-4b: RDelivery/RConfig hosts block — static wiring + fake-root
+# ===========================================================================
+CT=$TOP/host/kobo/boot/lib/container.sh
+HOSTS_PREP_BODY=$(awk '/^hosts_prepare\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$CT")
+HOSTS_MNT_BODY=$(awk '/^hosts_mount\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$CT")
+CS_BODY=$(awk '/^container_start\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$CT")
+RIN_BODY=$(awk '/^run_in_ns\(\) \{/{f=1} f{print} f&&/^}$/{exit}' "$CT")
+cs_sf=$(printf '%s\n' "$CS_BODY" | grep -n '^    sysfont_prepare$' | head -1 | cut -d: -f1)
+cs_hs=$(printf '%s\n' "$CS_BODY" | grep -n '^    hosts_prepare$' | head -1 | cut -d: -f1)
+rin_sf=$(printf '%s\n' "$RIN_BODY" | grep -n '^    sysfont_mount$' | head -1 | cut -d: -f1)
+rin_hs=$(printf '%s\n' "$RIN_BODY" | grep -n '^    hosts_mount$' | head -1 | cut -d: -f1)
+hp_rm=$(printf '%s\n' "$HOSTS_PREP_BODY" | grep -n 'rm -f "$W/hosts"' | head -1 | cut -d: -f1)
+hp_src=$(printf '%s\n' "$HOSTS_PREP_BODY" | grep -n '\[ -f "$_hs" \]' | head -1 | cut -d: -f1)
+if [ -n "$HOSTS_PREP_BODY" ] && [ -n "$HOSTS_MNT_BODY" ] \
+    && [ -n "$cs_sf" ] && [ -n "$cs_hs" ] && [ "$cs_sf" -lt "$cs_hs" ] \
+    && [ -n "$rin_sf" ] && [ -n "$rin_hs" ] && [ "$rin_sf" -lt "$rin_hs" ] \
+    && [ -n "$hp_rm" ] && [ -n "$hp_src" ] && [ "$hp_rm" -lt "$hp_src" ] \
+    && printf '%s\n' "$HOSTS_PREP_BODY" | grep -qF '远程配置与热更域名' \
+    && printf '%s\n' "$HOSTS_PREP_BODY" | grep -qF '[ ! -L "$_hs" ]' \
+    && printf '%s\n' "$HOSTS_PREP_BODY" | grep -qF '_ht="$W/hosts.tmp.$$"' \
+    && printf '%s\n' "$HOSTS_PREP_BODY" | grep -qF 'cp "$_hs" "$_ht"' \
+    && printf '%s\n' "$HOSTS_PREP_BODY" | grep -qF 'tail -c 1 "$_ht"' \
+    && printf '%s\n' "$HOSTS_PREP_BODY" | grep -qF 'gsub(/\r$/, "")' \
+    && printf '%s\n' "$HOSTS_PREP_BODY" | grep -qF 'sub(/#.*/, "")' \
+    && printf '%s\n' "$HOSTS_PREP_BODY" | grep -qF 'for (i = 2; i <= NF; i++) if (tolower($i) == h) found = 1' \
+    && printf '%s\n' "$HOSTS_PREP_BODY" | grep -qF 'rdelivery.qq.com p.rdelivery.qq.com t.rdelivery.qq.com content.rconfig.qq.com t.rconfig.qq.com' \
+    && printf '%s\n' "$HOSTS_PREP_BODY" | grep -qF '0.0.0.0 %s' \
+    && printf '%s\n' "$HOSTS_PREP_BODY" | grep -qF 'chmod 644 "$_ht"' \
+    && printf '%s\n' "$HOSTS_PREP_BODY" | grep -qF 'mv -f "$_ht" "$W/hosts"' \
+    && [ "$(printf '%s\n' "$HOSTS_PREP_BODY" | grep -c 'rm -f "$_ht"')" -ge 5 ] \
+    && printf '%s\n' "$HOSTS_MNT_BODY" | grep -qF '[ ! -L "$R/system/etc/hosts" ]' \
+    && ! printf '%s\n' "$HOSTS_PREP_BODY" | grep -q 'remount' \
+    && ! printf '%s\n' "$HOSTS_PREP_BODY" | grep -qE 'grep .*\$W/hosts'; then
+    ok "P0-4b hosts static: staged hosts.tmp.\$\$ + atomic mv, stale cleanup first, trailing-newline repair, BusyBox awk comment-stripping case-insensitive exact dedupe, symlink guards, wired after sysfont_prepare/sysfont_mount, no ro-remount"
+else
+    fail "P0-4b hosts static: hosts_prepare/hosts_mount staging, dedupe/newline, stale cleanup, unwired, or ro-remount"
+fi
+
+check_hosts_prepare() (
+    set +eu
+    D=$T/p04-hosts; rm -rf "$D"; mkdir -p "$D/w" "$D/r/system/etc" || exit 1
+    W=$D/w; R=$D/r
+    export W R
+    . "$CT" || exit 1
+    # (a) source without a trailing newline: keep localhost intact, append all 5 domains
+    printf '127.0.0.1 localhost' > "$R/system/etc/hosts" || exit 1
+    hosts_prepare || exit 1
+    [ -f "$W/hosts" ] || exit 1
+    grep -qx '127.0.0.1 localhost' "$W/hosts" || exit 1
+    for _h in rdelivery.qq.com p.rdelivery.qq.com t.rdelivery.qq.com content.rconfig.qq.com t.rconfig.qq.com; do
+        [ "$(grep -cx "0.0.0.0 $_h" "$W/hosts")" = 1 ] || exit 1
+    done
+    [ "$(grep -c '^0\.0\.0\.0 ' "$W/hosts")" = 5 ] || exit 1
+    # (b) second run is idempotent (no duplicate 0.0.0.0 lines, byte-identical)
+    cp "$W/hosts" "$D/hosts.first" || exit 1
+    hosts_prepare || exit 1
+    cmp -s "$D/hosts.first" "$W/hosts" || exit 1
+    [ "$(grep -c '^0\.0\.0\.0 ' "$W/hosts")" = 5 ] || exit 1
+    # exact-field dedupe: a pre-existing mapping is kept once, not appended again
+    printf '127.0.0.1 localhost\n0.0.0.0 rdelivery.qq.com\n' > "$R/system/etc/hosts" || exit 1
+    hosts_prepare || exit 1
+    [ "$(grep -cx '0.0.0.0 rdelivery.qq.com' "$W/hosts")" = 1 ] || exit 1
+    [ "$(grep -c '^0\.0\.0\.0 ' "$W/hosts")" = 5 ] || exit 1
+    # a commented-out mapping is not a block: rdelivery.qq.com must still be appended
+    printf '127.0.0.1 localhost\n# 0.0.0.0 rdelivery.qq.com\n' > "$R/system/etc/hosts" || exit 1
+    hosts_prepare || exit 1
+    [ "$(grep -cx '0.0.0.0 rdelivery.qq.com' "$W/hosts")" = 1 ] || exit 1
+    [ "$(grep -c '^0\.0\.0\.0 ' "$W/hosts")" = 5 ] || exit 1
+    # CRLF + uppercase existing mapping counts as present (case-insensitive, no duplicate)
+    printf '127.0.0.1 localhost\n0.0.0.0 RDelivery.QQ.com\r\n' > "$R/system/etc/hosts" || exit 1
+    hosts_prepare || exit 1
+    [ "$(grep -ci '^0\.0\.0\.0 rdelivery\.qq\.com' "$W/hosts")" = 1 ] || exit 1
+    [ "$(grep -c '^0\.0\.0\.0 ' "$W/hosts")" = 5 ] || exit 1
+    # (c) missing source file: stale $W/hosts is removed, no replacement created
+    rm -f "$R/system/etc/hosts"
+    printf '0.0.0.0 stale.example\n' > "$W/hosts" || exit 1
+    hosts_prepare || exit 1
+    [ ! -e "$W/hosts" ] || exit 1
+    # a symlinked source hosts is refused (never copy through a planted link)
+    printf '127.0.0.1 localhost\n' > "$D/decoy" || exit 1
+    ln -s "$D/decoy" "$R/system/etc/hosts" || exit 1
+    hosts_prepare || exit 1
+    [ ! -e "$W/hosts" ] || exit 1
+    rm -f "$R/system/etc/hosts"
+    # hosts_mount: nothing prepared -> no mount; prepared -> one bind; symlinked target -> refused
+    printf '127.0.0.1 localhost\n' > "$R/system/etc/hosts" || exit 1
+    mount() { printf '%s\n' "$*" >> "$D/mount.log"; }
+    hosts_mount || exit 1
+    [ ! -s "$D/mount.log" ] || exit 1
+    hosts_prepare || exit 1
+    : > "$D/mount.log"
+    hosts_mount || exit 1
+    [ "$(cat "$D/mount.log")" = "--bind $W/hosts $R/system/etc/hosts" ] || exit 1
+    rm -f "$R/system/etc/hosts"
+    ln -s "$D/decoy" "$R/system/etc/hosts" || exit 1
+    : > "$D/mount.log"
+    hosts_mount || exit 1
+    [ ! -s "$D/mount.log" ] || exit 1
+    exit 0
+)
+if check_hosts_prepare; then
+    ok "P0-4b hosts fixture: missing trailing newline keeps localhost, adds exactly 5 RDelivery/RConfig domains, idempotent exact dedupe, missing/symlink source no-op, bind only for a prepared regular hosts"
+else
+    fail "P0-4b hosts fixture: hosts_prepare/hosts_mount newline, dedupe, missing-file or bind guard wrong"
 fi
 
 check_settings_sysfont() (

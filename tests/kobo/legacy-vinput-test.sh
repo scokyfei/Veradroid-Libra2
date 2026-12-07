@@ -11,6 +11,7 @@
 #           - pk_long_safe_on_press(): only "clear" may fire on key-down
 #           - pk_is_next(): rotation (0/90/180/270) + KEY_SWAP direction matrix
 #           - xform_event(): --swap-xy coordinate mapping/flips/clamping
+#           - edge_hold_for(): top-edge hold floor (250 ms, 500 ms on a down drag)
 #
 # Run standalone:  sh tests/kobo/legacy-vinput-test.sh
 # Via the suite:   KOBO_TEST_ONLY=vinput sh tests/kobo-libra2-test.sh
@@ -98,11 +99,17 @@ struct input_event {
 
 static int ROT = 0, KEY_SWAP = 0;
 
+/* Minimal enum/global surface for the extracted edge_hold_for(). */
+enum mode { IDLE, PENDING, PASS, EDGE_B, EDGE_T, EDGE_L, TWO, SWALLOW, EDGE_FWD, EDGE_ARM };
+static int EDGE_HOLD_MS = 60;
+
 /* ---- extracted verbatim from input/legacy/vinput.c ---- */
 CEOF
     extract_fn 'static int pk_is_next(int code)'
     printf '\n'
     extract_fn 'static int pk_long_safe_on_press(const char *act)'
+    printf '\n'
+    extract_fn 'static int edge_hold_for(enum mode m, int dy)'
     printf '\n'
     cat <<'CEOF'
 
@@ -133,6 +140,26 @@ static void policy_tests(void) {
     expect(pk_long_safe_on_press("") == 0, "empty long action is not on-press safe");
     expect(pk_long_safe_on_press("CLEAR") == 0, "\"CLEAR\" is not the gconf action");
     expect(pk_long_safe_on_press("clear ") == 0, "\"clear \" is not the gconf action");
+}
+
+static void edgehold_tests(void) {
+    EDGE_HOLD_MS = 60;
+    expect(edge_hold_for(EDGE_B, 0) == 60, "EDGE_B returns EDGE_HOLD_MS=60");
+    expect(edge_hold_for(EDGE_B, 40) == 60, "EDGE_B ignores dy and returns EDGE_HOLD_MS=60");
+    expect(edge_hold_for(EDGE_T, 0) == 250, "EDGE_T dy=0 floors at 250 ms (EDGE_HOLD_MS=60)");
+    expect(edge_hold_for(EDGE_T, 12) == 250, "EDGE_T dy=12 floors at 250 ms (EDGE_HOLD_MS=60)");
+    EDGE_HOLD_MS = 140;
+    expect(edge_hold_for(EDGE_T, 0) == 250, "EDGE_T dy=0 floors at 250 ms (EDGE_HOLD_MS=140)");
+    expect(edge_hold_for(EDGE_T, 12) == 250, "EDGE_T dy=12 floors at 250 ms (EDGE_HOLD_MS=140)");
+    expect(edge_hold_for(EDGE_T, 13) == 500, "EDGE_T dy=13 raises 140 to 500 ms");
+    EDGE_HOLD_MS = 300;
+    expect(edge_hold_for(EDGE_T, 0) == 300, "EDGE_T dy=0 keeps EDGE_HOLD_MS=300");
+    expect(edge_hold_for(EDGE_T, 12) == 300, "EDGE_T dy=12 keeps EDGE_HOLD_MS=300");
+    expect(edge_hold_for(EDGE_T, 13) == 500, "EDGE_T dy=13 raises 300 to 500 ms");
+    EDGE_HOLD_MS = 600;
+    expect(edge_hold_for(EDGE_T, 12) == 600, "EDGE_T dy=12 keeps EDGE_HOLD_MS=600");
+    expect(edge_hold_for(EDGE_T, 20) == 600, "EDGE_T dy=20 keeps EDGE_HOLD_MS=600");
+    EDGE_HOLD_MS = 60;
 }
 
 /* Hard-coded expected next-page result for [ROT 0/90/180/270][KEY_SWAP 0/1]. */
@@ -247,6 +274,7 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "policy") == 0) policy_tests();
     else if (strcmp(argv[1], "rotation") == 0) rotation_tests();
     else if (strcmp(argv[1], "swapxy") == 0) swapxy_tests();
+    else if (strcmp(argv[1], "edgehold") == 0) edgehold_tests();
     else {
         fprintf(stderr, "unknown scenario: %s\n", argv[1]);
         return 2;
@@ -284,5 +312,7 @@ vinput_case rotation \
     "legacy-vinput: pk_is_next page direction matches 0/90/180/270 rotation with KEY_SWAP=0 and =1"
 vinput_case swapxy \
     "legacy-vinput: --swap-xy maps raw X/Y to logical Y/X, applies flips and clamps to panel bounds"
+vinput_case edgehold \
+    "legacy-vinput: edge_hold_for keeps EDGE_B at EDGE_HOLD_MS; EDGE_T floors at 250 ms, 500 ms on dy>12, keeps longer configured holds"
 
 kobo_summary vinput

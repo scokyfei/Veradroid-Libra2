@@ -3,7 +3,7 @@
 #
 # Kobo 安全约束：只调用 PackageManager.setComponentEnabledSetting（service call package 86/87，DONT_KILL_APP），
 # 把后台组件停用 / 恢复；绝不删除、chmod 或改写应用的私有目录（apk / 数据 / 插件一律不碰）。
-# 微信读书（com.tencent.weread.eink）不在清单里：保护它的阅读核心 :seg 进程。
+# 微信读书（com.tencent.weread.eink）：只停推送 / 遥测 / 热更组件，严格排除 :seg（SegmentService）分词核心，保护章节切分、避免开书 ANR。
 #
 # 大应用（番茄小说之类）自带一堆和读书无关的后台部件：字节 / 小米 / 华为 / vivo / OPPO 推送、保活“守护”服务、小游戏 / 小程序容器、
 # 直播、插件下载、日志上传。在 512 MB 的 Kobo Libra 2 上它们一起起来，冷启动慢、内存被挤到 zram、前台读书卡。
