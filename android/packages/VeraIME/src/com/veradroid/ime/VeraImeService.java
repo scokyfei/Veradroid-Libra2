@@ -56,6 +56,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class VeraImeService extends InputMethodService {
     private static final String TAG = "VeraIME";
     private static volatile long lastTrimHeapMs;
+    /* The keyboard window can stay hidden while its (now idle) pinyin engine holds
+       several MB; drop it 60 s after hiding, not one frame after the hide. */
+    private static final long IDLE_TRIM_DELAY_MS = 60000L;
 
     private LinearLayout root, keyboard;
     private CandidateBar bar;
@@ -106,6 +109,12 @@ public class VeraImeService extends InputMethodService {
     private long clearArmed;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
+    /** Runs only if the keyboard is still hidden after IDLE_TRIM_DELAY_MS. */
+    private final Runnable idleTrim = new Runnable() {
+        @Override public void run() {
+            if (!isInputViewShown()) onTrimMemory(TRIM_MEMORY_UI_HIDDEN);
+        }
+    };
     private float keySp = 24f;
     private float smallKeySp = 16f;
     private float editKeySp = 22f;
@@ -304,6 +313,8 @@ public class VeraImeService extends InputMethodService {
         super.onWindowHidden();
         saveUser();
         toBridge("HINT 2500 5\n");
+        ui.removeCallbacks(idleTrim);
+        ui.postDelayed(idleTrim, IDLE_TRIM_DELAY_MS);
     }
 
     /**
@@ -314,6 +325,7 @@ public class VeraImeService extends InputMethodService {
      */
     @Override public void onWindowShown() {
         super.onWindowShown();
+        ui.removeCallbacks(idleTrim);
         toBridge("NOFLIP 2500\n");
     }
 
@@ -352,6 +364,7 @@ public class VeraImeService extends InputMethodService {
 
     @Override public void onDestroy() {
         saveUser();
+        ui.removeCallbacks(idleTrim);
         super.onDestroy();
     }
 

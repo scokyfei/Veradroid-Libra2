@@ -237,6 +237,8 @@ check_heap_profile() (
         [ "$WEREAD_GCTYPE" = CMS ] &&
         grep -Fq "\"dalvik.vm.heapminfree\")) setting = seg ? \"4m\" : \"$WEREAD_HEAP_MINFREE\";" "$TOP/tools/kobo/libkobo_madvise.c" &&
         grep -Fq "\"dalvik.vm.heapmaxfree\")) setting = seg ? \"8m\" : \"$WEREAD_HEAP_MAXFREE\";" "$TOP/tools/kobo/libkobo_madvise.c" &&
+        grep -Fq '"dalvik.vm.backgroundgctype")) setting = "CMS";' "$TOP/tools/kobo/libkobo_madvise.c" &&
+        grep -Fq '"dalvik.vm.heapstartsize")) setting = seg ? "8m" : "16m";' "$TOP/tools/kobo/libkobo_madvise.c" &&
         grep -q 'configure_weread_art_heap' "$TOP/tools/kobo/libkobo_madvise.c" &&
         grep -q 'PAGE_QUIET_MS' "$TOP/tools/kobo/weread-opt/KoboWeReadOpt.java"
 )
@@ -346,7 +348,15 @@ int main(void)
 {
     const struct { int app; const char *path; int expected; } cases[] = {
         { 1, "/data/weread/logs/wr-book.log", 0 },
+        { 1, "/data/weread/logs/wr-book.log (deleted)", 0 },
         { 1, "/data/weread/logs/wr-book.db-wal", -1 },
+        { 1, "/data/weread/logs/wr-book.db-wal (deleted)", -1 },
+        { 1, "/data/weread/logs/wr-book.log.db-shm", -1 },
+        { 1, "/data/weread/logs/wr-book.log.db-journal", -1 },
+        { 1, "/data/weread/logs/wr-book.log.db", -1 },
+        { 1, "/data/weread/logs/wr-book.db3", -1 },
+        { 1, "/data/weread/logs/wr-book.sqlite", -1 },
+        { 1, "/data/weread/databases/WRBook (deleted)", -1 },
         { 1, "/data/weread/databases/WRBook", -1 },
         { 1, "/dev/null", 0 },
         { 0, "/data/other/logs/wr-book.log", -1 },
@@ -368,10 +378,24 @@ C
         "$T/weread-sync"
 }
 if [ -n "$HOST_CC" ]; then
-    check_weread_sync && ok "WeRead log sync opt-out preserves SQLite WAL and database sync" ||
+    check_weread_sync && ok "WeRead log sync opt-out handles (deleted) names while preserving SQLite WAL/SHM/journal/db/db3/sqlite sync" ||
         fail "unexpected WeRead fsync/fdatasync behavior"
 else
     skip "WeRead log sync opt-out skipped (host C compiler not available)"
+fi
+
+# bgtrim must never send am send-trim-memory COMPLETE to WeRead (main or :seg):
+# KoboWeReadOpt.MemoryTrim owns its gentler CMS/Glide trimming.
+awk '/^_bgtrim_package\(\) \{/,/^\}/' "$TOP/host/kobo/boot/lib/bgnice.sh" > "$T/l3a-bgtrim.sh"
+if . "$T/l3a-bgtrim.sh" \
+    && ! _bgtrim_package com.tencent.weread.eink \
+    && ! _bgtrim_package 'com.tencent.weread.eink:seg' \
+    && ! _bgtrim_package com.veradroid.home \
+    && ! _bgtrim_package com.android.systemui \
+    && _bgtrim_package com.example.reader; then
+    ok "bgtrim excludes WeRead main/:seg from COMPLETE trims (own MemoryTrim policy)"
+else
+    fail "bgtrim would COMPLETE-trim WeRead or rejects a normal third-party package"
 fi
 
 # Compile the pure redirect policy: only exact WeRead log paths and plain
@@ -1429,6 +1453,24 @@ else
     fail "VeraHome/VeraIME background VMRuntime trim missing"
 fi
 
+# VeraIME idle trim: hidden window schedules a 60s Runnable; shown/destroy cancel
+# it, and the Runnable re-checks isInputViewShown() before onTrimMemory.
+sed -n '/@Override public void onWindowHidden()/,/^    }$/p' "$IME_JAVA" > "$T/l3a-ime-hidden.java"
+sed -n '/@Override public void onWindowShown()/,/^    }$/p' "$IME_JAVA" > "$T/l3a-ime-shown.java"
+sed -n '/@Override public void onDestroy()/,/^    }$/p' "$IME_JAVA" > "$T/l3a-ime-destroy.java"
+sed -n '/private final Runnable idleTrim = new Runnable()/,/^    };$/p' "$IME_JAVA" > "$T/l3a-ime-idle.java"
+if grep -qF 'IDLE_TRIM_DELAY_MS = 60000L' "$IME_JAVA" \
+    && grep -qF 'ui.removeCallbacks(idleTrim)' "$T/l3a-ime-hidden.java" \
+    && grep -qF 'ui.postDelayed(idleTrim, IDLE_TRIM_DELAY_MS)' "$T/l3a-ime-hidden.java" \
+    && grep -qF 'ui.removeCallbacks(idleTrim)' "$T/l3a-ime-shown.java" \
+    && grep -qF 'ui.removeCallbacks(idleTrim)' "$T/l3a-ime-destroy.java" \
+    && grep -qF '!isInputViewShown()' "$T/l3a-ime-idle.java" \
+    && grep -qF 'onTrimMemory(TRIM_MEMORY_UI_HIDDEN)' "$T/l3a-ime-idle.java"; then
+    ok "VeraIME 60s idle trim: onWindowHidden schedules, onWindowShown/onDestroy cancel, hidden re-check guarded"
+else
+    fail "VeraIME 60s idle trim scheduling/cancel or isInputViewShown re-check regressed"
+fi
+
 CT=$TOP/host/kobo/boot/lib/container.sh
 ps_line=$(grep -n '^    preloaded_slim_mount$' "$CT" | head -1 | cut -d: -f1)
 rm_line=$(grep -n 'rm -rf "$W/alarmfix" "$W/onepage" "$W/rgb565" "$W/noaudio"' "$CT" | head -1 | cut -d: -f1)
@@ -1453,6 +1495,7 @@ if grep -qx 'VM_SWAPPINESS=100' "$P0_CONF" \
     && grep -qx 'CACHE_DEDUP_S=30' "$P0_CONF" \
     && grep -qx 'CACHE_DEDUP_PRESSURE_S=15' "$P0_CONF" \
     && grep -qx 'CACHE_DEDUP_FREE_KB=28672' "$P0_CONF" \
+    && grep -qx 'CACHE_DEDUP_AVAIL_KB=98304' "$P0_CONF" \
     && grep -qx 'CACHE_DEDUP_QUIET_S=5' "$P0_CONF" \
     && grep -qx 'ZRAM_MB=256' "$P0_CONF" \
     && grep -qx 'SQUEEZE_MB=0' "$P0_CONF" \
@@ -1460,6 +1503,7 @@ if grep -qx 'VM_SWAPPINESS=100' "$P0_CONF" \
     && grep -qx 'VM_DIRTY_RATIO=8' "$P0_CONF" \
     && grep -q 'CACHE_DEDUP_PRESSURE_S' "$P0_SET" \
     && grep -q 'CACHE_DEDUP_FREE_KB' "$P0_SET" \
+    && grep -q 'CACHE_DEDUP_AVAIL_KB' "$P0_SET" \
     && grep -q 'CACHE_DEDUP_QUIET_S' "$P0_SET" \
     && grep -q 'VM_VFS_CACHE_PRESSURE' "$P0_SET" \
     && grep -qF 'echo 0 > /proc/sys/vm/page-cluster' "$P0_MEM"; then
@@ -1469,8 +1513,8 @@ else
 fi
 
 # Behavioural dedup_tick: fresh page turns defer, pressure shortens the interval,
-# and the emergency floor bypasses the quiet window. DEDUP_UPTIME/DEDUP_MEMINFO
-# keep this runnable on the macOS host.
+# ample MemAvailable skips the drop, and the 16 MB emergency floor bypasses the
+# quiet window. DEDUP_UPTIME/DEDUP_MEMINFO keep this runnable on the macOS host.
 check_dedup_tick() (
     set +eu
     D=$T/dedup; W=$D/w; X=$D/x; VD=$D/vd
@@ -1491,7 +1535,10 @@ check_dedup_tick() (
     DEDUP_MEMINFO=$D/meminfo
     DEDUP_UPTIME=$D/uptime
     . "$P0_MEM" || exit 1
-    memfree() { printf 'MemTotal: 495000 kB\nMemFree: %s kB\n' "$1" > "$DEDUP_MEMINFO"; }
+    meminfo_set() {
+        printf 'MemTotal: 495000 kB\nMemFree: %s kB\nMemAvailable: %s kB\n' "$1" "$2" > "$DEDUP_MEMINFO"
+    }
+    memfree() { meminfo_set "$1" 0; }
     uptime_set() { printf '%s.00 1.00\n' "$1" > "$DEDUP_UPTIME"; }
     runs() { if [ -f "$D/runs" ]; then wc -c < "$D/runs" | tr -d ' '; else echo 0; fi; }
 
@@ -1510,7 +1557,7 @@ check_dedup_tick() (
     dedup_tick
     [ "$(runs)" = 1 ] || exit 1
 
-    # 3. Fresh touch but MemFree < 12288: emergency drops immediately.
+    # 3. Fresh touch but MemFree < 16384: emergency drops immediately.
     touch "$X/lasttouch"
     memfree 8000; uptime_set 1200; DEDUP_LAST_T=1180
     dedup_tick
@@ -1527,12 +1574,157 @@ check_dedup_tick() (
     memfree 40000; uptime_set 1400; DEDUP_LAST_T=1360
     dedup_tick
     [ "$(runs)" = 2 ] || exit 1
+
+    # 6. Ample MemAvailable (>= 98304) and MemFree above the free floor: skip the
+    #    sys.img cache drop even with a stale touch and a long-expired interval.
+    touch -t 200001010000 "$X/lasttouch"
+    meminfo_set 40000 200000; uptime_set 1500; DEDUP_LAST_T=1400
+    dedup_tick
+    [ "$(runs)" = 2 ] || exit 1
+
+    # 7. Exactly at the 98304 kB availability floor still skips.
+    meminfo_set 30000 98304; uptime_set 1530; DEDUP_LAST_T=1430
+    dedup_tick
+    [ "$(runs)" = 2 ] || exit 1
+
+    # 8. One kB below the floor is not healthy: the normal interval expires.
+    meminfo_set 30000 98303; uptime_set 1560; DEDUP_LAST_T=1460
+    dedup_tick
+    [ "$(runs)" = 3 ] || exit 1
+
+    # 9. High MemAvailable with MemFree below CACHE_DEDUP_FREE_KB is not healthy:
+    #    MemFree 20000 is above the emergency floor, so the stale touch still drops.
+    meminfo_set 20000 200000; uptime_set 1590; DEDUP_LAST_T=1490
+    dedup_tick
+    [ "$(runs)" = 4 ] || exit 1
+
+    # 10. MemFree=0 (unreadable) must not take the healthy-RAM skip even when
+    #     MemAvailable is huge: free 0 falls through to the normal path.
+    meminfo_set 0 200000; uptime_set 1620; DEDUP_LAST_T=1520
+    dedup_tick
+    [ "$(runs)" = 5 ] || exit 1
+
+    # 11. Emergency floor is 16384: 16000 bypasses a fresh touch ...
+    touch "$X/lasttouch"
+    memfree 16000; uptime_set 1650; DEDUP_LAST_T=1550
+    dedup_tick
+    [ "$(runs)" = 6 ] || exit 1
+
+    # 12. ... while 18000 waits for the quiet window.
+    touch "$X/lasttouch"
+    memfree 18000; uptime_set 1680; DEDUP_LAST_T=1580
+    dedup_tick
+    [ "$(runs)" = 6 ] || exit 1
+
+    # 13. CACHE_DEDUP_AVAIL_KB=0 disables the availability skip (drops normally).
+    touch -t 200001010000 "$X/lasttouch"
+    meminfo_set 40000 200000; uptime_set 1710; DEDUP_LAST_T=1610
+    CACHE_DEDUP_AVAIL_KB=0 dedup_tick
+    [ "$(runs)" = 7 ] || exit 1
+
+    # 14. A non-numeric availability limit also disables the skip.
+    meminfo_set 40000 200000; uptime_set 1740; DEDUP_LAST_T=1640
+    CACHE_DEDUP_AVAIL_KB=abc dedup_tick
+    [ "$(runs)" = 8 ] || exit 1
+
+    # 15. Restoring a valid limit re-enables the skip.
+    meminfo_set 40000 200000; uptime_set 1770; DEDUP_LAST_T=1670
+    CACHE_DEDUP_AVAIL_KB=98304 dedup_tick
+    [ "$(runs)" = 8 ] || exit 1
     exit 0
 )
 if check_dedup_tick; then
-    ok "P0-1 dedup_tick: fresh-touch defer, 15s pressure interval, 12MB emergency bypass, lastinput fallback"
+    ok "P0-1 dedup_tick: fresh-touch defer, 15s pressure interval, 16MB emergency bypass, 96MB MemAvailable skip (0/invalid disables)"
 else
-    fail "P0-1 dedup_tick quiet guard / pressure interval / emergency bypass behavior wrong"
+    fail "P0-1 dedup_tick quiet guard / pressure interval / availability skip / emergency bypass behavior wrong"
+fi
+
+# Behavioural deadline iosched tune/restore. memory.sh is copied with its eMMC
+# sysfs prefix redirected into $T so the real scheduler is never touched.
+check_deadline_iosched() (
+    set +eu
+    D=$T/iosched; rm -rf "$D"
+    mkdir -p "$D/sys/block/mmcblk0/queue/iosched" "$D/w" "$D/root" || return 1
+    sed "s|/sys/block/mmcblk0|$D/sys/block/mmcblk0|g" "$P0_MEM" > "$D/memory.sh" || return 1
+    W=$D/w; R=$D/root
+    sf=$D/sys/block/mmcblk0/queue/scheduler
+    id=$D/sys/block/mmcblk0/queue/iosched
+    t() { :; }
+    kobo_firmware() { echo test; }
+    . "$D/memory.sh" || return 1
+    TUNE_VM=
+    set_iosched() {
+        printf '%s\n' "$1" > "$id/read_expire"
+        printf '%s\n' "$2" > "$id/write_expire"
+        printf '%s\n' "$3" > "$id/writes_starved"
+        printf '%s\n' "$4" > "$id/fifo_batch"
+    }
+
+    # 1. cfq -> deadline: save originals once, switch, tune all four knobs.
+    printf '[cfq] deadline noop\n' > "$sf"
+    set_iosched 6 1000 2 16
+    tune_apply 2>/dev/null || return 1
+    [ "$(cat "$sf")" = deadline ] || return 1
+    [ "$(cat "$id/read_expire")" = 100 ] || return 1
+    [ "$(cat "$id/write_expire")" = 5000 ] || return 1
+    [ "$(cat "$id/writes_starved")" = 4 ] || return 1
+    [ "$(cat "$id/fifo_batch")" = 8 ] || return 1
+    [ "$(cat "$W/iosched.state")" = cfq ] || return 1
+    grep -qx 'read_expire 6' "$W/iosched.deadline.state" || return 1
+    grep -qx 'fifo_batch 16' "$W/iosched.deadline.state" || return 1
+
+    # 2. tune_restore puts deadline's knobs back before the scheduler itself, then
+    #    drops both state files.
+    tune_restore || return 1
+    [ "$(cat "$sf")" = cfq ] || return 1
+    [ "$(cat "$id/read_expire")" = 6 ] || return 1
+    [ "$(cat "$id/write_expire")" = 1000 ] || return 1
+    [ "$(cat "$id/writes_starved")" = 2 ] || return 1
+    [ "$(cat "$id/fifo_batch")" = 16 ] || return 1
+    [ ! -e "$W/iosched.state" ] && [ ! -e "$W/iosched.deadline.state" ] || return 1
+
+    # 3. Already deadline: no scheduler switch/state, but the knobs are still saved
+    #    and tuned; restore leaves the scheduler alone.
+    rm -f "$W/iosched.state" "$W/iosched.deadline.state"
+    printf 'noop [deadline] cfq\n' > "$sf"
+    set_iosched 7 2000 3 17
+    tune_apply 2>/dev/null || return 1
+    [ ! -e "$W/iosched.state" ] || return 1
+    grep -qx 'read_expire 7' "$W/iosched.deadline.state" || return 1
+    [ "$(cat "$sf")" = 'noop [deadline] cfq' ] || return 1
+    [ "$(cat "$id/read_expire")" = 100 ] || return 1
+    tune_restore || return 1
+    [ "$(cat "$id/read_expire")" = 7 ] || return 1
+    [ "$(cat "$id/fifo_batch")" = 17 ] || return 1
+    [ "$(cat "$sf")" = 'noop [deadline] cfq' ] || return 1
+
+    # 4. A tampered state file cannot write unknown keys or non-numeric values.
+    rm -f "$W/iosched.state" "$W/iosched.deadline.state"
+    set_iosched 9 3000 5 19
+    printf 'read_expire abc\n../../evil 123\nbogus 7\nfifo_batch 4x\n' > "$W/iosched.deadline.state"
+    tune_restore || return 1
+    [ "$(cat "$id/read_expire")" = 9 ] || return 1
+    [ "$(cat "$id/fifo_batch")" = 19 ] || return 1
+    [ ! -e "$W/iosched.deadline.state" ] || return 1
+
+    # 5. The restore source must restore iosched knobs while the scheduler still
+    #    exposes them, i.e. before writing the old scheduler name, and must
+    #    whitelist keys/values. tune_apply must log only after a successful write.
+    awk '/^tune_restore\(\) \{/,/^\}/' "$D/memory.sh" > "$D/restore.sh"
+    _io_knobs=$(grep -n 'iosched.deadline.state' "$D/restore.sh" | head -1 | cut -d: -f1)
+    _io_sched=$(grep -n 'cat "$W/iosched.state"' "$D/restore.sh" | head -1 | cut -d: -f1)
+    [ -n "$_io_knobs" ] && [ -n "$_io_sched" ] && [ "$_io_knobs" -lt "$_io_sched" ] || return 1
+    grep -qF 'case "$k" in read_expire|write_expire|writes_starved|fifo_batch) ;; *) continue ;; esac' \
+        "$D/restore.sh" || return 1
+    grep -qF "case \"\$v\" in ''|*[!0-9]*) continue ;; esac" "$D/restore.sh" || return 1
+    grep -qF '_ta_ok=1' "$P0_MEM" || return 1
+    grep -qF '[ "$_ta_ok" = 1 ] && t "io: deadline iosched' "$P0_MEM" || return 1
+    exit 0
+)
+if check_deadline_iosched; then
+    ok "P0-1 io: deadline scheduler saves/tunes read_expire=100 write_expire=5000 writes_starved=4 fifo_batch=8 and restores before scheduler"
+else
+    fail "P0-1 io: deadline iosched tune/restore or already-deadline state handling wrong"
 fi
 
 if awk '
@@ -1638,6 +1830,54 @@ if grep -qx 'VM_SWAPPINESS=100' "$P03_CONF" \
     ok "P0-3 profile: swappiness=100, readahead=64, boost=2000ms, maxfree=12m; MemoryTrim active/review/log-prune guards present"
 else
     fail "P0-3 profile or MemoryTrim active-reading/review-return/log-prune guards regressed"
+fi
+
+# Review return must not read /proc on the UI thread. The outer worker gates the
+# delayed trim, then ONE main-thread runnable re-checks the reader generation,
+# clears Glide synchronously, and only then starts the GC/trim daemon.
+awk '/^        @Override public void onActivityStopped\(Activity a\) \{$/ { on = 1 }
+     on { print; if ($0 == "        }") exit }' "$P03_JAVA" > "$T/l3a-review-stopped.java"
+awk '/new Thread\(new Runnable\(\)/ { exit } { print }' \
+    "$T/l3a-review-stopped.java" > "$T/l3a-review-ui.java"
+_l3a_ui=$T/l3a-review-ui.java
+_l3a_full=$T/l3a-review-stopped.java
+_l3a_gen=$(grep -n 'final int gen = readerGeneration;' "$_l3a_ui" | head -1 | cut -d: -f1)
+_l3a_rv=$(grep -n 'reviewTrim = new Runnable()' "$_l3a_ui" | head -1 | cut -d: -f1)
+_l3a_post=$(grep -n 'main.post(new Runnable()' "$_l3a_full" | head -1 | cut -d: -f1)
+_l3a_lrt=$(grep -n 'lastReviewTrim = SystemClock.uptimeMillis();' "$_l3a_full" | head -1 | cut -d: -f1)
+_l3a_clear=$(grep -n 'tryClearGlideMemory(app);' "$_l3a_full" | head -1 | cut -d: -f1)
+_l3a_gcdecl=$(grep -n 'Thread gc = new Thread(new Runnable()' "$_l3a_full" | head -1 | cut -d: -f1)
+_l3a_gcstart=$(grep -n 'gc.start();' "$_l3a_full" | head -1 | cut -d: -f1)
+_l3a_trim=$(grep -n 'trimHeapReview(avail);' "$_l3a_full" | head -1 | cut -d: -f1)
+_l3a_genchecks=$(grep -cF 'readerGeneration != gen' "$_l3a_full" || true)
+_l3a_posts=$(grep -cF 'main.post(new Runnable()' "$_l3a_full" || true)
+if grep -qF 'REVIEW_RETURN_RSS_KB = 205 * 1024' "$P03_JAVA" \
+    && grep -qF 'REVIEW_RETURN_AVAIL_KB = 140 * 1024' "$P03_JAVA" \
+    && grep -qF 'now - lastReviewTrim < REVIEW_TRIM_EVERY_MS' "$_l3a_ui" \
+    && grep -qF 'if (reviewTrim != null) return;' "$_l3a_ui" \
+    && grep -qF 'final int gen = readerGeneration;' "$_l3a_ui" \
+    && [ -n "$_l3a_gen" ] && [ -n "$_l3a_rv" ] && [ "$_l3a_gen" -lt "$_l3a_rv" ] \
+    && ! grep -qF 'readSelfRssKb()' "$_l3a_ui" \
+    && ! grep -qF 'readMemAvailableKb()' "$_l3a_ui" \
+    && ! grep -qF 'tryClearGlideMemory(app)' "$_l3a_ui" \
+    && grep -qF 'readSelfRssKb()' "$_l3a_full" \
+    && grep -qF 'readMemAvailableKb()' "$_l3a_full" \
+    && grep -qF 'openReaders <= 0' "$_l3a_full" \
+    && grep -qF 'recentlyTouched(REVIEW_QUIET_MS)' "$_l3a_full" \
+    && [ "$_l3a_genchecks" -ge 2 ] \
+    && [ "$_l3a_posts" -eq 1 ] \
+    && [ -n "$_l3a_post" ] && [ -n "$_l3a_lrt" ] && [ -n "$_l3a_clear" ] \
+    && [ -n "$_l3a_gcdecl" ] && [ -n "$_l3a_gcstart" ] && [ -n "$_l3a_trim" ] \
+    && [ "$_l3a_post" -lt "$_l3a_lrt" ] && [ "$_l3a_lrt" -lt "$_l3a_clear" ] \
+    && [ "$_l3a_clear" -lt "$_l3a_gcdecl" ] && [ "$_l3a_gcdecl" -lt "$_l3a_trim" ] \
+    && [ "$_l3a_trim" -lt "$_l3a_gcstart" ] \
+    && grep -qF '"kobo-review-trim"' "$_l3a_full" \
+    && grep -qF 'kobo-review-trim-gc' "$_l3a_full" \
+    && grep -qF 'gc.setDaemon(true);' "$_l3a_full" \
+    && grep -qF 'gc.setPriority(Thread.MIN_PRIORITY);' "$_l3a_full"; then
+    ok "P0-3 Java: review return gates on readerGeneration, clears Glide on main, then starts kobo-review-trim-gc; 205MB trigger"
+else
+    fail "P0-3 Java: review-return gen race, Glide-before-GC ordering, or 205MB/140MB gate regressed"
 fi
 
 if grep -qF 'applyPoolNice(6, 12, 14)' "$T/p0-openboost.java" \

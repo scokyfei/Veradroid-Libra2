@@ -1764,10 +1764,27 @@ static int skip_weread_log_sync(int fd)
     long n = readlink(p, l, sizeof(l) - 1);
     if (n <= 0 || n == sizeof(l) - 1) return 0;
     l[n] = 0;
+    /* A deleted (unlinked) log file still has an open fd: readlink appends
+       " (deleted)". Strip it before the suffix/log checks so the real name is
+       matched and a SQLite sidecar can never hide behind the suffix. */
+    if (n > 10) {
+        static const char deleted[] = " (deleted)";
+        int del = 1;
+        for (int i = 0; i < 10; i++) {
+            if (l[n - 10 + i] != deleted[i]) { del = 0; break; }
+        }
+        if (del) { n -= 10; l[n] = 0; }
+    }
     /* Redirected WeRead log FDs point at /dev/null; fsync/fdatasync there return
        EINVAL, which autoflush surfaces as SyncFailedException. Treat as synced. */
     if (str_eq(l, "/dev/null")) return 1;
-    if (n >= 4 && str_starts(l + n - 4, "-wal")) return 0;
+    /* SQLite WAL/SHM/journal, .db/.db3/.sqlite files are never WeRead logs, even
+       when they live under /log/: always return 0 so their sync reaches the kernel. */
+    if (n >= 4 && (str_starts(l + n - 4, "-wal") || str_starts(l + n - 4, "-shm"))) return 0;
+    if (n >= 8 && str_starts(l + n - 8, "-journal")) return 0;
+    if (n >= 3 && str_starts(l + n - 3, ".db")) return 0;
+    if (n >= 4 && str_starts(l + n - 4, ".db3")) return 0;
+    if (n >= 7 && str_starts(l + n - 7, ".sqlite")) return 0;
     const char *base = l;
     for (const char *c = l; *c; c++) if (*c == '/') base = c + 1;
     return str_has(l, "/log/") || str_has(l, "/logs/") || str_has(l, "/BusReport/") ||
@@ -1791,7 +1808,10 @@ int fdatasync(int fd)
    Main (com.tencent.weread.eink) keeps the reading-verified 96m/10m-12m/0.70 profile
    with 8M JIT; the :seg worker gets a tighter 56m/4m-8m/0.78 profile and 2M JIT so a
    chapter-segmentation spike cannot push its RSS over the 512 MB device's limit.
-   Other app processes keep standard Android CMS defaults and 64m memory class. */
+   Both processes keep the background GC at CMS (no CollectorTransition whole-heap
+   compaction/zram swap-in) and start with a 16m/8m heap so cold starts do not loop
+   through GC_ALLOC expansion. Other app processes keep standard Android CMS defaults
+   and 64m memory class. */
 int __system_property_get(const char *name, char *value)
 {
     const char *setting = NULL;
@@ -1799,6 +1819,8 @@ int __system_property_get(const char *name, char *value)
         if (is_weread_proc()) {
             int seg = is_weread_seg_proc();
             if (str_eq(name, "dalvik.vm.gctype")) setting = "CMS";
+            else if (str_eq(name, "dalvik.vm.backgroundgctype")) setting = "CMS";
+            else if (str_eq(name, "dalvik.vm.heapstartsize")) setting = seg ? "8m" : "16m";
             else if (str_eq(name, "dalvik.vm.heapminfree")) setting = seg ? "4m" : "10m";
             else if (str_eq(name, "dalvik.vm.heapmaxfree")) setting = seg ? "8m" : "12m";
             else if (str_eq(name, "dalvik.vm.heaptargetutilization")) setting = seg ? "0.78" : "0.70";

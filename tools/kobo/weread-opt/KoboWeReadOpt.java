@@ -2143,8 +2143,10 @@ public final class KoboWeReadOpt {
         private static final int ACTIVE_TRIM_RSS_KB = 180 * 1024;
         private static final long ACTIVE_TOUCH_QUIET_MS = 1200;
         /* Returning from a book review/highlight: trim only after the reader has
-           finished its exit draw, and at most once per 45 s. */
-        private static final int REVIEW_RETURN_RSS_KB = 165 * 1024;
+           finished its exit draw, and at most once per 45 s. Normal reading sits
+           around 182 MB RSS, so the 205 MB trigger leaves it alone while >200 MB
+           is available instead of flushing Glide's memory cache every 45 s. */
+        private static final int REVIEW_RETURN_RSS_KB = 205 * 1024;
         private static final int REVIEW_RETURN_AVAIL_KB = 140 * 1024;
         private static final long REVIEW_TRIM_DELAY_MS = 1500;
         private static final long REVIEW_TRIM_EVERY_MS = 45000;
@@ -2154,7 +2156,8 @@ public final class KoboWeReadOpt {
         private final Application app;
         private final boolean mainProc;
         private final Handler main;
-        private int openReaders;
+        /* Written on the main thread, read by the delayed review-trim worker. */
+        private volatile int openReaders;
         /* Main-thread only: true when the landing/review/highlight activity is on
            top of an already-open reader (not when a book was opened from the shelf). */
         private boolean landingOverReader;
@@ -2253,20 +2256,49 @@ public final class KoboWeReadOpt {
             landingOverReader = false;
             long now = SystemClock.uptimeMillis();
             if (now - lastReviewTrim < REVIEW_TRIM_EVERY_MS) return;
-            int rss = readSelfRssKb();
-            int avail = readMemAvailableKb();
-            if (rss <= REVIEW_RETURN_RSS_KB && !(avail > 0 && avail < REVIEW_RETURN_AVAIL_KB)) return;
             if (reviewTrim != null) return;
+            /* Snapshot the reader generation before scheduling: a book reopened
+               inside the 1.5 s delay must abort the stale review trim. */
+            final int gen = readerGeneration;
             reviewTrim = new Runnable() {
                 @Override public void run() {
                     reviewTrim = null;
-                    if (openReaders <= 0 || recentlyTouched(REVIEW_QUIET_MS)) return;
-                    lastReviewTrim = SystemClock.uptimeMillis();
-                    tryClearGlideMemory(app);
+                    /* /proc/meminfo and /proc/self/status are expensive on the
+                       single Cortex-A9: read them on this daemon worker, never on
+                       the UI thread that is still finishing the review exit draw. */
                     Thread t = new Thread(new Runnable() {
                         @Override public void run() {
                             try {
-                                trimHeapReview(readMemAvailableKb());
+                                if (openReaders <= 0 || readerGeneration != gen
+                                        || recentlyTouched(REVIEW_QUIET_MS)) return;
+                                int rss = readSelfRssKb();
+                                final int avail = readMemAvailableKb();
+                                if (!(rss > REVIEW_RETURN_RSS_KB
+                                        || (avail > 0 && avail < REVIEW_RETURN_AVAIL_KB))) return;
+                                /* One main-thread hop does the final state re-check,
+                                   releases Glide bitmaps synchronously, and only then
+                                   starts the GC/trim daemon: trimHeapReview can never
+                                   run before the bitmaps it would compact are freed. */
+                                main.post(new Runnable() {
+                                    @Override public void run() {
+                                        if (openReaders <= 0 || readerGeneration != gen
+                                                || recentlyTouched(REVIEW_QUIET_MS)) return;
+                                        lastReviewTrim = SystemClock.uptimeMillis();
+                                        tryClearGlideMemory(app);
+                                        Thread gc = new Thread(new Runnable() {
+                                            @Override public void run() {
+                                                try {
+                                                    trimHeapReview(avail);
+                                                } catch (Throwable err) {
+                                                    Log.w(TAG, "MEM_TRIM review_return err=" + err);
+                                                }
+                                            }
+                                        }, "kobo-review-trim-gc");
+                                        gc.setDaemon(true);
+                                        gc.setPriority(Thread.MIN_PRIORITY);
+                                        gc.start();
+                                    }
+                                });
                             } catch (Throwable err) {
                                 Log.w(TAG, "MEM_TRIM review_return err=" + err);
                             }

@@ -38,8 +38,11 @@ _bgtrim_clock() {
 }
 
 _bgtrim_package() {
+    # Never COMPLETE-trim WeRead (main and :seg): KoboWeReadOpt.MemoryTrim applies
+    # its own gentle CMS trims and a host COMPLETE would defeat its quiet gates.
     case "$1" in
-        com.veradroid.home|com.veradroid.ime|android|com.android.*|com.google.android.gms*) return 1 ;;
+        com.veradroid.home|com.veradroid.ime|android|com.android.*|com.google.android.gms*|\
+        com.tencent.weread.eink|com.tencent.weread.eink:*) return 1 ;;
         ''|*[!A-Za-z0-9_.]*|.*|*.|*..*|[!A-Za-z]*|*.[!A-Za-z]*) return 1 ;;
         *.*) return 0 ;;
         *) return 1 ;;
