@@ -6095,13 +6095,13 @@ fi
 # 9. Release version bump: only the -kobo-* platform suffix is stripped and the
 #    -dev pre-release tag is still preserved by the normalizers.
 A_VER=$(cat "$TOP/host/kobo/VERSION")
-if [ "$A_VER" = "1.3.1-kobo-libra2" ] &&
-    [ "$(printf '%s' "$A_VER" | sed 's/-kobo-.*$//')" = "1.3.1" ] &&
-    [ "$(norm_ver "$A_VER")" = "1.3.1" ] &&
+if [ "$A_VER" = "1.3.2-kobo-libra2" ] &&
+    [ "$(printf '%s' "$A_VER" | sed 's/-kobo-.*$//')" = "1.3.2" ] &&
+    [ "$(norm_ver "$A_VER")" = "1.3.2" ] &&
     [ "$(norm_ver 1.3.0-dev-kobo-libra2)" = "1.3.0-dev" ] &&
-    grep -Fq 'android:versionCode="131"' "$TOP/android/packages/VeraHome/AndroidManifest.xml" &&
-    grep -Fq 'android:versionName="1.3.1"' "$TOP/android/packages/VeraHome/AndroidManifest.xml"; then
-    ok "release version bumped to 1.3.1 (manifest versionCode 131; -dev pre-release still normalized)"
+    grep -Fq 'android:versionCode="132"' "$TOP/android/packages/VeraHome/AndroidManifest.xml" &&
+    grep -Fq 'android:versionName="1.3.2"' "$TOP/android/packages/VeraHome/AndroidManifest.xml"; then
+    ok "release version bumped to 1.3.2 (manifest versionCode 132; -dev pre-release still normalized)"
 else
     fail "release version bump missing or pre-release tag truncated (host/kobo/VERSION or VeraHome AndroidManifest.xml)"
 fi
